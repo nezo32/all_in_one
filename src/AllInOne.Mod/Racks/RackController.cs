@@ -1,0 +1,197 @@
+extern alias unity;
+
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using ExitGames.Client.Photon;
+using Il2CppInterop.Runtime.InteropTypes.Arrays;
+using Photon.Pun;
+using Photon.Realtime;
+using UnityEngine.InputSystem;
+using unity::UnityEngine;
+using Object = unity::UnityEngine.Object;
+
+namespace AllInOne.Mod.Racks;
+
+// Game-thread only. PUN owns both sections, placement, boxes and saving. We
+// replicate only the player's decision to join or separate two placed racks.
+internal sealed class RackController : IDisposable
+{
+    private const byte EventCode = 174;
+    private readonly Action<string> log;
+    private readonly Dictionary<RackPair, RackFrame> frames = new();
+    private RackPairs pairs = new();
+    private LoadBalancingClient? client;
+    private Il2CppSystem.Action<EventData>? handler;
+    private Room? room;
+    private int master;
+    private long nextScan, nextSync;
+    private bool disposed, failed;
+    public int Count => frames.Count;
+
+    public RackController(Action<string> log) => this.log = log;
+
+    public void Update()
+    {
+        if (disposed) return;
+        try
+        {
+            var current = PhotonNetwork.InRoom ? PhotonNetwork.CurrentRoom : null;
+            var source = PhotonNetwork.NetworkingClient;
+            int host = current == null ? 0 : PhotonNetwork.MasterClient?.ActorNumber ?? 0;
+            if (current?.Pointer != room?.Pointer || host != master ||
+                (room != null && source?.Pointer != client?.Pointer))
+            {
+                Leave();
+                if (current == null || source == null || host <= 0) return;
+                room = current;
+                client = source;
+                master = host;
+                handler = new Action<EventData>(OnEvent);
+                client.add_EventReceived(handler);
+            }
+            if (room == null || failed) return;
+
+            long now = Environment.TickCount64;
+            var keyboard = Keyboard.current;
+            if (keyboard != null && keyboard.ctrlKey.isPressed && keyboard.kKey.wasPressedThisFrame &&
+                Time.timeScale > 0 && !Cursor.visible)
+                Select();
+
+            if (now >= nextScan)
+            {
+                nextScan = now + 300;
+                Reconcile();
+            }
+            if (PhotonNetwork.IsMasterClient && now >= nextSync && pairs.Revision != 0)
+            {
+                // Also heals a late join before the corresponding PhotonViews have loaded.
+                nextSync = now + 4000;
+                Send(pairs.Capture(), ReceiverGroup.Others);
+            }
+        }
+        catch (Exception error)
+        {
+            failed = true;
+            ClearFrames();
+            log($"XL frames disabled in this room ({error.GetType().Name}). Native racks are unchanged.");
+        }
+    }
+
+    private void Select()
+    {
+        if (!PlayerManager.HasInstance) return;
+        var player = PlayerManager.Instance.LocalPlayer;
+        if (!player) return;
+        var interaction = player.PlayerInteraction;
+        if (!interaction || interaction.InInteraction || interaction.IsInteractionStoped ||
+            !interaction.m_MainCamera || !interaction.HasLiveCurrentInteractable()) return;
+        var target = interaction.CurrentInteractable;
+        var rack = target?.TryCast<Rack>() ?? target?.TryCast<RackSlot>()?.OwnRack ??
+            interaction.m_Hit.collider?.GetComponentInParent<Rack>();
+        if (rack == null || !RackSection.Read(rack, out var left)) return;
+        var pair = pairs.Find(left.View);
+        bool join = !pair.Valid;
+        if (join)
+        {
+            var right = interaction.m_MainCamera.transform.right;
+            foreach (var candidate in Object.FindObjectsOfType<Rack>())
+            {
+                if (candidate == rack || !RackSection.Read(candidate, out var other) || !left.Fits(other) ||
+                    Vector3.Dot(other.Center - left.Center, right) <= .25f * left.Size.Width ||
+                    pairs.Find(other.View).Valid) continue;
+                if (pair.Valid) return; // Ambiguous or overlapping neighbours.
+                pair = new RackPair(left.View, other.View);
+            }
+            if (!pair.Valid) return;
+        }
+        var request = pairs.Edit(pair, join);
+        if (PhotonNetwork.IsMasterClient) Apply(request);
+        else Send(request, ReceiverGroup.MasterClient);
+    }
+
+    private void Apply(ReadOnlySpan<byte> request)
+    {
+        if (!pairs.Apply(request, p => RackSection.Resolve(p, out _, out _))) return;
+        nextScan = nextSync = 0;
+    }
+
+    private void Reconcile()
+    {
+        foreach (var pair in frames.Keys.ToArray())
+            if (!pairs.Contains(pair)) RemoveFrame(pair);
+        foreach (var pair in pairs.All.ToArray())
+        {
+            if (!RackSection.Resolve(pair, out var left, out var right))
+            {
+                RemoveFrame(pair);
+                // A client may still be materializing both native sections on reconnect.
+                if (PhotonNetwork.IsMasterClient && pairs.Remove(pair)) nextSync = 0;
+                continue;
+            }
+            if (frames.TryGetValue(pair, out var frame) && frame.Matches(left, right)) continue;
+            RemoveFrame(pair);
+            frames.Add(pair, new RackFrame(left, right));
+        }
+    }
+
+    private void RemoveFrame(RackPair pair)
+    {
+        if (frames.Remove(pair, out var frame)) frame.Dispose();
+    }
+
+    private void Send(byte[] message, ReceiverGroup receivers)
+    {
+        if (PhotonNetwork.OfflineMode) return;
+        var payload = new Il2CppStructArray<byte>(message);
+        if (!PhotonNetwork.RaiseEvent(EventCode, payload.Cast<Il2CppSystem.Object>(),
+                new RaiseEventOptions { Receivers = receivers }, SendOptions.SendReliable))
+            log("XL packet was not queued by Photon.");
+    }
+
+    private void OnEvent(EventData ev)
+    {
+        if (disposed || failed || ev.Code != EventCode || room == null) return;
+        try
+        {
+            if (room.Pointer != PhotonNetwork.CurrentRoom?.Pointer ||
+                master != PhotonNetwork.MasterClient?.ActorNumber ||
+                room.GetPlayer(ev.Sender, false) is not { IsInactive: false } member ||
+                member.ActorNumber != ev.Sender) return;
+            var data = ev.CustomData?.TryCast<Il2CppStructArray<byte>>();
+            if (data is not { Length: >= 9 and <= RackPairs.MaxLength }) return;
+            if (PhotonNetwork.IsMasterClient) Apply(data.AsSpan());
+            else if (ev.Sender == master && pairs.Restore(data.AsSpan())) nextScan = 0;
+        }
+        catch (Exception error)
+        {
+            log($"Discarded XL event ({error.GetType().Name}).");
+        }
+    }
+
+    private void ClearFrames()
+    {
+        foreach (var frame in frames.Values) frame.Dispose();
+        frames.Clear();
+    }
+
+    private void Leave()
+    {
+        if (client != null && handler != null) client.remove_EventReceived(handler);
+        handler = null;
+        client = null;
+        room = null;
+        master = 0;
+        nextScan = nextSync = 0;
+        failed = false;
+        pairs = new RackPairs();
+        ClearFrames();
+    }
+
+    public void Dispose()
+    {
+        if (disposed) return;
+        disposed = true;
+        Leave();
+    }
+}

@@ -1,0 +1,81 @@
+# Интеграция с Supermarket Simulator
+
+Проверено 27.12.2026 по файлам Windows x64, Steam AppID `2670630`, build `27571183`, Unity `6000.3.6f1`, IL2CPP metadata v39. В таблицах ниже перечислены символы из этой установки. Порядок вызовов, побочные эффекты, начальные значения полей сцены и работа сетевой сессии требуют проверки в игре по [сценариям SPEC](SPEC.md).
+
+## Как проверить совместимость
+
+1. Сверить `buildid` в `steamapps/appmanifest_2670630.acf` и версию `UnityPlayer.dll`. В корне игры выполнить `Get-FileHash -Algorithm SHA256 -Path 'GameAssembly.dll','Supermarket Simulator_Data/il2cpp_data/Metadata/global-metadata.dat'`.
+2. У проверенной пары SHA-256 равны `10C762A3A9565D84698629CB00B172D285DF85A3FC1418285F50725525A7CB52` и `D021CCC7B5F0DE451C8C833DAA6448AA8B0877D2051ABACD8F2E87503161AEF6` соответственно. В метаданных 114 образов, 21 394 определения типов и 161 803 метода. В образе `Assembly-CSharp.dll` 3 132 типа.
+3. Для проверки требуются имена, области видимости, типы полей и сигнатуры из таблиц IL2CPP. В исходной установке нет управляемой `Assembly-CSharp.dll` для ссылки из C#. При генерации interop-сборок проверить поддержку v39 и сверить полученные обёртки с картой. Поля могут стать свойствами, коллекции и делегаты могут получить типы IL2CPP. До успешной сверки не менять игровые объекты. Игровые файлы и сгенерированные обёртки остаются локальными.
+
+По умолчанию игровые типы ниже находятся в глобальном пространстве имён `Assembly-CSharp`. Базовые классы `NoktaSingleton<T>` и `NoktaSingletonPunCallbacks<T>` предоставляют статические `HasInstance` и `Instance`. Проверять готовность менеджеров заново при смене сцены и комнаты.
+
+## Сеть и согласование действий
+
+В составе игры есть `PhotonUnityNetworking.dll`, `PhotonRealtime.dll` и `Photon3Unity3D.dll`. Сетевые классы игры наследуют в том числе `MonoBehaviourPunCallbacks`. Наличие Steamworks само по себе не определяет транспорт игровых команд.
+
+| Назначение | Проверенные символы |
+|---|---|
+| Состояние комнаты | `Photon.Pun.PhotonNetwork.InRoom`, `OfflineMode`, `IsMasterClient`, `MasterClient`, `LocalPlayer`, `CurrentRoom` и `Photon.Realtime.Player.ActorNumber` |
+| Отправка | `PhotonNetwork.RaiseEvent(byte, object, RaiseEventOptions, SendOptions) → bool`, `Photon.Realtime.RaiseEventOptions.Receivers`, `TargetActors`, `ReceiverGroup.MasterClient`, `Others`, `All`, `ExitGames.Client.Photon.SendOptions.SendReliable` |
+| Приём | `PhotonNetwork.NetworkingClient` имеет тип `Photon.Realtime.LoadBalancingClient` с событием `EventReceived`. У `ExitGames.Client.Photon.EventData` есть `Code`, `Sender` и `CustomData`. Есть также `IOnEventCallback.OnEvent`, `PhotonNetwork.AddCallbackTarget` и `RemoveCallbackTarget`. |
+| Присоединение | `NetworkManager.OnSyncRequest` имеет тип `Action<string>`. У `__Project__.Scripts.Multiplayer.NetworkInventoryManager` есть `SyncInventoryData_Request(PlayerInstance)`, `ReceiveBoxDataChunk_RPC` и `CheckSystemSync()`. У `InventoryManager` есть `FinishJoinSync()`. |
+
+Предлагаемый протокол мода требует совместимой версии у всех участников. На входе обменяться версией, выбрать один способ подписки и снять подписку при выходе. Зарезервировать отдельный код события после проверки коллизий. Значения 1 и 199 уже встречаются в константах `NetworkManager.MyEventCode`, `NetworkedAnimation.PlayAnimationEventCode` и `KickManager.KickEventCode`.
+
+Клиент передаёт команду ведущему через `ReceiverGroup.MasterClient`. Для местных действий ведущего использовать ту же очередь. Участники равноправны. Ведущий определяет отправителя по `EventData.Sender`, проверяет идентификатор сессии, версию состояния и повтор команды. Только он инициирует изменение в игре. Возврат `RaiseEvent` не подтверждает покупку или найм. После подтверждения результата ведущий рассылает новую версию. При входе заново запросить полный снимок и сверить его со штатной синхронизацией. При смене ведущего приостановить операции до сверки незавершённых действий. Хост магазина и Photon MasterClient должны быть сопоставлены в тестовой сессии.
+
+## F1a и F1b. Корзина и выгрузка
+
+| Объект | Проверенные поля и методы |
+|---|---|
+| `CartManager` | Публичное поле `MarketShoppingCart`, свойство `CartData`, метод `SyncCartData_RPC(string)` |
+| `MarketShoppingCart` | Закрытые `int m_MaxItemCount` и `List<ShippingCost> m_ShippingCosts`. Публичные `CartMaxed(bool willBeAddedMore = false)` и `CartMaxedPassive(bool willBeAddedMore = false)` возвращают `bool`. Есть `ExcessItemsCount`, `ItemCountInCart`, `GetAllProductBoxCountInCart()`, `GetHasMoneyForPurchase()`, `GetTotalPrice()`, `CurrentShippingCost`, `TooLateToOrderGoods`, `TryAddProduct(ItemQuantity, SalesType)`, `Purchase(bool fromTablet)` и `PurchaseNetwork(bool fromTablet)`. |
+| `CartData` | `ProductInCarts`, `FurnituresInCarts`, `BucketsInCarts`, `FloorBoxesInCarts` имеют тип `List<ItemQuantity>`. У `ItemQuantity` есть `Products` типа `Dictionary<int,int>`, `ProductPrice` типа `Dictionary<int,float>` и `FirstItemCount`. |
+| `NetworkMarketShoppingCart` | `TryAddProduct_Request(ItemQuantity, SalesType)`, `Purchase_Request`, `Purchase_Response`, `Purchase_Broadcast` и `Purchase_RPC` с одним аргументом `bool fromTablet` у каждого метода покупки. |
+| `NetworkLimiter` | Закрытые `int m_MaxProductBoxCount`, `m_MaxFurnitureBoxCount`, `m_MaxFloorBoxCount`. Публичные `IsEnoughSpaceToAddBox_ProductBoxBox(int incomingBoxCount)` и `IsEnoughSpaceToAddBox_ProductBoxBox(out int limitCount)` возвращают `bool`. При поиске второй перегрузки использовать тип параметра `Int32&`. |
+| `DeliveryManager` | `Delivery(CartData)`, публичные `float space`, `Action<List<GameObject>> OnDeliveryCompleted`, закрытое `Transform m_DeliveryPosition`. |
+| Ящики | `NetworkObjectGenerator.SpawnNetworkBox(Vector3, Quaternion, BoxData, int, int) → Box`, `Box.Data`, `Box.Racked`, `Box.Bounds`, `BoxData.UID`, `ProductID`, `ProductCount`, `NetworkBox.ViewId`, `RestockAreaBoxController.HasLeftArea`. |
+
+Для F1a сравнивать размер заказа с пределом, для F1b сравнивать **число уже купленных ящиков в зоне до покупки** с порогом. При пороге 50 и 49 ящиках на площадке заказ ещё двух проходит. Имя `incomingBoxCount` не доказывает, что штатный метод проверяет такую формулу или учитывает только зону. Перед применением проверить обе перегрузки и происхождение счётчика. Проверить влияние `m_MaxItemCount` на смешанную корзину. Сохранить проверки денег, времени, лицензий, мебели и полов.
+
+В тесте на 51 ящик сверить доставку по диапазонам `ShippingCost.ItemCount` (`Vector2Int`) и `ShippingPrice` (`float`). Значения диапазонов и штатный лимит из метаданных не видны. Сравнить момент вызовов покупки, изменения баланса, появления сетевых ящиков и завершения доставки. Выбрать одну точку принятия решения до списания. Не вызывать вручную все этапы RPC. Для расширения определить свободные места с учётом габаритов, препятствий и доступа грузчиков до размещения первой коробки. Проверить, где штатная доставка назначает координаты, и сверить их у обоих игроков.
+
+## F2 и F3. Сотрудники
+
+Штатный `HrEmployeeKind` перечисляет Restocker, CustomerHelper, Cashier, IceCreamHelper, Janitor, Baker, SecurityGuard и Courier. Отдельных значений для закупщика и сборщика в этой сборке нет.
+
+| Задача | Точки интеграции |
+|---|---|
+| Наём | Статические `HrHiring.CanHire`, `HiringCost`, `DailyWage`, `Hire` принимают `(HrEmployeeKind, int employeeId)`. У `EmployeeManager` есть `HireRestocker(int, float)`, `GetRestockerByID(int)`, `FireRestocker(int)`, `IsEmployeeHired(HrEmployeeKind, int)`. |
+| Сеть и движение | `__Project__.Scripts.Multiplayer.NetworkEmployeeManager` предоставляет `HireRestocker_Request(int, float)`, `FireRestocker_Request(int)`, `SpawnRestocker(Clerk, int, Vector3)`, `SyncEmployeeData_RPC(string)`. Возвращаемый NPC — `SupermarketSimulator.Clerk.Clerk`. Есть `EmployeeId`, `ManualUpdate()`, закрытые `m_NavmeshAgent` и `m_Animation`. У `ClerkAnimationController` есть `ManualUpdate()` и запись `Carrying`. |
+| Зарплата и баланс | `EmployeeManager.ChargeDailyWages() → PlayerPaymentData`, `EmployeeLevelManager.PayrollWage(HrEmployeeKind, int)`, `DayCycleManager.CurrentDay`, `MoneyManager.Money`, `MoneyTransition(float, MoneyManager.TransitionType, bool)`, `__Project__.Scripts.Multiplayer.NetworkMoneyManager.OnMoneyTransition_MasterRequest`. |
+
+Для новых ролей нужно отдельно связать идентификатор сотрудника с ролью, движением, анимацией и сетевым представлением. Штатный `SpawnRestocker` возвращает `Clerk`, хотя в сборке есть также класс `Restocker`. Проверить независимость от штатных грузчиков. Если штатная ведомость уже включает сотрудника, дополнительное списание недопустимо. Сверить расчётный день, увольнение, остановку работы и повторное подключение.
+
+## F2. Учёт запаса и заказ
+
+| Исходные данные | Проверенные символы |
+|---|---|
+| Цель в единицах товара | `RackManager.GetAllRackslotsWithLabel(int) → List<RackSlot>`, закрытый `InventoryManager.GetSlotBoxCapacity(RackSlot, int) → int`, `IDManager.ProductSO(int)` и `ProductSO.ProductAmountOnPurchase` |
+| Остаток | `RackSlotData.RackedBoxDatas` имеет тип `List<BoxData>`. Есть `RackSlotData.TotalProductCount`, `DisplayManager.GetDisplayedProductCount(int)`, `InventoryManager.Boxes`, `InventoryManager.DisplayedProductsDict`, `InventoryManager.GetInventoryAmountEach(int) → (int, int, int)`. |
+| Цена и подтверждение | `PriceManager.TotalBoxPrice(int) → float`, `ProductSO.BoxPrice`, `MarketShoppingCart.GetTotalPrice()`, `InventoryManager.OnPurchaseCompleted` типа `Action<bool>`, `OnInventoryChanged` типа `Action` и `DeliveryManager.OnDeliveryCompleted` |
+
+На тестовых остатках проверить, что вместимость измеряется в ящиках, а количество в заказе преобразуется в штуки по `ProductAmountOnPurchase`. Раздельно измерить состав каждой части кортежа и пересечение `InventoryManager.Boxes` со стеллажами. Суммирование общего остатка с его частями даёт риск двойного учёта. Отдельного подтверждённого реестра поставок в пути пока нет. Вести ожидаемое количество по принятому заказу и при появлении ящиков заменять его фактическим, сверяя `BoxData.UID` при перемещениях.
+
+До покупки заново проверить баланс, резерв и остаток бюджета дня с учётом доставки. Сверить округление цен игры с суммой в минимальных денежных единицах мода. Заказ закупщика не должен забирать товары из незавершённой корзины игрока.
+
+## F3. Сборка и передача заказа
+
+1. Для приёма есть `OrderManager.GeneratedOrderLists`, `OrderIssued`, `OrderRemoved`, `OrderDelivered`, `GetOrder(int)`. У `OrderListData` есть `ID`, `IsExpired`, `IsAttachedToBag` и `OrderItems` типа `List<OrderData>` с `ProductID` и `ProductCount`. Сверять занятость через `NetworkOrderManager.IsBeingWorkedOn(int, string, out string)`, `RegisterWorking(string, int)`, `UnregisterWorking(string, int)` и `SupermarketSimulator.Courier.CourierManager.IsClaimedByCourier(int)`. Атомарность регистрации из сигнатур не следует.
+2. Сначала проверить доступность всей партии. Для полок есть `DisplayManager.GetDisplaySlots(int, bool, List<DisplaySlot>)` и статический `OnlineOrderService.TryTakeProductIntoBag(DisplaySlot, OrderPaperBag, int, Vector3, Action<int,int>)`. Возможные результаты `OnlineOrderService.TakeProductStatus` включают `Success`, `NoProduct`, `BagFull` и `ItemNull`. Сетевой метод `NetworkOnlineOrderInteraction.TakeProductFromDisplay_Broadcast(int, int)` принимает идентификатор витрины и индекс места.
+3. Для недостающего количества на складе есть `RackSlot.WholesaleOrderRemoveProductFromBox(int) → int`, `NetworkRack.RemoveBoxFromRack_Broadcast(int, int)` и `OrderPaperBag.AddProduct(int)`. Проверить отдельно, что означает возвращённое число и кто рассылает изменения. Метод оптового заказа требует проверки на совместимость с онлайн-заказом. При нехватке освободить резерв под другие заказы и повторить попытку после изменения запаса.
+4. Упаковка доступна через статический `OnlineOrderService.SealBag(OrderPaperBag, OrderListData, Action<int,bool>)`. В пространстве имён `SupermarketSimulator.Courier` есть `Courier.CanReceiveBag`, `ReceiveBag(OrderPaperBag) → bool`, `RequestDispatch() → bool`, `NetworkCourier.GiveBag_Master(int bagViewId)` и `Dispatch_Master()`. Проверить одну цепочку передачи, включая случай отсутствия свободного курьера. Сборщик заканчивает работу при подтверждённой передаче. Расчёт с покупателем через `OnlineOrderService.SettleDelivery` — отдельный этап.
+
+## F5. Крупные стеллажи
+
+- Каталог и создание используют `RackSO : FurnitureSO`, `FurnitureSO.ID`, `FurniturePrefab`, `IDManager.FurnitureSO(int)` и `NetworkObjectGenerator.SpawnNetworkRack(FurnitureSO, Vector3, Quaternion, int) → GameObject`.
+- Геометрию и места связывают закрытое поле `Rack.m_RackSlots` типа `RackSlot[]`, свойство `Rack.RackSlots` типа `List<RackSlot>`, `GetIndexOfRackSlot(RackSlot)`, `GetRackSlotFromIndex(int)`, `RackSlot.InteractionPosition`, `RackSlot.Full` и `RackSlot.Data`.
+- Для синхронизации есть `RackData.FurnitureID`, `RackData.RackSlots` типа `List<RackSlotData>`, `NetworkRack.ViewId`, `RackDataUpdate_Broadcast()`, `RequestRackData_Broadcast(string)`, `ReceiveRackData_RPC(string, RackData)`, `RackManager.RegisterNetworkRack(Rack)`, `UnregisterNetworkRack(Rack)` и `OnRackCountChanged`.
+
+Для нового вида нужны согласованные идентификатор, габариты, коллайдеры, доступные грузчику позиции и одинаковый порядок мест у всех игроков до обработки содержимого. Изменение одного масштаба не добавляет мест в `RackData`. Проверить установку и удаление, заполнение последнего места, переход ящика в локальное представление на стеллаже, повторный вход и пересчёт цели закупки. Формат регистрации нового вида мебели и предел сериализации числа мест требуют проверки на тестовой сборке.

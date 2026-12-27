@@ -1,0 +1,173 @@
+using System;
+using System.Collections.Generic;
+using AllInOne.Core.Employees;
+using AllInOne.Core.Session;
+using AllInOne.Mod.Buying;
+using static AllInOne.Core.Employees.StockArea;
+
+Run("UID overlap, transit, street, storage and conflicting observations", Stock);
+Run("One multi-product shipment, exact contents, no repeat after restocking", Delivery);
+Run("Tiered freight, limits, reserve, daily cap across rehire and reset", Funding);
+Run("Confirm once, native debit and reentrant callback", Confirm);
+Run("Partial delivery, delayed or ambiguous debit and balance precision", Failure);
+
+static void Run(string test, Action check)
+{
+    check();
+    Console.WriteLine($"PASS {test}");
+}
+
+static void Check(bool ok, [System.Runtime.CompilerServices.CallerArgumentExpression(nameof(ok))] string? message = null)
+{
+    if (!ok) throw new InvalidOperationException(message);
+}
+
+static bool Unexpected(PurchaseOrder _) => throw new InvalidOperationException("Unexpected order");
+
+static (EmployeeRoster, Procurement) Shop()
+{
+    var roster = new EmployeeRoster();
+    Check(roster.TryHire(EmployeeRole.Buyer, "hire"));
+    return (roster, new Procurement(roster));
+}
+
+static SessionSnapshot State(EmployeeRoster roster, long budget = 1000, long reserve = 100,
+    int limit = 0, int zone = 0) => new(Guid.NewGuid(), 0, limit, zone, budget, reserve, roster.Snapshot());
+
+static List<ShippingRate> Rates() => new() { new(1, 2, 50), new(3, 50, 120) };
+
+static void Stock()
+{
+    var boxes = new BoxInventory();
+    boxes.Observe(1, 3, 10, Transit);
+    boxes.Observe(1, 3, 10, Unloading);
+    boxes.Observe(1, 3, 10, Warehouse);
+    boxes.Observe(1, 3, 10, Transit);
+    boxes.Observe(2, 3, 7, Unloading);
+    boxes.Observe(3, 3, 10, Transit);
+    var product = boxes.Product(3, 3, 10, 150, 3);
+    Check(product[Warehouse] == 10 && product[Unloading] == 7 && product[Transit] == 10);
+    Check(product.Total == 30);
+    var (roster, shop) = Shop();
+    Check(!shop.TryOrder(State(roster), 1, 1000, 1, new[] { product }, Rates(), Unexpected));
+    try { boxes.Observe(3, 9, 10, Warehouse); }
+    catch (InvalidOperationException) { return; }
+    throw new Exception("Conflicting UID accepted");
+}
+
+static void Delivery()
+{
+    var before = new BoxInventory();
+    before.Observe(4, 3, 10, Warehouse);
+    var (roster, shop) = Shop();
+    var orderStock = new[] { before.Product(3, 3, 10, 100, 0), before.Product(5, 1, 6, 200, 0) };
+    var after = new BoxInventory();
+    after.Observe(4, 3, 10, Warehouse);
+    var state = State(roster);
+    int calls = 0;
+    Check(shop.TryOrder(state, 1, 1000, 0, orderStock, Rates(), order =>
+    {
+        calls++;
+        Check(order.Cost == 520 && order.Boxes == 3 && order.Lines.Count == 2);
+        after.Observe(5, 3, 10, Unloading);
+        after.Observe(5, 3, 10, Transit);
+        after.Observe(6, 3, 10, Unloading);
+        Check(!after.Received(before, order));
+        var wrong = new BoxInventory();
+        wrong.Observe(4, 3, 10, Warehouse);
+        wrong.Observe(5, 3, 10, Transit);
+        wrong.Observe(6, 3, 10, Transit);
+        wrong.Observe(7, 5, 5, Transit);
+        Check(!wrong.Received(before, order));
+        var replaced = new BoxInventory();
+        replaced.Observe(5, 3, 10, Transit);
+        replaced.Observe(6, 3, 10, Transit);
+        replaced.Observe(7, 5, 6, Transit);
+        Check(!replaced.Received(before, order));
+        replaced.Observe(4, 3, 1, Warehouse);
+        Check(!replaced.Received(before, order));
+        after.Observe(7, 5, 6, Transit);
+        return after.Received(before, order);
+    }));
+    Check(calls == 1);
+    foreach (var area in new[] { Transit, Unloading, Warehouse })
+    {
+        after.Observe(7, 5, 6, area);
+        var current = new[] { after.Product(3, 3, 10, 100, 0), after.Product(5, 1, 6, 200, 0) };
+        Check(!shop.TryOrder(state, 1, 480, 2, current, Rates(), Unexpected));
+    }
+}
+
+static void Funding()
+{
+    var (roster, shop) = Shop();
+    ProductStock[] Shortage() => new[] { new ProductStock(8, 9, 8, 100) };
+    var state = State(roster, 400, 100, 3, 50);
+    Check(!shop.TryOrder(state, 1, 900, 50, Shortage(), Rates(), Unexpected));
+    Check(!shop.TryOrder(state, 1, 100, 49, Shortage(), Rates(), Unexpected));
+    Check(!shop.TryOrder(state, 1, 249, 49, Shortage(), Rates(), Unexpected));
+    Check(!shop.TryOrder(state, 1, 900, 49, Shortage(), new(), Unexpected));
+    int attempts = 0;
+    Check(!shop.TryOrder(state, 1, 900, 49, Shortage(), Rates(), _ => { attempts++; return false; }));
+    Check(attempts == 1);
+    Check(!shop.TryOrder(state, 1, 900, 49, Array.Empty<ProductStock>(), Rates(), Unexpected));
+    Check(shop.TryOrder(state, 1, 900, 49, Shortage(), Rates(), o => o.Boxes == 2 && o.Cost == 250));
+    Check(roster.TryFire(EmployeeRole.Buyer, "fire"));
+    Check(!shop.TryOrder(State(roster), 1, 900, 0, Shortage(), Rates(), Unexpected));
+    Check(roster.TryHire(EmployeeRole.Buyer, "return"));
+    Check(shop.TryOrder(state, 1, 900, 0, Shortage(), Rates(), o => o.Boxes == 1 && o.Cost == 150));
+    Check(!shop.TryOrder(state, 1, 900, 0, Shortage(), Rates(), Unexpected));
+    Check(shop.TryOrder(State(roster, limit: 3), 2, 900, 0, Shortage(), Rates(), o => o.Boxes == 3 && o.Cost == 420));
+}
+
+static PurchaseOrder Invoice() =>
+    new("sample", new List<PurchaseLine> { new(new ProductStock(2, 1, 1, 345), 1) }, 1, 395);
+
+static void Confirm()
+{
+    var (_, shop) = Shop();
+    var invoice = Invoice();
+    float balance = 20;
+    int deliveries = 0, charges = 0;
+    bool Deliver()
+    {
+        deliveries++;
+        Check(!shop.Settle(invoice, 0, balance, () => balance, Deliver, _ => charges++));
+        return true;
+    }
+    Check(shop.Settle(invoice, 100, balance, () => balance, Deliver, amount => { balance -= amount; charges++; }));
+    Check(deliveries == 1 && charges == 1 && Procurement.Cents(balance) == 1605);
+    Check(shop.Settle(invoice, 100, balance, () => balance, () => { balance -= 3.95f; return true; }, _ => charges++));
+    Check(charges == 1 && Procurement.Cents(balance) == 1210 && !shop.Uncertain);
+}
+
+static void Failure()
+{
+    var invoice = Invoice();
+    foreach (int fault in new[] { 0, 1, 2, 3, 4 })
+    {
+        var (_, shop) = Shop();
+        float balance = 20;
+        int deliveries = 0, charges = 0;
+        bool Deliver()
+        {
+            deliveries++;
+            if (fault == 1) balance -= 2;
+            if (fault == 2) throw new ApplicationException();
+            return fault != 0;
+        }
+        void Debit(float amount)
+        {
+            charges++;
+            if (fault == 3) throw new ApplicationException();
+        }
+        bool Attempt() => shop.Settle(invoice, 0, balance, () => balance, Deliver, Debit);
+        Check(!shop.Settle(invoice, 0, balance + 1, () => balance, Deliver, Debit));
+        Check(!shop.Settle(invoice, 0, 1e12f, () => 1e12f, Deliver, Debit));
+        Check(!shop.Settle(invoice, 1606, balance, () => balance, Deliver, Debit));
+        Check(!shop.Uncertain && deliveries == 0);
+        try { Check(!Attempt()); }
+        catch (ApplicationException) when (fault is 2 or 3) { }
+        Check(shop.Uncertain && !Attempt() && deliveries == 1 && charges == (fault >= 3 ? 1 : 0));
+    }
+}

@@ -1,0 +1,17 @@
+<Project>
+  <PropertyGroup>
+    <InteropDir Condition="'$(InteropDir)' == ''">$(MSBuildThisFileDirectory)../../.plan/interop</InteropDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Unity's generated types include compiler attributes also defined by .NET. -->
+    <Reference Include="$(InteropDir)/UnityEngine.*.dll;$(InteropDir)/UnityEngine.dll" Aliases="unity" Private="false" />
+    <Reference Include="$(InteropDir)/Assembly-CSharp*.dll;$(InteropDir)/Il2Cpp*.dll;$(InteropDir)/Photon*.dll;$(InteropDir)/Unity.TextMeshPro.dll;$(InteropDir)/Unity.InputSystem.dll" Private="false" />
+  </ItemGroup>
+  <Target Name="CheckGameReferences" BeforeTargets="PrepareForBuild">
+    <ItemGroup>
+      <RequiredInterop Include="Assembly-CSharp;Il2Cppmscorlib;UnityEngine.CoreModule;Photon3Unity3D;PhotonRealtime;PhotonUnityNetworking" />
+    </ItemGroup>
+    <Error Condition="!Exists('$(InteropDir)/%(RequiredInterop.Identity).dll')"
+           Text="Missing game interop $(InteropDir)/%(RequiredInterop.Identity).dll. Set -p:InteropDir=... to the generated interop directory. Offline tests can build their own projects directly." />
+  </Target>
+</Project>

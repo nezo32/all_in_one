@@ -1,0 +1,98 @@
+using System;
+using System.Collections.Generic;
+using AllInOne.Core.Employees;
+using AllInOne.Core.Session;
+using AllInOne.Mod.Staff;
+
+static void Check(bool value, [System.Runtime.CompilerServices.CallerArgumentExpression(nameof(value))] string? why = null)
+{
+    if (!value) throw new InvalidOperationException(why);
+}
+
+foreach (var price in new[] { float.NaN, float.PositiveInfinity, -1f, 0f, 0.001f, 1.123f })
+    Check(!StaffFunds.TryPrice(price, out _));
+Check(StaffFunds.TryPrice(123.45f, out long cost) && cost == 12345);
+
+var funds = new StaffFunds();
+var roster = new EmployeeRoster();
+var visible = new HashSet<EmployeeRole>();
+float balance = 1000;
+int charges = 0;
+bool navReady = false;
+bool Charge(long cents) => funds.TryDebit(cents, () => balance, amount =>
+{
+    charges++;
+    balance -= amount;
+});
+var host = new SessionHost(roster, (role, hire) => hire
+    ? funds.TryHire(() => navReady && visible.Add(role), () => Charge(10000), () => visible.Remove(role))
+    : visible.Remove(role));
+SessionCommand Command(SessionAction action, EmployeeRole role)
+{
+    var state = host.Snapshot();
+    return new SessionCommand(state.SessionId, state.Version, Guid.NewGuid(), action, (long)role);
+}
+
+Check(host.Apply(1, Command(SessionAction.Hire, EmployeeRole.Buyer)) == CommandResult.Rejected);
+Check(visible.Count == 0 && charges == 0);
+navReady = true;
+foreach (var role in new[] { EmployeeRole.Buyer, EmployeeRole.Picker })
+{
+    var hire = Command(SessionAction.Hire, role);
+    var race = Command(SessionAction.Hire, role);
+    Check(host.Apply(2, hire) == CommandResult.Applied);
+    Check(host.Apply(2, hire) == CommandResult.Duplicate);
+    Check(host.Apply(1, race) == CommandResult.Conflict);
+    Check(host.Apply(1, Command(SessionAction.Hire, role)) == CommandResult.Rejected);
+    Check(roster.IsHired(role) && visible.Contains(role));
+    Check(host.TryPay(role, 1, 5000, Charge));
+    Check(!host.TryPay(role, 1, 5000, Charge));
+    Check(host.Apply(1, Command(SessionAction.Fire, role)) == CommandResult.Applied);
+    Check(!visible.Contains(role) && !roster.IsHired(role));
+    Check(!host.TryPay(role, 2, 5000, Charge));
+    Check(host.Apply(2, Command(SessionAction.Hire, role)) == CommandResult.Applied);
+    Check(!host.TryPay(role, 1, 5000, Charge));
+    Check(host.TryPay(role, 2, 5000, Charge));
+}
+Check(charges == 8 && balance == 400 && visible.Count == 2);
+Console.WriteLine("PASS hire, concurrent requests, dismissal, rehire, repeated payroll");
+
+balance = 1;
+Check(!funds.TryHire(() => true, () => Charge(10000), () => visible.Clear()));
+Check(visible.Count == 0 && charges == 8 && !funds.Uncertain);
+balance = float.MaxValue;
+Check(!Charge(10000) && charges == 8 && !funds.Uncertain);
+balance = 100;
+Check(!funds.TryDebit(1000, () => balance, _ => charges++));
+Check(funds.Uncertain && !Charge(1000) && charges == 9);
+bool cleaned = false;
+var interrupted = new StaffFunds();
+try
+{
+    interrupted.TryHire(() => true, () =>
+        interrupted.TryDebit(1000, () => balance, _ => throw new TimeoutException()), () => cleaned = true);
+    throw new InvalidOperationException("Expected exception");
+}
+catch (TimeoutException) { }
+Check(cleaned && interrupted.Uncertain && !interrupted.TryDebit(1000, () => balance, _ => charges++));
+Check(charges == 9);
+Console.WriteLine("PASS affordability, precision, missing confirmation, no replay after timeout");
+
+var id = Guid.NewGuid();
+var pose = new StaffPose(EmployeeRole.Picker, 98, -1, 2, 3, 90, 0.53f, true, 42);
+byte[] packet = pose.Encode(id, 7);
+Check(packet.Length == StaffPose.Size);
+Check(StaffPose.TryRead(packet, id, 7, out var decoded) && decoded == pose);
+Check(!StaffPose.TryRead(packet, Guid.NewGuid(), 7, out _));
+Check(!StaffPose.TryRead(packet, id, 8, out _));
+Check(!StaffPose.TryRead(packet[..^1], id, 7, out _));
+packet[0] ^= 1;
+Check(!StaffPose.TryRead(packet, id, 7, out _));
+foreach (var invalid in new[]
+{
+    pose with { Role = (EmployeeRole)11 }, pose with { X = float.NaN },
+    pose with { Y = float.PositiveInfinity }, pose with { Z = -1e6f },
+    pose with { Sequence = 0 }, pose with { Speed = -1 }, pose with { Yaw = 500 }
+})
+    Check(!StaffPose.TryRead(invalid.Encode(id, 7), id, 7, out _));
+Console.WriteLine("PASS pose round trip, stale session and version, malformed data");

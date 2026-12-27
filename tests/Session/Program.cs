@@ -1,0 +1,232 @@
+using System;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using AllInOne.Core.Employees;
+using AllInOne.Core.Session;
+using static AllInOne.Core.Session.SessionAction;
+using static AllInOne.Core.Session.CommandResult;
+
+Run("equal player rights and independent settings", Settings);
+Run("actor identity, stale versions and replay", Conflicts);
+Run("concurrent hire, debit and dismissal", Employees);
+Run("native refusal and reentrancy", Callbacks);
+Run("reconnect and snapshot authority", Reconnect);
+Run("malformed commands and packets", InvalidData);
+
+static void Run(string name, Action test)
+{
+    test();
+    Console.WriteLine($"PASS {name}");
+}
+
+static void Check(bool condition, [System.Runtime.CompilerServices.CallerArgumentExpression(nameof(condition))] string? message = null)
+{
+    if (!condition) throw new InvalidOperationException(message);
+}
+
+static SessionHost Create() => new(new EmployeeRoster(), (_, _) => true);
+
+static SessionCommand Command(SessionSnapshot state, SessionAction action, long value, Guid? id = null) =>
+    new(state.SessionId, state.Version, id ?? Guid.NewGuid(), action, value);
+
+static SessionSnapshot Send(SessionHost host, int sender, SessionAction action, long value)
+{
+    var before = host.Snapshot();
+    var command = Command(before, action, value);
+    Check(SessionCodec.TryDecodeCommand(SessionCodec.Encode(command), out var decoded));
+    Check(command.Equals(decoded));
+    Check(host.Apply(sender, decoded) == Applied);
+    var after = host.Snapshot();
+    Check(after.Version == before.Version + 1);
+    Check(host.Apply(sender, decoded) == Duplicate && host.Snapshot().Equals(after));
+    Check(SessionCodec.TryDecodeSnapshot(SessionCodec.Encode(after), out var copy));
+    Check(copy.Equals(after));
+    return copy;
+}
+
+static void Settings()
+{
+    var host = Create();
+    var initial = host.Snapshot();
+    Check(initial.Version == 0 && initial.OrderLimit == 0 && initial.UnloadingLimit == 0);
+    foreach (int player in new[] { 1, 2 })
+    {
+        Check(Send(host, player, SetOrderLimit, 60).UnloadingLimit == 0);
+        Check(Send(host, player, SetUnloadingLimit, 80).OrderLimit == 60);
+        Check(Send(host, player, SetOrderLimit, 65).UnloadingLimit == 80);
+        Check(Send(host, player, SetDailyBudget, long.MaxValue).DailyBudget == long.MaxValue);
+        var snapshot = Send(host, player, SetMinimumBalance, 5_000_000_000);
+        Check(snapshot.MinimumBalance == 5_000_000_000 && snapshot.DailyBudget == long.MaxValue);
+        Check(snapshot.OrderLimit == 65 && snapshot.UnloadingLimit == 80);
+        Check(Send(host, player, SetOrderLimit, 0).UnloadingLimit == 80);
+        Check(Send(host, player, SetUnloadingLimit, 0).OrderLimit == 0);
+        foreach (var role in Enum.GetValues<EmployeeRole>())
+        {
+            Send(host, player, Hire, (long)role);
+            Send(host, player, Fire, (long)role);
+        }
+    }
+}
+
+static void Conflicts()
+{
+    var host = Create();
+    var initial = host.Snapshot();
+    var command = Command(initial, SetUnloadingLimit, int.MaxValue);
+    Check(host.Apply(0, command) == Invalid);
+    Check(host.Apply(-1, command) == Invalid);
+    Check(host.Apply(1, Command(Create().Snapshot(), Hire, 0)) == Invalid);
+    Check(host.Apply(1, command) == Applied);
+    var current = host.Snapshot();
+    Check(current.UnloadingLimit == int.MaxValue);
+    Check(host.Apply(2, Command(initial, SetOrderLimit, 99)) == Conflict);
+    Check(host.Apply(1, Command(current, SetOrderLimit, 99, command.CommandId)) == Duplicate);
+    Check(host.Snapshot().Equals(current));
+    Check(host.Apply(2, Command(current, SetOrderLimit, 99, command.CommandId)) == Applied);
+    Check(host.Snapshot().OrderLimit == 99);
+}
+
+static void Employees()
+{
+    int hires = 0, fires = 0, payments = 0;
+    var host = new SessionHost(new EmployeeRoster(), (role, hire) =>
+    {
+        if (hire) Interlocked.Increment(ref hires);
+        else Interlocked.Increment(ref fires);
+        return true;
+    });
+    bool Debit(long amount)
+    {
+        Check(amount == 125);
+        Interlocked.Increment(ref payments);
+        return true;
+    }
+    foreach (var role in Enum.GetValues<EmployeeRole>())
+    {
+        var before = host.Snapshot();
+        var results = new CommandResult[2];
+        Parallel.For(0, 2, i => results[i] = host.Apply(i + 1, Command(before, Hire, (long)role)));
+        Check(results.Contains(Applied) && results.Contains(Conflict));
+        Check(!host.TryPay(role, 0, 125, _ => false));
+        Check(host.Snapshot().Version == before.Version + 1);
+        int paid = 0;
+        Parallel.For(0, 10, i =>
+        {
+            if (host.TryPay(role, 0, 125, Debit)) Interlocked.Increment(ref paid);
+        });
+        Check(paid == 1 && host.Snapshot().Version == before.Version + 2);
+        Send(host, 2, Fire, (long)role);
+        Check(!host.TryPay(role, 1, 125, Debit));
+        Send(host, 1, Hire, (long)role);
+        Check(!host.TryPay(role, 0, 125, Debit));
+        Check(host.TryPay(role, 1, 125, Debit));
+        Check(!host.TryPay(role, 0, 125, Debit));
+        Send(host, 1, Fire, (long)role);
+    }
+    Check(hires == 4 && fires == 4 && payments == 4);
+}
+
+static void Callbacks()
+{
+    SessionHost host = null!;
+    int calls = 0;
+    host = new SessionHost(new EmployeeRoster(), (role, hire) =>
+    {
+        calls++;
+        Check(role == EmployeeRole.Picker && hire);
+        Check(host.Apply(2, Command(host.Snapshot(), SetOrderLimit, 99)) == Busy);
+        return calls == 2;
+    });
+    var before = host.Snapshot();
+    var command = Command(before, Hire, (long)EmployeeRole.Picker);
+    Check(host.Apply(1, command) == Rejected);
+    Check(host.Apply(1, command) == Duplicate);
+    Check(host.Snapshot().Equals(before));
+    Send(host, 1, Hire, (long)EmployeeRole.Picker);
+    Check(host.TryPay(EmployeeRole.Picker, 1, 10, _ =>
+    {
+        Check(host.Apply(1, Command(host.Snapshot(), Fire, (long)EmployeeRole.Picker)) == Busy);
+        return true;
+    }));
+    Check(calls == 2 && host.Snapshot().Version == 2);
+}
+
+static void Reconnect()
+{
+    var host = Create();
+    var old = Send(host, 2, SetOrderLimit, 51);
+    Send(host, 1, SetDailyBudget, 100);
+    Send(host, 2, Hire, (long)EmployeeRole.Buyer);
+    Check(host.TryPay(EmployeeRole.Buyer, 0, 10, _ => true));
+    Send(host, 1, Hire, (long)EmployeeRole.Picker);
+    Check(host.TryPay(EmployeeRole.Picker, int.MaxValue, 10, _ => true));
+    Send(host, 2, Fire, (long)EmployeeRole.Picker);
+    Check(SessionCodec.IsSnapshotRequest(SessionCodec.SnapshotRequest()));
+    Check(SessionCodec.TryDecodeSnapshot(SessionCodec.Encode(host.Snapshot()), out var latest));
+    var replica = new SessionReplica();
+    Check(!replica.TryAccept(2, 1, latest) && !replica.TryAccept(0, 0, latest));
+    Check(!replica.TryAccept(1, 1, default) && replica.Current == null);
+    Check(replica.TryAccept(1, 1, old) && replica.TryAccept(1, 1, latest));
+    Check(!replica.TryAccept(1, 1, old) && !replica.TryAccept(1, 1, latest));
+    var other = Create();
+    for (int i = 0; i <= latest.Version; i++) Send(other, 1, SetOrderLimit, i);
+    Check(!replica.TryAccept(1, 1, other.Snapshot()));
+    Check(replica.Current.Equals(host.Snapshot()));
+    var rejoined = new SessionReplica();
+    Check(rejoined.TryAccept(1, 1, latest));
+    Check(rejoined.Current.Equals(host.Snapshot()));
+    Check(latest.Roster.BuyerHired && !latest.Roster.PickerHired);
+    Check(latest.Roster.BuyerPaidPeriod == 0 && latest.Roster.PickerPaidPeriod == int.MaxValue);
+}
+
+static void InvalidData()
+{
+    var host = Create();
+    var state = host.Snapshot();
+    foreach (var command in new[]
+    {
+        default, Command(state, SetOrderLimit, (long)int.MaxValue + 1),
+        Command(state, SetMinimumBalance, -1), Command(state, SetDailyBudget, -1),
+        Command(state, SetUnloadingLimit, -1), Command(state, Hire, 2), Command(state, Fire, 1L << 32),
+        Command(state, (SessionAction)255, 0), Command(state, Hire, 0, Guid.Empty)
+    })
+    {
+        Check(!command.IsValid && host.Apply(1, command) == Invalid);
+    }
+    Check(state.Equals(host.Snapshot()));
+    static void Reject(byte[]? bytes)
+    {
+        Check(!SessionCodec.TryDecodeCommand(bytes, out _));
+        Check(!SessionCodec.TryDecodeSnapshot(bytes, out _));
+        Check(!SessionCodec.IsSnapshotRequest(bytes));
+    }
+    Reject(null);
+    var request = SessionCodec.SnapshotRequest();
+    var action = SessionCodec.Encode(Command(state, Hire, 0));
+    var snapshot = SessionCodec.Encode(state);
+    foreach (var bytes in new[] { request, action, snapshot })
+    {
+        for (int i = 0; i < bytes.Length; i++) Reject(bytes[..i]);
+        Reject(bytes.Append((byte)0).ToArray());
+        for (int i = 0; i < 5; i++)
+        {
+            var bad = bytes.ToArray();
+            bad[i] = 255;
+            Reject(bad);
+        }
+    }
+    // v1 fields: invalid role, action code, signed values, roster flags and paid period sentinel.
+    foreach (int i in new[] { 28, 45, 46, 53 })
+    {
+        var bad = action.ToArray();
+        bad[i] = 255;
+        Reject(bad);
+    }
+    foreach (int i in new[] { 28, 32, 36, 44, 52, 53, 54, 58 })
+    {
+        var bad = snapshot.ToArray();
+        bad[i] = 254;
+        Reject(bad);
+    }
+}

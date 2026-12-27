@@ -1,0 +1,76 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using AllInOne.Mod.Delivery;
+
+static void Check(bool condition, string description)
+{
+    if (!condition) throw new Exception(description);
+}
+
+const int side = 750;
+const int stride = side + DeliverySurvey.AisleMm;
+var old = new HashSet<Landing>();
+Landing? Probe(int x, int z)
+{
+    var point = new Landing(x, .02f, z);
+    if (old.Contains(point) || x > 3000 || z < -5000) return null;
+    return point;
+}
+
+void Receive(int boxes)
+{
+    var plan = DeliverySurvey.Plan(boxes, side, 11, 15, Probe);
+    Check(plan?.Length == boxes, "incomplete delivery");
+    Check(plan!.SequenceEqual(DeliverySurvey.Plan(boxes, side, 11, 15, Probe)!), "different replay");
+    foreach (var point in plan!)
+    {
+        Check(point.X <= 3000 && point.Z >= -5000, "used inaccessible ground");
+        Check(old.All(prior => Math.Abs(prior.X - point.X) >= side ||
+            Math.Abs(prior.Z - point.Z) >= stride), "blocked a box or aisle");
+        Check(old.Add(point), "duplicate landing");
+    }
+}
+
+foreach (var count in new[] { 49, 50, 51, 60, 80 })
+{
+    old.Clear();
+    Receive(count);
+    Check(old.Count == count, "empty lot");
+}
+Console.WriteLine("PASS 49/50/51/60/80 and full layouts with blocked cells and clear aisles");
+foreach (var count in new[] { 49, 50 })
+{
+    old.Clear();
+    Receive(count);
+    var saved = old.ToArray();
+    Receive(51 - count);
+    Check(old.Count == 51 && saved.All(old.Contains), "lost an earlier box");
+    Receive(1);
+    Check(old.Count == 52 && saved.All(old.Contains), "second extension");
+}
+Console.WriteLine("PASS 49+2, 50+1 and 51+1 preserving old positions");
+
+old.Clear();
+Check(DeliverySurvey.Plan(3, side, 2, 2, (x, z) => x == 0 ? Probe(x, z) : null) == null,
+    "partially filled an impossible order");
+int probes = 0;
+Check(DeliverySurvey.Plan(int.MaxValue, side, int.MaxValue, int.MaxValue,
+    (_, _) => { ++probes; return null; }) == null && probes == 0, "unbounded survey");
+Check(DeliverySurvey.Plan(2, side, 4, 4, (x, z) => { ++probes; return Probe(x, z); })?.Length == 2 &&
+    probes == 2, "did not stop at complete layout");
+Console.WriteLine("PASS unavailable area, bounded work, early completion");
+
+var order = new DeliveryManifest();
+order.Existing(44);
+Check(order.Add(2, 1, 12, 1) && order.Add(2, 1, 12, 1) && order.Add(3, 1, 5, 2), "cart");
+Check(!order.Add(2, int.MaxValue, 12, 1) && !order.Add(2, 1, 12, 3) &&
+    !order.Add(2, 1, 11, 1) && !order.Add(2, -1, 12, 1) && order.Total == 3, "invalid line");
+Check(!order.Claim(44, 2, 12, 1, -1, -1) && !order.Claim(45, 2, 12, 1, 234, -1) &&
+    !order.Claim(45, 2, 12, 1, -1, 0) && !order.Claim(45, 2, 11, 1, -1, -1) &&
+    !order.Claim(45, 2, 12, 2, -1, -1) && !order.Claim(45, 4, 12, 1, -1, -1) &&
+    order.Placed == 0, "old, restored, racked or unrelated box claimed");
+Check(order.Claim(45, 2, 12, 1, -1, -1) && !order.Claim(45, 2, 12, 1, -1, -1) &&
+    order.Claim(46, 3, 5, 2, -1, -1) && order.Claim(47, 2, 12, 1, -1, -1) &&
+    !order.Claim(48, 2, 12, 1, -1, -1) && order.Placed == order.Total, "batch accounting");
+Console.WriteLine("PASS current purchase only, repeated lines, UID, view, slot, product, pack and size");
