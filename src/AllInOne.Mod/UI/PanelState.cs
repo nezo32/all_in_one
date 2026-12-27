@@ -10,17 +10,35 @@ internal sealed class PanelInput
     private Guid? session;
     private long? version;
     private int drawn, used = -1, cancelled = -1;
-    private bool valid;
+    private bool valid, deferredSupplyFocus;
 
     public void Bind(SessionSnapshot? state, int frame)
     {
+        if (session != state?.SessionId || state is not { SupplyReview: > 0 }) deferredSupplyFocus = false;
         session = state?.SessionId;
         version = state?.Version;
         valid = true;
         drawn = frame;
     }
 
-    public void Reset() => valid = false;
+    public void Reset() => valid = deferredSupplyFocus = false;
+
+    // A user selection, even one that disappears before the next redraw,
+    // supersedes a pending return to the embedded review button.
+    public void ObserveFocus(PanelFocus? focus)
+    {
+        if (focus is not { Index: null, Foreign: false }) deferredSupplyFocus = false;
+    }
+
+    public bool RestoreSupplyFocus(PanelFocus previous, bool wasReviewing, bool reviewing, bool refreshing)
+    {
+        bool restore = !previous.Foreign && (previous.Index.HasValue ? wasReviewing != reviewing : deferredSupplyFocus);
+        deferredSupplyFocus = restore && !reviewing && refreshing;
+        // Claim the redraw even while disabled so ordinary Tab fallback
+        // cannot advance to an unrelated control.
+        return restore;
+    }
+
     public bool Current(SessionSnapshot? state) =>
         valid && session == state?.SessionId && version == state?.Version;
 
@@ -79,6 +97,20 @@ internal readonly record struct PanelNotices(bool HasSnapshot, string? Notice, i
     public string? Review => Order is int id ? $"Заказ №{id}. Вручную сверьте пакет и статус доставки." : null;
     public int ShopHeight => Shop == null ? 0 : 48;
     public int Height => ShopHeight + (Order.HasValue ? 48 : 0);
+}
+
+// Keep the second click outside the entire original hit area, including when
+// the inline status footer appears while waiting for the host.
+internal readonly record struct SupplyLayout(float Width, float Height, bool Compact)
+{
+    public float Inset => Compact ? 4 : 8;
+    public float FirstWidth => Compact ? 166 : 180;
+    public float ConfirmWidth => Compact ? 124 : 152;
+    public float ConfirmX => Width - Inset - ConfirmWidth;
+    public float FirstX => ConfirmX - 8 - FirstWidth;
+    public float TextWidth => FirstX - Inset - 8;
+    public float ButtonHeight => Compact ? Height - 2 : 46;
+    public float ButtonTop => (Height - ButtonHeight) / 2;
 }
 
 internal static class PanelLayout

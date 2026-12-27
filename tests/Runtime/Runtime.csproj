@@ -11,6 +11,7 @@
     <Compile Include="../Network/PhotonDoubles.cs" Link="PhotonDoubles.cs" />
     <Compile Include="../SaveBinding/NativeDoubles.cs" Link="NativeDoubles.cs" />
     <Compile Include="../../src/AllInOne.Mod/Persistence/SaveBinding.cs" Link="SaveBinding.cs" />
+    <Compile Include="../../src/AllInOne.Mod/Persistence/NativeSolo.cs" Link="NativeSolo.cs" />
     <Compile Include="../../src/AllInOne.Mod/Persistence/NativeSnapshot.cs" Link="NativeSnapshot.cs" />
     <Compile Include="../../src/AllInOne.Mod/Picking/PickHistory.cs" Link="PickHistory.cs" />
     <Compile Include="../../src/AllInOne.Mod/Picking/PickProgress.cs" Link="PickProgress.cs" />
@@ -18,6 +19,7 @@
     <Compile Include="../../src/AllInOne.Mod/Racks/RackLayout.cs" Link="RackLayout.cs" />
     <Compile Include="../../src/AllInOne.Mod/Racks/RackPairs.cs" Link="RackPairs.cs" />
     <Compile Include="../../src/AllInOne.Mod/Buying/Procurement.cs" Link="Procurement.cs" />
+    <Compile Include="../../src/AllInOne.Mod/Buying/SupplyWatch.cs" Link="SupplyWatch.cs" />
     <Compile Include="../../src/AllInOne.Mod/Staff/StaffFunds.cs" Link="StaffFunds.cs" />
     <Compile Include="../../src/AllInOne.Mod/Staff/StaffStatus.cs;../../src/AllInOne.Mod/Staff/StaffPose.cs" Link="%(Filename)%(Extension)" />
     <Compile Include="../../src/AllInOne.Mod/UI/StaffActivity.cs" Link="StaffActivity.cs" />

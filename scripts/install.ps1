@@ -263,6 +263,7 @@ if ($mode -eq 'Install') {
         if ([Console]::OpenStandardInput().ReadByte() -ne 1) { throw 'Setup receipt not confirmed.' }
     }
     else {
+        Write-Warning 'Back up the shop save and its AllInOne folder separately before playing. RC4 writes AIOS v2. All players need RC4 (protocol 3).'
         Write-Host "Backup: $backup"
         Write-Host "Manifest SHA-256: $ManifestHash"
     }
@@ -275,7 +276,10 @@ if ($plan.Game -ne $game -or $plan.Loader -ne $loaderHash -or $plan.Build -ne '2
 Assert-Snapshot
 switch ($mode) {
     Verify { Assert-Installed }
-    Rollback { Undo-Changes @($plan.AddedFiles.Keys) $plan.AddedDirectories }
+    Rollback {
+        Write-Warning 'Rollback removes the mod and loader. Keep a separate backup of the shop save and its AllInOne folder. Older versions need a matching pre-RC4 copy.'
+        Undo-Changes @($plan.AddedFiles.Keys) $plan.AddedDirectories
+    }
     Install {
         Assert-GameStopped
         Assert-CleanGame

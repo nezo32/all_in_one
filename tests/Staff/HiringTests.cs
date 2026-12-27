@@ -166,5 +166,27 @@ internal static class HiringTests
         EmployeeManager.Instance.ChargeDailyWages();
         Check(money.Money == 775 && money.Transitions == 3 && money.NetworkMoneyManager.Requests == 2);
         Console.WriteLine("PASS deferred payroll publishes a block, cancels peer hire and cannot charge twice");
+
+        money.Deferred = false;
+        PhotonNetwork.InRoom = PhotonNetwork.IsMasterClient = false;
+        PhotonNetwork.CurrentRoom = null;
+        PhotonNetwork.LocalPlayer = PhotonNetwork.MasterClient = null;
+        PhotonNetwork.Sent.Clear();
+        long generation = 1;
+        PhotonAuthority.NativeGeneration = () => generation;
+        var local = staff.CreateHost();
+        var solo = local.Snapshot();
+        var hire = new SessionCommand(solo.SessionId, solo.Version, Guid.NewGuid(),
+            SessionAction.Hire, (long)buyer, 10000, 2500);
+        Check(local.Apply(1, hire) == CommandResult.Applied && local.Apply(1, hire) == CommandResult.Duplicate);
+        staff.Apply(local.Snapshot());
+        staff.Update(local, () => { });
+        Check(money.Transitions == 4 && money.Money == 675 && StaffAvatar.Live == 1 &&
+            PhotonNetwork.Sent.Count == 0 && PhotonNetwork.NetworkingClient.Handlers.Count == 0);
+        ++generation;
+        EmployeeManager.Instance.ChargeDailyWages();
+        Check(money.Transitions == 4 && money.Money == 675 && money.NetworkMoneyManager.Requests == 2);
+        PhotonAuthority.NativeGeneration = null;
+        Console.WriteLine("PASS native hiring once without poses, payroll cannot cross local loads");
     }
 }

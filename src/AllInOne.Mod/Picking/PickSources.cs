@@ -73,12 +73,13 @@ internal sealed class PickSources
 
     private static bool Available(DisplaySlot slot) => !slot.m_OccupiedRestocker &&
         !slot.OccupiedBaker && slot.Display && !slot.Display.IsPlacingMode && !slot.Display.m_IsOccupied &&
-        slot.Display.OwnNetworkDisplay && !slot.Display.OwnNetworkDisplay.IsNetworkOccupied;
+        (slot.Display.OwnNetworkDisplay ? !slot.Display.OwnNetworkDisplay.IsNetworkOccupied : PhotonAuthority.Current.Native);
 
     private static int Available(RackSlot slot, int id)
     {
-        if (!slot || !slot.OwnRack || slot.OwnRack.IsPlacingMode || !slot.OwnRack.OwnNetworkRack ||
-            slot.OwnRack.OwnNetworkRack.IsNetworkOccupied || !slot.HasProduct || slot.Data.ProductID != id)
+        if (!slot || !slot.OwnRack || slot.OwnRack.IsPlacingMode ||
+            (slot.OwnRack.OwnNetworkRack ? slot.OwnRack.OwnNetworkRack.IsNetworkOccupied : !PhotonAuthority.Current.Native) ||
+            !slot.HasProduct || slot.Data.ProductID != id)
             return 0;
         var boxes = slot.Boxes;
         for (int i = 0; i < boxes.Count; i++)

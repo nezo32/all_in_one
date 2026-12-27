@@ -74,6 +74,7 @@ public sealed class Plugin : BasePlugin
         synchronized is { } current && current.OrderLimit == orderLimit && current.ZoneLimit == unloadingLimit;
 
     internal void ReportReady(string role) => Log.LogInfo($"All In One shop session ready ({role}).");
+    internal void ReportSession(string message) => Log.LogInfo(message);
 
     private void LocalChanged(object? sender, EventArgs args)
     {

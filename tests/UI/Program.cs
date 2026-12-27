@@ -33,6 +33,7 @@ Check(ComputerAccess.InHiring(true, true, null) && ComputerAccess.InHiring(true,
       "Current tab and visible hiring content, with fallback for standalone PC");
 Console.WriteLine("PASS F8 outside hint, local and remote computer guards, hiring tab selection");
 HiringTests.Run();
+SupplyTests.Run();
 
 int paidActions = 0;
 long now = 0;

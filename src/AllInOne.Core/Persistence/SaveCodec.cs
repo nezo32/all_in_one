@@ -10,11 +10,13 @@ namespace AllInOne.Core.Persistence;
 internal static class SaveCodec
 {
     private const int Magic = 0x534f4941; // AIOS
-    private const int Version = 1;
+    private const int Version = 2;
     private const int ChecksumLength = 32;
     private const int MaxEntries = ShopLedger.MaxEntries, MaxIdBytes = ShopLedger.MaxIdBytes, MaxPairs = 512;
     private const int MaxProgress = 1024 * 1024;
-    internal const int MaxSize = 8 * 1024 * 1024;
+    private const int LegacyMaxSize = 8 * 1024 * 1024;
+    // Even a full v1 checkpoint must fit after adding the supply revision.
+    internal const int MaxSize = LegacyMaxSize + sizeof(long);
     private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
 
     private static void Require(bool condition)
@@ -27,6 +29,7 @@ internal static class SaveCodec
         Require(state.OrderLimit >= 0 && state.UnloadingLimit >= 0 &&
             state.DailyBudget >= 0 && state.MinimumBalance >= 0 && state.Spent >= 0 &&
             (state.Day.HasValue ? state.Day >= 0 : state.Spent == 0));
+        Require(state.SupplyRevision >= 0 && (!state.SupplyPending || state.SupplyRevision > 0));
         // Lowering a budget below today's spending must not invalidate the snapshot.
         Require(state.Placed.Count <= MaxEntries && state.Invoices.Count <= MaxEntries &&
             state.Tickets.Count <= MaxEntries && state.Racks.Count <= MaxPairs &&
@@ -51,7 +54,7 @@ internal static class SaveCodec
         writer.Write(state.DailyBudget);
         writer.Write(state.MinimumBalance);
         writer.Write((byte)((state.Roster.BuyerHired ? 1 : 0) | (state.Roster.PickerHired ? 2 : 0) |
-            (state.Uncertain ? 4 : 0) | (state.PickerUncertain ? 8 : 0)));
+            (state.Uncertain ? 4 : 0) | (state.PickerUncertain ? 8 : 0) | (state.SupplyPending ? 16 : 0)));
         writer.Write(state.Roster.BuyerPaidPeriod ?? -1);
         writer.Write(state.Roster.PickerPaidPeriod ?? -1);
         writer.Write(state.Day ?? -1);
@@ -73,15 +76,16 @@ internal static class SaveCodec
             WriteId(writer, pair.Left);
             WriteId(writer, pair.Right);
         }
+        writer.Write(state.SupplyRevision);
         Require(stream.Length + ChecksumLength <= MaxSize);
         using var hash = SHA256.Create();
         writer.Write(hash.ComputeHash(stream.GetBuffer(), 0, (int)stream.Length));
         return stream.ToArray();
     }
 
-    // Probe before applying the v1 size limits. Newer schemas may be larger.
+    // Probe before applying our size limits. Newer schemas may be larger.
     internal static bool UnknownVersion(BinaryReader reader) =>
-        reader.ReadInt32() == Magic && reader.ReadInt32() != Version;
+        reader.ReadInt32() == Magic && reader.ReadInt32() is not (1 or Version);
 
     internal static SaveRead Decode(SaveKey key, byte[] data, out ShopState? result)
     {
@@ -91,7 +95,9 @@ internal static class SaveCodec
         using var stream = new MemoryStream(data, 0, length, false);
         using var reader = new BinaryReader(stream);
         Require(reader.ReadInt32() == Magic);
-        if (reader.ReadInt32() != Version) return SaveRead.Unsupported;
+        int version = reader.ReadInt32();
+        if (version is not (1 or Version)) return SaveRead.Unsupported;
+        if (version == 1) Require(data.Length <= LegacyMaxSize);
         using var hash = SHA256.Create();
         Require(data.AsSpan(length).SequenceEqual(hash.ComputeHash(data, 0, length)));
         Require(reader.ReadBytes(key.Token.Length).AsSpan().SequenceEqual(Encoding.ASCII.GetBytes(key.Token)));
@@ -103,7 +109,7 @@ internal static class SaveCodec
             MinimumBalance = reader.ReadInt64()
         };
         int flags = reader.ReadByte();
-        Require(flags < 16);
+        Require(flags < (version == 1 ? 16 : 32));
         state.Roster = new RosterSnapshot((flags & 1) != 0, (flags & 2) != 0, ReadDay(reader), ReadDay(reader));
         state.Uncertain = (flags & 4) != 0;
         state.PickerUncertain = (flags & 8) != 0;
@@ -118,6 +124,10 @@ internal static class SaveCodec
         count = ReadCount(reader, MaxPairs);
         for (int i = 0; i < count; i++)
             state.Racks.Add((ReadId(reader), ReadId(reader)));
+        // v1 knew nothing about manual purchases, even before hiring a buyer.
+        // Ask for one initial review without stopping wages or the picker.
+        state.SupplyPending = version == 1 || (flags & 16) != 0;
+        state.SupplyRevision = version == 1 ? 1 : reader.ReadInt64();
         Require(stream.Position == length);
         Validate(state);
         result = state;

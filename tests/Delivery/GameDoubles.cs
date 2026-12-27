@@ -6,23 +6,32 @@ using System.Reflection;
 using unity::UnityEngine;
 using unity::UnityEngine.AI;
 
-namespace AllInOne.Mod.Network
+namespace Il2CppInterop.Runtime.InteropTypes.Arrays
 {
-    static class PhotonAuthority
+    sealed class Il2CppReferenceArray<T>(int length)
     {
-        public static bool IsOfflineRoom, IsLocalMaster = true;
+        private readonly T[] items = new T[length];
+        public static implicit operator T[](Il2CppReferenceArray<T> buffer) => buffer.items;
     }
 }
+
 namespace Photon.Pun
 {
     sealed class Room { public IntPtr Pointer = new(1); }
-    static class PhotonNetwork { public static Room CurrentRoom = new(); }
+    sealed record Player(int ActorNumber);
+    static class PhotonNetwork
+    {
+        public static Room? CurrentRoom = new();
+        public static Player LocalPlayer = new(1), MasterClient = new(1);
+        public static bool InRoom = true, IsMasterClient = true, OfflineMode;
+    }
 }
 namespace HarmonyLib
 {
     sealed class Harmony(string id)
     {
-        public object Patch(MethodInfo target, HarmonyMethod prefix, HarmonyMethod? finalizer = null) => id;
+        public object Patch(MethodInfo target, HarmonyMethod prefix, HarmonyMethod? finalizer = null,
+            HarmonyMethod? postfix = null) => id;
         public void UnpatchSelf() { }
     }
     sealed class HarmonyMethod
@@ -41,6 +50,18 @@ class Singleton<T> where T : new()
 {
     public static bool HasInstance = true;
     public static T Instance = new();
+}
+sealed class MarketShoppingCart
+{
+    public void Purchase(bool tablet) { }
+    public void PurchaseNetwork(bool tablet) { }
+}
+sealed class NetworkMarketShoppingCart
+{
+    public void Purchase_Request(bool tablet) { }
+    public void Purchase_Response(bool tablet) { }
+    public void Purchase_Broadcast(bool tablet) { }
+    public void Purchase_RPC(bool tablet) { }
 }
 sealed class NetworkObjectGenerator : Singleton<NetworkObjectGenerator>
 {

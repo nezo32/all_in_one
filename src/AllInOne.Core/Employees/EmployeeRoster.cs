@@ -20,6 +20,9 @@ public sealed class ShopLedger
     internal int? Day { get; set; }
     internal long Spent { get; set; }
     internal bool Applying { get; set; }
+    // Manual purchases belong to the shop, even with no buyer on staff.
+    internal long SupplyRevision { get; set; }
+    internal bool SupplyPending { get; set; }
     internal readonly HashSet<string> Placed = new(StringComparer.Ordinal);
     internal readonly int?[] Payroll = new int?[2];
     private readonly HashSet<string> invoices = new(StringComparer.Ordinal);
@@ -62,7 +65,7 @@ public sealed class ShopLedger
     internal bool TryPlace(string id, Func<bool> submit)
     {
         int size = IdSize(id);
-        if (checking || size == 0 || HistoryFull || historyBytes > HistoryBudget - 2 * size ||
+        if (checking || SupplyPending || size == 0 || HistoryFull || historyBytes > HistoryBudget - 2 * size ||
             Placed.Contains(id) || invoices.Contains(id)) return false;
         // Reserve the order while the synchronous callback records its invoice.
         historyBytes += size;
@@ -80,12 +83,15 @@ public sealed class ShopLedger
     {
         if (checking || Uncertain) return false;
         int size = invoice == null ? 0 : IdSize(invoice);
-        if (invoice != null && (size == 0 || invoices.Count >= MaxEntries ||
+        if (invoice != null && (SupplyPending || size == 0 || invoices.Count >= MaxEntries ||
             historyBytes > HistoryBudget - size || invoices.Contains(invoice))) return false;
         checking = true;
         try
         {
-            if (!prepare()) return false;
+            // A balance read may re-enter the supply hooks. Payroll and hiring
+            // have no purchase invoice and remain independent of manual orders.
+            long revision = SupplyRevision;
+            if (!prepare() || (invoice != null && SupplyRevision != revision)) return false;
             Uncertain = true;
             if (!commit()) return false;
             if (invoice != null)
@@ -124,6 +130,25 @@ public sealed class EmployeeRoster
     private sealed class Position { public bool Hired; }
 
     public ShopLedger Ledger { get; }
+    public long SupplyReview => Ledger.SupplyPending ? Ledger.SupplyRevision : 0;
+
+    // The host observes supply changes on the game thread. Count both edges:
+    // a completed purchase may otherwise disappear between two save callbacks.
+    private void ChangeSupply(bool pending)
+    {
+        Ledger.SupplyRevision = Ledger.SupplyRevision == long.MaxValue ? 1 : Ledger.SupplyRevision + 1;
+        Ledger.SupplyPending = pending;
+    }
+
+    public void RequireSupplyReview() => ChangeSupply(true);
+
+    public bool TryCompleteSupply(long expected)
+    {
+        if (expected <= 0 || expected != SupplyReview) return false;
+        ChangeSupply(false);
+        return true;
+    }
+
     public EmployeeRoster() : this(new ShopLedger()) { }
     public EmployeeRoster(ShopLedger ledger) =>
         Ledger = ledger ?? throw new ArgumentNullException(nameof(ledger));

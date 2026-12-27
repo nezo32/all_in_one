@@ -95,7 +95,8 @@ internal abstract class SessionChannel
     public bool Submit(SessionCommand command)
     {
         if (!HasFreshSnapshot || pending.HasValue || Current is not SessionSnapshot state ||
-            !command.IsValid || command.SessionId != state.SessionId || command.ExpectedVersion != state.Version)
+            !command.IsValid || command.SessionId != state.SessionId || command.ExpectedVersion != state.Version ||
+            (command.Action == SessionAction.ConfirmSupply && command.Value != state.SupplyReview))
             return false;
         byte[] data = SessionCodec.Encode(command);
         if (IsHost) inbox.Enqueue((local, data));
@@ -107,8 +108,11 @@ internal abstract class SessionChannel
 
     public void Publish()
     {
-        if (Host == null) return;
-        var snapshot = Host.Snapshot();
+        if (Host != null) Publish(Host.Snapshot());
+    }
+
+    private void Publish(SessionSnapshot snapshot)
+    {
         Accept(local, snapshot);
         // Repair a missed broadcast without replaying any game actions.
         nextBroadcast = clock() + (Send(0, SessionCodec.Encode(snapshot)) ? BroadcastInterval : 3000);
@@ -200,15 +204,23 @@ internal abstract class SessionChannel
     {
         if (SessionReply.TryRequest(data, out Guid nonce))
         {
-            Send(sender, SessionReply.Encode(nonce, null, Host!.Snapshot()));
+            Send(sender, SessionReply.Encode(nonce, null, ReadHost()));
             return;
         }
         if (!SessionCodec.TryDecodeCommand(data, out var command)) return;
         var result = Host!.Apply(sender, command);
-        var snapshot = Host.Snapshot();
-        if (result == CommandResult.Applied || Current?.PaymentBlocked != snapshot.PaymentBlocked) Publish();
+        var snapshot = ReadHost();
         if (sender == local) Complete(local, command.CommandId, result, snapshot);
         else Send(sender, SessionReply.Encode(command.CommandId, result, snapshot));
+    }
+
+    private SessionSnapshot ReadHost()
+    {
+        // A read or a rejected command may be the first observation of a supply
+        // change. Even a complete open/close cycle advances the shop version.
+        var snapshot = Host!.Snapshot();
+        if (Current?.Version != snapshot.Version) Publish(snapshot);
+        return snapshot;
     }
 
     private void ApplyReply(int sender, byte[] data)
@@ -299,6 +311,7 @@ internal abstract class SessionChannel
             SessionAction.SetUnloadingLimit => state.UnloadingLimit == command.Value,
             SessionAction.SetDailyBudget => state.DailyBudget == command.Value,
             SessionAction.SetMinimumBalance => state.MinimumBalance == command.Value,
+            SessionAction.ConfirmSupply => state.SupplyReview == 0,
             SessionAction.Hire or SessionAction.Fire =>
                 (command.Value == (long)EmployeeRole.Buyer ? state.Roster.BuyerHired : state.Roster.PickerHired)
                 == (command.Action == SessionAction.Hire),

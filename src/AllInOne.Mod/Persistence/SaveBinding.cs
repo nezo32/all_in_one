@@ -5,7 +5,6 @@ using AllInOne.Core.Persistence;
 using AllInOne.Mod.Network;
 using AllInOne.Mod.Picking;
 using HarmonyLib;
-using Photon.Pun;
 
 namespace AllInOne.Mod.Persistence;
 
@@ -19,10 +18,12 @@ internal sealed class SaveBinding : IDisposable
     private readonly Harmony hooks = new("sms.allinone.persistence");
     private readonly int thread = Environment.CurrentManagedThreadId;
     private static SaveBinding? active;
+    private readonly NativeSolo solo;
     private SaveManager? manager;
     private Il2CppSystem.Action? onLoad, onRequest, onFinish;
-    private IntPtr room, freshManager, loadingManager;
-    private bool offline, failed;
+    private IntPtr freshManager, loadingManager;
+    private ShopSession session;
+    private bool failed;
     private long retryAt;
     private int? freshSlot;
 
@@ -68,26 +69,28 @@ internal sealed class SaveBinding : IDisposable
         if (!Ready || active != this || thread != Environment.CurrentManagedThreadId) return false;
         try
         {
-            return manager != null && SaveManager.HasInstance && SaveManager.Instance.Pointer == manager.Pointer &&
+            return session == PhotonAuthority.Current && manager != null &&
+                SaveManager.HasInstance && SaveManager.Instance.Pointer == manager.Pointer &&
                 manager.IsSaveFileLoaded && Selection(manager) == bound;
         }
         catch (Exception) { return false; }
     }
 
     public SaveBinding(Action<string> log, Action<SaveKey?> loaded,
-        Func<ShopState?> capture, Action<SaveKey, ShopState> saved)
+        Func<ShopState?> capture, Action<SaveKey, ShopState> saved, Action<string>? trace = null)
     {
         if (active != null) throw new InvalidOperationException("Duplicate save binding.");
         this.log = log;
         this.loaded = loaded;
         this.capture = capture;
         this.saved = saved;
+        solo = new NativeSolo(trace);
         try
         {
             // A new shop may overwrite a slot whose old file still exists. Never infer a
             // new game from a missing/unreadable file, a default name or an empty room.
             Observe(nameof(SaveManager.CreateLoadNewSave), nameof(NewShop), true);
-            Observe(nameof(SaveManager.CreateLoadNewSave_MP), nameof(NewShop), true);
+            Observe(nameof(SaveManager.CreateLoadNewSave_MP), nameof(NewMultiplayerShop), true);
             Observe(nameof(SaveManager.Load), nameof(Loading));
             Observe(nameof(SaveManager.LoadLast), nameof(Loading));
             Observe(nameof(SaveManager.Clear), nameof(Loading));
@@ -95,13 +98,25 @@ internal sealed class SaveBinding : IDisposable
             ObserveSave(nameof(EnterSave));
             ObserveSave(nameof(EnterSlotSave), typeof(SaveInfo));
             ObserveSave(nameof(EnterNamedSave), typeof(string));
+            ObserveMenu(typeof(SaveSlotsLoadBehaviour), nameof(SaveSlotsLoadBehaviour.OnSlotPressed), nameof(Selected));
+            ObserveMenu(typeof(SaveSlotsLoadBehaviour), nameof(SaveSlotsLoadBehaviour.OnSlotPressed_MP), nameof(Multiplayer));
+            ObserveMenu(typeof(MainMenuManager), nameof(MainMenuManager.Continue), nameof(Continued));
             active = this;
+            PhotonAuthority.NativeGeneration = solo.Current;
+            solo.Event("hooks-ready");
         }
         catch
         {
             hooks.UnpatchSelf();
             throw;
         }
+    }
+
+    private void ObserveMenu(Type type, string name, string handler)
+    {
+        var method = AccessTools.Method(type, name);
+        if (method == null || hooks.Patch(method, prefix: new HarmonyMethod(typeof(SaveBinding), handler)) == null)
+            throw new InvalidOperationException("Native selection hook unavailable.");
     }
 
     private void ObserveSave(string prefix, params Type[] parameters)
@@ -170,8 +185,25 @@ internal sealed class SaveBinding : IDisposable
             throw new InvalidOperationException("Save hook unavailable.");
     }
 
-    private static void NewShop(SaveManager __instance) => active?.Invalidate(__instance, true);
-    private static void Loading(SaveManager __instance) => active?.Invalidate(__instance, false);
+    private static void Selected(SaveSlotsLoadBehaviour __instance, SaveInfo __0) =>
+        active?.solo.Select(__instance, __0);
+    private static void Continued() => active?.solo.Select();
+    private static void Multiplayer() => active?.solo.Revoke("multiplayer");
+    private static void NewShop(SaveManager __instance)
+    {
+        active?.Invalidate(__instance, true);
+        active?.solo.Loaded(__instance, created: true);
+    }
+    private static void NewMultiplayerShop(SaveManager __instance)
+    {
+        Multiplayer();
+        active?.Invalidate(__instance, true);
+    }
+    private static void Loading(SaveManager __instance)
+    {
+        active?.solo.Loading();
+        active?.Invalidate(__instance, false);
+    }
     private static void SaveFailed(SaveManager __instance)
     {
         var binding = active;
@@ -219,6 +251,7 @@ internal sealed class SaveBinding : IDisposable
             if (active != this || !ReferenceEquals(manager, next)) return;
             loadingManager = IntPtr.Zero;
             Reset();
+            solo.Loaded(next);
         });
         var source = next.Pointer;
         onRequest = new Action(() => Save(next, source, false));
@@ -265,12 +298,12 @@ internal sealed class SaveBinding : IDisposable
                 Reset();
                 return false;
             }
-            var current = PhotonNetwork.CurrentRoom!.Pointer;
-            if (current != room || PhotonNetwork.OfflineMode != offline)
+            var current = PhotonAuthority.Current;
+            if (current != session)
             {
                 Reset();
-                room = current;
-                offline = PhotonNetwork.OfflineMode;
+                session = current;
+                if (session.Native) solo.Binding("restoring");
             }
             if (failed && Environment.TickCount64 < retryAt) return false;
             var selection = Selection(manager);
@@ -299,10 +332,12 @@ internal sealed class SaveBinding : IDisposable
             restoring = true;
             loaded(key);
             failed = CheckpointFailed = false;
+            if (session.Native) solo.Binding("ready");
             return Ready = true;
         }
         catch (Exception error)
         {
+            if (session.Native) solo.Binding(restoring ? "restore-failed" : "snapshot-failed");
             if (!failed) log($"Shop loading paused ({error.GetType().Name}).");
             failed = true;
             // A file can still be locked during native initialization. Never
@@ -379,8 +414,8 @@ internal sealed class SaveBinding : IDisposable
         }
         try
         {
-            if (!Ready || !PhotonAuthority.IsLocalMaster || PhotonNetwork.CurrentRoom?.Pointer != room ||
-                offline != PhotonNetwork.OfflineMode || !SaveManager.HasInstance ||
+            if (!Ready || !PhotonAuthority.IsLocalMaster || session != PhotonAuthority.Current ||
+                !SaveManager.HasInstance ||
                 SaveManager.Instance.Pointer != game.Pointer || manager?.Pointer != game.Pointer ||
                 !game.IsSaveFileLoaded) return;
             var selection = Selection(game);
@@ -431,6 +466,13 @@ internal sealed class SaveBinding : IDisposable
             if (token != revision || !MatchesCurrentShop()) throw new InvalidDataException();
             var state = request.State!;
             GuardPicker(state, latest);
+            // Manual checkout may start and finish during a single native save.
+            // Only the detached checkpoint needs review, never block all payments.
+            if (state.SupplyRevision != latest.SupplyRevision)
+            {
+                state.SupplyRevision = latest.SupplyRevision;
+                state.SupplyPending = true;
+            }
             if (!state.Uncertain && NewPayment(state, latest))
             {
                 state.Uncertain = true;
@@ -507,7 +549,7 @@ internal sealed class SaveBinding : IDisposable
             pending = null;
         }
         boundKey = null;
-        room = IntPtr.Zero;
+        session = default;
         bound = default;
     }
 
@@ -515,6 +557,7 @@ internal sealed class SaveBinding : IDisposable
     {
         if (active != this) return;
         active = null;
+        PhotonAuthority.NativeGeneration = null;
         try { Attach(null); }
         finally { hooks.UnpatchSelf(); }
     }

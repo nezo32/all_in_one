@@ -33,7 +33,7 @@ internal sealed partial class ShopPanel : IDisposable
     private TMP_FontAsset? font;
     private bool open, staff, dirty, hiringActive, hiringFallback;
     private bool HandlingCancel => view is { Alive: true } &&
-        view.Selection.CanCancel(open, view.HiringEmbedded && editor.Confirming.HasValue);
+        view.Selection.CanCancel(open, view.HiringEmbedded && (editor.Confirming.HasValue || editor.ReviewingSupply));
     private long retryAt, nextDiagnostic;
     private int focusRow;
     private Rect geometry;
@@ -140,6 +140,11 @@ internal sealed partial class ShopPanel : IDisposable
             editor.Text = field.text;
         var target = surface.Resolve(current!, f8, out var activeHiring);
         bool switched = host != target || hiring != activeHiring || (!open && surface.SelectionChanged);
+        if (editor.ReviewingSupply && (switched || surface.SelectionChanged))
+        {
+            editor.Cancel();
+            dirty = true;
+        }
         if (switched)
         {
             if (!open && editor.Confirming.HasValue) editor.Cancel();
@@ -188,11 +193,12 @@ internal sealed partial class ShopPanel : IDisposable
             input.Bind(bridge.Current, Time.frameCount);
             status = currentStatus;
             dirty = false;
-            var previous = !open && !switched && view is { HiringEmbedded: true }
-                ? view.Selection : default;
+            PanelFocus? previous = !open && !switched && view is { HiringEmbedded: true, Alive: true }
+                ? view.Selection : null;
+            input.ObserveFocus(previous);
             view?.Dispose();
             view = new PanelView(host, font, open, TryActivate);
-            Draw(view, previous);
+            Draw(view, previous.GetValueOrDefault());
             return;
         }
         if (!open && !view.HiringEmbedded) return;
@@ -202,6 +208,7 @@ internal sealed partial class ShopPanel : IDisposable
             updateValidation?.Invoke();
         }
         var focus = view.UpdateFocus();
+        input.ObserveFocus(focus);
         if (keys == null || !focus.CanTab(open, view.HiringEmbedded)) return;
         if (keys.tabKey.wasPressedThisFrame && input.TryUse(Time.frameCount)) view.Tab(focus, keys.shiftKey.isPressed);
         if (keys.enterKey.wasPressedThisFrame || keys.numpadEnterKey.wasPressedThisFrame ||
@@ -210,6 +217,7 @@ internal sealed partial class ShopPanel : IDisposable
 
     private void Open(bool personnel)
     {
+        if (editor.ReviewingSupply) editor.Cancel();
         if (!open) hiringFallback = personnel || (hiring && view?.HiringEmbedded != true);
         staff = personnel && !editor.Editing.HasValue;
         open = dirty = true;
@@ -218,7 +226,7 @@ internal sealed partial class ShopPanel : IDisposable
 
     private void Back()
     {
-        if (editor.Confirming.HasValue || (editor.Editing.HasValue && !editor.Busy))
+        if (editor.ReviewingSupply || editor.Confirming.HasValue || (editor.Editing.HasValue && !editor.Busy))
         {
             editor.Cancel();
             dirty = true;

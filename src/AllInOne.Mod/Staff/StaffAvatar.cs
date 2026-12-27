@@ -20,7 +20,6 @@ internal sealed class StaffAvatar : IDisposable
     private readonly EmployeeRole role;
     private readonly Action<string> log;
     private Transform? boxHolder;
-    private EmployeeLocomotionAnimation? locomotion;
     private StaffLabel? label;
     private StaffPose? latest;
     private bool carrying;
@@ -45,19 +44,9 @@ internal sealed class StaffAvatar : IDisposable
             root.SetActive(false);
             root.transform.position = start;
             animator = CopyRig(prefab);
-            if (authoritative) navigation = new StaffNavigation(root, prefab, start, role);
+            if (authoritative) navigation = new StaffNavigation(root, prefab, start);
             root.SetActive(true);
             if (!Alive) throw new InvalidOperationException("Staff model or navigation unavailable.");
-            try
-            {
-                // The game uses this value type in ClerkAnimationController.
-                // Keep the baseline speed and no boost or borrowed employee XP.
-                locomotion = new EmployeeLocomotionAnimation();
-                locomotion.SetWalkSpeedMultiplier(1, EmployeeLevelManager.HasInstance
-                    ? EmployeeLevelManager.Instance.LocomotionAnimation : null);
-                locomotion.SetStationaryPlaybackSpeed(1);
-            }
-            catch (Exception e) { Fallback(e); }
             try
             {
                 var info = prefab.m_InfoDisplay;
@@ -136,7 +125,6 @@ internal sealed class StaffAvatar : IDisposable
         copy.avatar = rig.avatar;
         copy.runtimeAnimatorController = rig.runtimeAnimatorController;
         copy.applyRootMotion = false;
-        copy.fireEvents = false;
         return copy;
     }
 
@@ -154,21 +142,11 @@ internal sealed class StaffAvatar : IDisposable
         carrying = false;
     }
 
-    private void Fallback(Exception e)
-    {
-        locomotion = null;
-        animator.speed = 1;
-        log($"Using basic staff animation ({e.GetType().Name}).");
-    }
-
     private void Animate(float speed, bool box, bool work)
     {
-        if (locomotion != null)
-        {
-            try { locomotion.Apply(animator, ClerkAnimationController.SpeedHash, speed); }
-            catch (Exception e) { Fallback(e); }
-        }
-        if (locomotion == null) animator.SetFloat(ClerkAnimationController.SpeedHash, speed);
+        // Drive the native clerk controller directly. Constructing a boxed
+        // IL2CPP locomotion struct here would require a second interop path.
+        animator.SetFloat(ClerkAnimationController.SpeedHash, speed);
         animator.SetBool(ClerkAnimationController.CarryBoxHash, box);
         if (work) animator.SetTrigger(ClerkAnimationController.RemoveLabelHash);
     }

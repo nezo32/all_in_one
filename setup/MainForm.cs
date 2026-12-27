@@ -64,7 +64,7 @@ namespace AllInOne.Setup
                 b.BackColor = Color.White;
             }
 
-            Place(new Label { Text = "All In One 1.0.0-rc.3", Font = Typeface(17, FontStyle.Bold) },
+            Place(new Label { Text = "All In One 1.0.0-rc.4", Font = Typeface(17, FontStyle.Bold) },
                 21, 19, 575, 34, Across);
             Place(new Label { Text = "Supermarket Simulator · Steam", ForeColor = Color.FromArgb(74, 91, 99) },
                 22, 55, 456, 26, Across);
@@ -229,7 +229,8 @@ namespace AllInOne.Setup
                     button = "Установить";
                     break;
                 case "update":
-                    message = "Найдена другая версия All In One. Можно обновить мод.";
+                    message = "До обновления сделайте копию магазина и папки AllInOne из сохранений.\r\n"
+                        + "Всем игрокам нужна RC4.";
                     button = "Обновить";
                     break;
                 case "installed":
@@ -257,6 +258,11 @@ namespace AllInOne.Setup
             SetPrimary(button, true);
             if (result != null && (error || next == "running"))
                 result += Environment.NewLine + message;
+            if (failed && next == "update")
+            {
+                ShowStatus(result + Environment.NewLine + message, true);
+                if (status.ScrollBars == ScrollBars.None) return;
+            }
             ShowStatus(result ?? message, failed || error);
         }
 
@@ -280,7 +286,8 @@ namespace AllInOne.Setup
             bool recovery = action == "conflict";
             ShowStatus((recovery ? "Восстановить файлы мода из резервной копии?\r\n"
                 : "Отменить последнее изменение мода в этой папке?\r\n")
-                + "Откат не возвращает прежнее состояние магазина.\r\n" + folder.Text.Trim());
+                + "Откат меняет только файлы мода. Для старой версии нужна копия магазина "
+                + "и папки AllInOne из сохранений до RC4.\r\n" + folder.Text.Trim());
             SetPrimary(recovery ? "Восстановить" : "Откатить", true);
             CancelButton = rollback;
             rollback.Focus();

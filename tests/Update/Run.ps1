@@ -29,7 +29,7 @@ $originals = @(
     'Supermarket Simulator_Data/il2cpp_data/Metadata/global-metadata.dat',
     'winhttp.dll', 'dotnet/coreclr.dll', 'BepInEx/core/BepInEx.Core.dll', 'BepInEx/core/BepInEx.Unity.IL2CPP.dll',
     'BepInEx/config/settings.cfg', 'BepInEx/plugins/Other.dll', 'slot.sav',
-    $sidecar, "$sidecar.bak", "$relative/legacy.aio"
+    $sidecar, "$sidecar.bak", "$sidecar.rollback", "$relative/legacy.aio"
 )
 
 function Assert-True([bool] $Test, [string] $Description) {
@@ -168,7 +168,8 @@ try {
     }
     Assert-True ((Get-GameFiles) -eq $initial) 'automatic rollback on second file failure'
 
-    $update = & $script @params
+    $update = & $script @params -WarningVariable notices
+    Assert-True ("$notices" -match 'AllInOne.*separately.*AIOS v2.*protocol 3') 'warn about separate save backup and protocol before playing'
     $read = @{ GamePath = $game; ManifestHash = $update.ManifestHash }
     $backup = $update.Backup
     $entries = @(Get-ChildItem -LiteralPath $backup -Force -Recurse -Name)
@@ -181,6 +182,8 @@ try {
     $first = Get-GameFiles
     $verified = & $script @read -Verify $backup
     Assert-True ($verified.Action -eq 'Verify') 'verify installed pair'
+    Assert-Rejected { & $script @params } 'Unsupported installed plugin pair'
+    Assert-True ((Get-GameFiles) -eq $first) 'current candidate cannot be updated onto itself'
     foreach ($content in '', 'external edit') {
         [IO.File]::WriteAllText("$game/dotnet/coreclr.dll", $content)
         Assert-Rejected { & $script @read -Verify $backup } 'SHA-256 mismatch'
@@ -208,7 +211,7 @@ try {
     Assert-Rejected { & $script @read -Rollback $backup } 'Unexpected installed file'
     [IO.File]::Copy("$ReleasePath/$core", "$target/$core", $true)
     Assert-True ((Get-GameFiles) -eq $first) 'snapshot and both files checked before rollback'
-    $edits = 'BepInEx/config/settings.cfg', 'slot.sav', $sidecar, "$sidecar.bak"
+    $edits = 'BepInEx/config/settings.cfg', 'slot.sav', $sidecar, "$sidecar.bak", "$sidecar.rollback"
     foreach ($file in $edits) { [IO.File]::WriteAllText("$game/$file", "user edit $file") }
     $edited = Get-GameFiles -ExcludePair
     [IO.File]::Delete($sums)
@@ -217,7 +220,8 @@ try {
     try { Assert-Rejected { & $script @read -Rollback $backup } 'Move' }
     finally { $lock.Dispose() }
     Assert-Rejected { & $script @read -Verify $backup } 'SHA-256 mismatch'
-    $null = & $script @read -Rollback $backup
+    $null = & $script @read -Rollback $backup -WarningVariable notices
+    Assert-True ("$notices" -match 'separate backup.*AllInOne.*pre-RC4') 'warn that rollback needs a separate pre-RC4 save backup'
     $null = & $script @read -Rollback $backup
     Assert-True ((Get-GameFiles -ExcludePair) -eq $edited) 'settings, save and sidecars edited after update survive rollback'
     foreach ($file in $edits) { [IO.File]::WriteAllText("$game/$file", "Fixture $file") }

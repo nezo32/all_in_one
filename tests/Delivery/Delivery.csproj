@@ -7,6 +7,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../src/AllInOne.Mod/Delivery/*.cs" />
+    <Compile Include="../../src/AllInOne.Mod/Network/PhotonAuthority.cs" />
     <Compile Remove="Unity/**/*.cs" />
     <ProjectReference Include="Unity/DeliveryUnity.csproj" Aliases="unity" />
   </ItemGroup>

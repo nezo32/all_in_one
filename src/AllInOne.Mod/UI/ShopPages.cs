@@ -5,6 +5,7 @@ using System.Globalization;
 using AllInOne.Core.Employees;
 using AllInOne.Core.Session;
 using TMPro;
+using UnityEngine.InputSystem;
 using unity::UnityEngine;
 using unity::UnityEngine.UI;
 using static AllInOne.Mod.UI.PanelView;
@@ -30,13 +31,16 @@ internal sealed partial class ShopPanel
             ? value == 0 ? "Без лимита" : value.ToString(CultureInfo.InvariantCulture)
             : "$" + ShopEditor.Money(value);
 
-    private bool inlineConfirmation;
+    private bool inlineConfirmation, inlineSupply;
+    private const int SupplyRow = -1;
 
     private void Draw(PanelView ui, PanelFocus previous)
     {
         updateValidation = null;
         bool wasConfirming = inlineConfirmation;
-        inlineConfirmation = false;
+        bool wasReviewing = inlineSupply;
+        inlineConfirmation = inlineSupply = false;
+        if (focusRow == SupplyRow && bridge.Current is not { SupplyReview: > 0 }) focusRow = 0;
         float w = ui.Width, h = ui.Height;
         if (!open)
         {
@@ -47,12 +51,21 @@ internal sealed partial class ShopPanel
                     inlineConfirmation = true;
                     InlineConfirmation(ui, snapshot, selected);
                 }
-                else HiringRows(ui);
+                else
+                {
+                    inlineSupply = editor.ReviewingSupply;
+                    var check = HiringRows(ui);
+                    if (check != null && input.RestoreSupplyFocus(previous, wasReviewing, inlineSupply, bridge.Refreshing))
+                    {
+                        ui.Focus(check);
+                        return;
+                    }
+                }
                 ui.RestoreFocus(previous.AfterRedraw(wasConfirming, inlineConfirmation, focusRow));
             }
             else
             {
-                if (editor.Confirming.HasValue) editor.Cancel();
+                if (editor.Confirming.HasValue || editor.ReviewingSupply) editor.Cancel();
                 ui.Entrance(hiringActive ? "Сотрудники · F8" : "Закупки · F8", () => Open(hiringActive));
             }
             return;
@@ -89,7 +102,7 @@ internal sealed partial class ShopPanel
 
     private HiringRow Employee(int index) => HiringRow.For(
         index == 0 ? EmployeeRole.Buyer : EmployeeRole.Picker, bridge.Current,
-        index == 0 ? buyer : picker, editor.Busy);
+        index == 0 ? buyer : picker, editor.Busy || editor.ReviewingSupply);
 
     private void ReviewEmployee(EmployeeRole role)
     {
@@ -98,7 +111,7 @@ internal sealed partial class ShopPanel
         dirty = true;
     }
 
-    private void HiringRows(PanelView ui)
+    private Selectable? HiringRows(PanelView ui)
     {
         ActivityChanged();
         float step = status.Length == 0 ? 52 : 41;
@@ -108,11 +121,16 @@ internal sealed partial class ShopPanel
             var row = Employee(i);
             float y = 1 + i * step;
             ui.Box(0, y, 828, height, Color.white).raycastTarget = false;
-            ui.Label(HiringRow.NameOf(row.Role), 10, y, 251, height, 19, true);
-            ui.Label(row.Activity(i == 0 ? buyerActivity : pickerActivity) ?? row.Terms,
-                268, y, 282, height, 18, row.Paused, row.Paused ? Danger : Ink);
-            ui.Label(row.Status, 556, y, 140, height, 18, true, row.Hired ? Primary : Muted,
-                TextAlignmentOptions.Center);
+            if (row.SupplyPaused)
+                ui.Label(HiringRow.NameOf(row.Role) + "\n" + row.Status, 6, y, 106, height, 18, true);
+            else
+            {
+                ui.Label(HiringRow.NameOf(row.Role), 10, y, 251, height, 19, true);
+                ui.Label(row.Activity(i == 0 ? buyerActivity : pickerActivity) ?? row.Terms,
+                    268, y, 282, height, 18, row.Paused, row.Paused ? Danger : Ink);
+                ui.Label(row.Status, 556, y, 140, height, 18, true, row.Hired ? Primary : Muted,
+                    TextAlignmentOptions.Center);
+            }
             ui.ActionButton(row.Action, 702, y + 2, 122, height - 4, () => ReviewEmployee(row.Role),
                 row.Enabled, row.Hired ? Danger : Primary);
         }
@@ -124,6 +142,45 @@ internal sealed partial class ShopPanel
             ui.Box(0, 82, 1000, 22, Navy).raycastTarget = false;
             ui.Label(status, 10, 82, 980, 22, 17, false, Color.white);
         }
+        // Append after the two row actions so Escape still restores either
+        // employee by its original keyboard index.
+        return bridge.Current is { SupplyReview: > 0 }
+            ? SupplyBand(ui, 116, 1, 580, height, compact: true) : null;
+    }
+
+    private Selectable SupplyBand(PanelView ui, float x, float y, float width, float height, bool compact = false)
+    {
+        var layout = new SupplyLayout(width, height, compact);
+        bool reviewing = editor.ReviewingSupply;
+        ui.Box(x, y, width, height, Navy).raycastTarget = false;
+        ui.Label(reviewing ? HiringRow.SupplyRisk : HiringRow.SupplyPause,
+            x + layout.Inset, y, layout.TextWidth, height, compact ? 18 : 20, false, Color.white);
+        float top = y + layout.ButtonTop;
+        var first = ui.ActionButton(reviewing ? "Отмена" : "Сверить поставку",
+            x + layout.FirstX, top, layout.FirstWidth, layout.ButtonHeight,
+            reviewing ? Back : ReviewSupply, reviewing || editor.CanReviewSupply, Primary, darkBackground: true);
+        if (reviewing)
+            ui.ActionButton("Снять паузу", x + layout.ConfirmX, top, layout.ConfirmWidth, layout.ButtonHeight,
+                ConfirmSupply, editor.CanConfirmSupply, Danger, darkBackground: true);
+        return first.Button;
+    }
+
+    private void ReviewSupply()
+    {
+        focusRow = SupplyRow;
+        editor.ReviewSupply();
+        dirty = true;
+    }
+
+    private void ConfirmSupply()
+    {
+        // A repeated native Submit from a held key cannot provide new consent.
+        var keys = Keyboard.current;
+        if (keys != null && ((keys.enterKey.isPressed && !keys.enterKey.wasPressedThisFrame) ||
+            (keys.numpadEnterKey.isPressed && !keys.numpadEnterKey.wasPressedThisFrame) ||
+            (keys.spaceKey.isPressed && !keys.spaceKey.wasPressedThisFrame))) return;
+        editor.ConfirmSupply();
+        dirty = true;
     }
 
     private void InlineConfirmation(PanelView ui, SessionSnapshot state, EmployeeRole role)
@@ -162,10 +219,16 @@ internal sealed partial class ShopPanel
             float y = 18 + i * 206;
             ui.Box(20, y, w - 40, 189, Color.white);
             ui.Label(HiringRow.NameOf(employee.Role), 42, y + 13, w - 298, 47, 28, true);
-            ui.Label(employee.Activity(i == 0 ? buyerActivity : pickerActivity) ??
-                (i == 0 ? "Заказывает недостающие товары. Ящики разносят грузчики."
-                : "Собирает и упаковывает заказы, передаёт их курьеру."),
-                42, y + 58, w - 295, 58, 22, employee.Paused, employee.Paused ? Danger : Muted);
+            if (employee.SupplyPaused)
+            {
+                var check = SupplyBand(ui, 42, y + 60, w - 295, 58);
+                if (focusRow == SupplyRow && check.interactable) focus = check;
+            }
+            else
+                ui.Label(employee.Activity(i == 0 ? buyerActivity : pickerActivity) ??
+                    (i == 0 ? "Заказывает недостающие товары. Ящики разносят грузчики."
+                    : "Собирает и упаковывает заказы, передаёт их курьеру."),
+                    42, y + 58, w - 295, 58, 22, employee.Paused, employee.Paused ? Danger : Muted);
             ui.Label(employee.Terms, 42, y + 121, w - 298, 48, 23, true,
                 employee.Known && !employee.Price.HasValue ? Danger : Ink);
             ui.Label(employee.Status, w - 237, y + 31, 194, 52, 22, true,
@@ -210,7 +273,7 @@ internal sealed partial class ShopPanel
     {
         float w = ui.Width, y = 7;
         bool editing = editor.Editing.HasValue && !editor.Busy;
-        ui.BeginList(editing ? 690 : 480);
+        ui.BeginList((editing ? 690 : 480) + (state.SupplyReview > 0 ? 74 : 0));
         Selectable? focus = null;
         for (int i = 0; i < Rows.Length; ++i)
         {
@@ -220,6 +283,12 @@ internal sealed partial class ShopPanel
                 ui.Label(i == 0 ? "Заказы" : "Закупщик", 27, y, w - 54, 43, 24, true, Navy);
                 y += 43;
             }
+            if (i == 2 && state.SupplyReview > 0)
+            {
+                var check = SupplyBand(ui, 20, y, w - 40, 66);
+                if (focusRow == SupplyRow && check.interactable) focus = check;
+                y += 74;
+            }
             bool expanded = editing && field == editor.Editing;
             string current = Display(field, ShopEditor.Value(state, field));
             ui.Box(20, y, w - 40, expanded ? PanelLayout.ExpandedHeight : 66, Color.white);
@@ -227,7 +296,7 @@ internal sealed partial class ShopPanel
             ui.Label(current, w - 512, y + 4, 285, 58, 23, false, Ink, TextAlignmentOptions.Right);
             var row = ui.ActionButton("Изменить", w - 207, y + 9, 166, 48,
                 () => { focusRow = Array.FindIndex(Rows, r => r.Field == field); editor.Edit(field); dirty = true; },
-                !editor.Busy && !editing);
+                !editor.Busy && !editing && !editor.ReviewingSupply);
             if (!editing && focusRow == i && row.Button.interactable) focus = row.Button;
             if (expanded)
             {

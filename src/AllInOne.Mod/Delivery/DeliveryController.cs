@@ -3,7 +3,6 @@ extern alias unity;
 using System;
 using AllInOne.Mod.Network;
 using HarmonyLib;
-using Photon.Pun;
 using unity::UnityEngine;
 
 namespace AllInOne.Mod.Delivery;
@@ -14,13 +13,14 @@ internal sealed class DeliveryController : IDisposable
     private readonly Func<bool> isHost;
     private readonly Action<string> log;
     private static DeliveryController? active;
-    private IntPtr room;
-    private bool offline;
+    private ShopSession session;
     private int thread;
     private bool delivering;
     private DeliveryManifest? manifest;
     private StreetSurvey? survey;
     private Landing[]? plan;
+    public ISupplyObserver? Observer { get; set; }
+    private ISupplyObserver? receiving;
 
     public DeliveryController(Func<bool> isHost, Action<string> log)
     {
@@ -33,8 +33,14 @@ internal sealed class DeliveryController : IDisposable
             var spawn = AccessTools.Method(typeof(NetworkObjectGenerator), nameof(NetworkObjectGenerator.SpawnNetworkBox));
             if (delivery == null || spawn == null ||
                 hooks.Patch(delivery, prefix: Hook(nameof(Begin)), finalizer: Hook(nameof(End))) == null ||
-                hooks.Patch(spawn, prefix: Hook(nameof(Place))) == null)
+                hooks.Patch(spawn, prefix: Hook(nameof(Place)), postfix: Hook(nameof(Spawned))) == null)
                 throw new InvalidOperationException("Native delivery hooks unavailable.");
+            Purchase(typeof(MarketShoppingCart), nameof(MarketShoppingCart.Purchase));
+            Purchase(typeof(MarketShoppingCart), nameof(MarketShoppingCart.PurchaseNetwork));
+            Purchase(typeof(NetworkMarketShoppingCart), nameof(NetworkMarketShoppingCart.Purchase_Request));
+            Purchase(typeof(NetworkMarketShoppingCart), nameof(NetworkMarketShoppingCart.Purchase_Response));
+            Purchase(typeof(NetworkMarketShoppingCart), nameof(NetworkMarketShoppingCart.Purchase_Broadcast));
+            Purchase(typeof(NetworkMarketShoppingCart), nameof(NetworkMarketShoppingCart.Purchase_RPC));
             active = this;
         }
         catch
@@ -46,17 +52,47 @@ internal sealed class DeliveryController : IDisposable
 
     private static HarmonyMethod Hook(string method) => new(typeof(DeliveryController), method);
 
+    private void Purchase(Type type, string name)
+    {
+        var method = AccessTools.Method(type, name);
+        if (method == null || hooks.Patch(method, prefix: Hook(nameof(EnterPurchase)),
+                finalizer: Hook(nameof(LeavePurchase))) == null)
+            throw new InvalidOperationException($"Missing purchase hook {name}.");
+    }
+
+    private static void EnterPurchase(ref ISupplyObserver? __state)
+    {
+        var self = active;
+        if (self == null || self.thread != Environment.CurrentManagedThreadId) return;
+        try
+        {
+            if (!self.Authorized() || self.Observer == null) return;
+            __state = self.Observer;
+            __state.EnterPurchase();
+        }
+        catch (Exception) { __state?.Invalidate(); }
+    }
+
+    private static void LeavePurchase(ISupplyObserver? __state, Exception? __exception)
+    {
+        if (__state == null) return;
+        try
+        {
+            var self = active;
+            __state.LeavePurchase(__exception != null || self?.Observer != __state || !self.Authorized());
+        }
+        catch (Exception) { __state.Invalidate(); }
+    }
+
     public void Update()
     {
         if (active != this) return;
         thread = Environment.CurrentManagedThreadId;
-        offline = PhotonAuthority.IsOfflineRoom;
-        room = isHost() && PhotonAuthority.IsLocalMaster
-            ? PhotonNetwork.CurrentRoom.Pointer : IntPtr.Zero;
+        session = isHost() && PhotonAuthority.IsLocalMaster ? PhotonAuthority.Current : default;
     }
 
-    private bool Authorized() => room != IntPtr.Zero && isHost() && PhotonAuthority.IsLocalMaster &&
-        offline == PhotonAuthority.IsOfflineRoom && room == PhotonNetwork.CurrentRoom?.Pointer;
+    private bool Authorized() => session.Active && isHost() && PhotonAuthority.IsLocalMaster &&
+        session == PhotonAuthority.Current;
 
     private static void Begin(DeliveryManager __instance, CartData __0, ref bool __state)
     {
@@ -66,12 +102,21 @@ internal sealed class DeliveryController : IDisposable
         {
             if (self.delivering)
             {
+                self.Observer?.Invalidate();
                 self.StopPlan("Nested delivery");
                 return;
             }
             if (!self.Authorized() || !DeliveryManager.HasInstance || __instance != DeliveryManager.Instance ||
                 __0?.ProductInCarts == null || __0.ProductInCarts.Count == 0) return;
             __state = self.delivering = true;
+            // Receipt verification must also work when the normal game
+            // places the boxes, e.g. with an unavailable street marker.
+            self.receiving = self.Observer;
+            try
+            {
+                if (self.receiving?.EnterDelivery(__0) != true) self.receiving = null;
+            }
+            catch (Exception) { self.receiving?.Invalidate(); }
             self.manifest = new DeliveryManifest();
             self.survey = StreetSurvey.Read(__instance, __0, self.manifest, out var reason);
             if (self.survey != null) self.plan = self.survey.Plan(self.manifest.Total, out reason);
@@ -117,11 +162,40 @@ internal sealed class DeliveryController : IDisposable
         catch (Exception error) { self.StopPlan($"Delivery placement failed ({error.GetType().Name})"); }
     }
 
-    private static void End(bool __state)
+    private static void Spawned(NetworkObjectGenerator __instance, BoxData __2, int __3, int __4, Box? __result)
+    {
+        var self = active;
+        if (self == null || self.thread != Environment.CurrentManagedThreadId ||
+            self.receiving is not { } receipt) return;
+        try
+        {
+            if (!self.Authorized() || self.Observer != receipt || !NetworkObjectGenerator.HasInstance ||
+                __instance != NetworkObjectGenerator.Instance || !__result || __result!.Data is not { } data ||
+                __2 == null || __2.IsOpen || data.UID != __2.UID || data.ProductID != __2.ProductID ||
+                data.ProductCount != __2.ProductCount || data.Size != __2.Size)
+            {
+                receipt.Invalidate();
+                return;
+            }
+            receipt.Spawned(data, __3, __4);
+        }
+        catch (Exception) { receipt.Invalidate(); }
+    }
+
+    private static void End(bool __state, Exception? __exception)
     {
         var self = active;
         if (!__state || self == null) return;
         self.delivering = false;
+        if (self.receiving is { } receipt)
+        {
+            self.receiving = null;
+            try
+            {
+                receipt.LeaveDelivery(__exception != null || self.Observer != receipt || !self.Authorized());
+            }
+            catch (Exception) { receipt.Invalidate(); }
+        }
         var batch = self.manifest;
         self.StopPlan(batch != null && batch.Placed != batch.Total
             ? $"Matched {batch.Placed}/{batch.Total} fresh delivery spawns" : null);

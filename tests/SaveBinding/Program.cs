@@ -2,7 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using AllInOne.Core.Employees;
 using AllInOne.Core.Persistence;
+using AllInOne.Core.Session;
 using AllInOne.Mod.Persistence;
 using Photon.Realtime;
 using static Photon.Pun.PhotonNetwork;
@@ -28,10 +30,15 @@ try
     }
     bool captureEnabled = true;
     Action? duringCapture = null;
+    SessionHost? supplyHost = null;
     ShopState? Capture()
     {
         duringCapture?.Invoke();
-        return captureEnabled ? new() { OrderLimit = limit } : null;
+        if (!captureEnabled) return null;
+        var state = new ShopState();
+        supplyHost?.Capture(state);
+        state.OrderLimit = limit;
+        return state;
     }
     void Save(SaveKey key, ShopState state)
     {
@@ -425,6 +432,49 @@ try
         store.Load(saves.Last(), out isolated) == SaveRead.Loaded && isolated!.OrderLimit == 95,
         "lost callback after an observed outer write allows later recovery");
     Console.WriteLine("PASS delayed Finish across two outer Save calls, no settings attached to the wrong file");
+
+    supplyHost = new SessionHost(new EmployeeRoster(), (_, _) => throw new Exception("Unexpected native action"));
+    var roster = supplyHost.Roster;
+    void CheckSupply(int prior, bool pending)
+    {
+        Check(saves.Count == prior + 1 && !restarted.CheckpointFailed, "published supply checkpoint");
+        Check(store.Load(saves.Last(), out var saved) == SaveRead.Loaded && saved != null, "reload supply guard");
+        var live = new ShopState();
+        supplyHost.Capture(live);
+        Check(saved!.SupplyPending == pending && saved.SupplyRevision == live.SupplyRevision &&
+            !saved.Uncertain && !saved.PickerUncertain && saved.Spent == 0 && saved.Invoices.Count == 0,
+            "only the captured manual order needs review");
+        var restored = SessionHost.Restore(saved, (_, _) => false);
+        Check(restored.Snapshot().SupplyReview == (pending ? live.SupplyRevision : 0) &&
+            !restored.Snapshot().PaymentBlocked, "review after restore is scoped to the buyer");
+    }
+    void SaveSupply(Action? during, bool pending)
+    {
+        int prior = saves.Count;
+        current.DuringSave = during;
+        current.Save();
+        current.DuringSave = null;
+        CheckSupply(prior, pending);
+    }
+    SaveSupply(null, false);
+    SaveSupply(roster.RequireSupplyReview, true);
+    long first = roster.SupplyReview;
+    SaveSupply(null, true);
+    SaveSupply(roster.RequireSupplyReview, true);
+    Check(roster.SupplyReview != first && !roster.TryCompleteSupply(first), "new evidence supersedes old evidence");
+    SaveSupply(() => Check(roster.TryCompleteSupply(roster.SupplyReview), "exact completion"), true);
+    Check(roster.SupplyReview == 0, "checkpoint review does not mutate the live shop");
+    SaveSupply(null, false);
+    complete = saves.Count;
+    BeginSave(96);
+    roster.RequireSupplyReview();
+    Check(roster.TryCompleteSupply(roster.SupplyReview), "entire manual order completed during async save");
+    File.WriteAllText(backup, "manual purchase inside native save");
+    current.OnSaveFinished.Invoke();
+    CheckSupply(complete, true);
+    Check(roster.SupplyReview == 0 && !roster.Ledger.Uncertain, "no block in live shop");
+    SaveSupply(null, false);
+    Console.WriteLine("PASS manual order start, update, completion and full cycle during native save");
 
     var detached = DetachTemporaryManager(restarted);
     GC.Collect();

@@ -6,11 +6,9 @@ using AllInOne.Core.Employees;
 using AllInOne.Core.Session;
 using AllInOne.Mod.Network;
 using AllInOne.Mod.Staff;
-using Photon.Pun;
 using unity::UnityEngine;
 using Computer = __Project__.Scripts.Computer.Computer;
 using Items = Il2CppSystem.Collections.Generic.List<ItemQuantity>;
-using Supply = AllInOne.Mod.Buying.BoxInventory.Deliveries.Supply;
 
 namespace AllInOne.Mod.Buying;
 
@@ -24,21 +22,24 @@ internal sealed class BuyingController : IDisposable
     private readonly Action<string> log;
     private readonly Func<bool>? canAct;
     private readonly Action<string>? activity;
-    private readonly IntPtr? room = PhotonNetwork.CurrentRoom?.Pointer;
+    private readonly ShopSession session = PhotonAuthority.Current;
     private enum Stage { Idle, Inspect, Order }
     private Stage stage;
     private readonly List<(int Product, RackSlot Slot)> targets = new();
-    private readonly BoxInventory.Deliveries deliveries;
-    private long observedSupply = StaffFunds.SupplyRevision;
+    private readonly BoxInventory.Deliveries deliveries = new();
+    private readonly SupplyWatch watch;
+    public ManualSupply Supply { get; }
+    private long observedSupply;
     private int target;
     private Computer? linkedComputer;
-    private long nextAction, timeout, nextDiagnostic, nextObservation;
+    private long nextAction, timeout, nextDiagnostic;
     private bool disposed, updating;
     private string status = "";
     private const string Unconfirmed = "Сверьте оплату и доставку";
     private const string Delivered = "Заказ оплачен и доставлен";
     private const string SplitDelivery = "Партия оплачена, далее новый сбор";
     private const string AwaitDelivery = "Сверьте оплаченную поставку";
+    private const string Registering = "Ждёт остальные ящики поставки";
 
     public BuyingController(EmployeeRoster roster, Func<EmployeeRole, Vector3, bool> moveTo,
         Action<EmployeeRole, bool> work, Action<EmployeeRole> stop, Action<string> log, Func<bool>? canAct = null,
@@ -51,12 +52,16 @@ internal sealed class BuyingController : IDisposable
         this.log = log;
         this.canAct = canAct;
         this.activity = activity;
-        deliveries = new(observedSupply);
-        ObserveSupply(0);
+        watch = new SupplyWatch(roster, () => !disposed && Host);
+        Supply = new ManualSupply(watch, deliveries, () =>
+        {
+            if (StockBlocked() != null) throw new InvalidOperationException("Stock sources unavailable.");
+            return ReadBoxes(null, out _, out _);
+        });
     }
 
     private bool Host => (canAct?.Invoke() ?? true) && PhotonAuthority.IsLocalMaster &&
-        room == PhotonNetwork.CurrentRoom?.Pointer;
+        session == PhotonAuthority.Current;
 
     public void Update(SessionSnapshot snapshot) => Tick(snapshot, Environment.TickCount64);
 
@@ -67,19 +72,31 @@ internal sealed class BuyingController : IDisposable
         string failure = "Ошибка проверки рынка";
         try
         {
-            ObserveSupply(now);
-            if (!snapshot.Roster.BuyerHired || !Host)
+            if (!Host)
             {
                 Finish(now, "");
                 return;
             }
-            long revision = StaffFunds.SupplyRevision;
-            if (revision != observedSupply)
+            try { Supply.Update(now); }
+            catch (Exception) { Supply.Invalidate(); }
+            if (watch.Version != observedSupply)
             {
-                observedSupply = revision;
-                log("Buyer: external supply payment signal since previous tick.");
+                observedSupply = watch.Version;
+                if (stage != Stage.Idle) Finish(now, "");
+                log("Buyer: external supply payment signal or delivery change.");
             }
+            if (!snapshot.Roster.BuyerHired) { Finish(now, ""); return; }
             if (purchases.Uncertain) { Finish(now, Unconfirmed); return; }
+            if (watch.Review != 0 || !watch.Current || Supply.Busy)
+            {
+                Finish(now, Supply.Registering ? Registering : AwaitDelivery);
+                return;
+            }
+            if (status is AwaitDelivery or Registering)
+            {
+                Show("");
+                nextAction = now;
+            }
             if (snapshot.DailyBudget == 0) { Finish(now, "Задайте дневной бюджет"); return; }
             if (now < nextAction || Time.timeScale <= 0) return;
             if (MarketBlocked(out var cart, out var pc) is string reason)
@@ -90,7 +107,7 @@ internal sealed class BuyingController : IDisposable
             if (stage == Stage.Idle)
             {
                 failure = "Ошибка проверки запасов";
-                var result = Scan(snapshot, cart, now, preview: true);
+                var result = Scan(snapshot, cart, preview: true);
                 if (stage != Stage.Inspect) { Finish(now, result); return; }
                 timeout = now + 60000;
                 Show(result);
@@ -127,7 +144,7 @@ internal sealed class BuyingController : IDisposable
                 work(Role, false);
                 // Do not spend a stale quote after walking through the shop.
                 failure = "Ошибка проверки закупки";
-                Finish(now, Scan(snapshot, cart, now, preview: false));
+                Finish(now, Scan(snapshot, cart, preview: false));
             }
         }
         catch (Exception error)
@@ -185,38 +202,23 @@ internal sealed class BuyingController : IDisposable
         return null;
     }
 
-    // A player can pay before the first quote and use the goods while the
-    // buyer is paused. Watch only startup and outstanding manual payments.
-    private void ObserveSupply(long now)
+    private string Scan(SessionSnapshot state, MarketShoppingCart cart, bool preview)
     {
-        if (now < nextObservation) return;
-        long revision = StaffFunds.SupplyRevision;
-        if (!deliveries.NeedsObservation(revision)) return;
-        try
-        {
-            if (!Host || !PlayerManager.HasInstance || !PlayerManager.Instance.LocalPlayer || StockBlocked() != null)
-                return;
-            if (deliveries.Scan(ReadBoxes(null, out _, out _), revision, now, passive: true) == Supply.Ready) return;
-        }
-        catch (Exception error)
-        {
-            // Leave conflicting or incomplete data to the normal guarded scan.
-            log($"Buyer: supply observation unavailable ({error.GetType().Name}).");
-        }
-        nextObservation = now + 4000;
-    }
-
-    private string Scan(SessionSnapshot state, MarketShoppingCart cart, long now, bool preview)
-    {
+        long revision = observedSupply;
+        bool Fresh() => watch.Current && watch.Review == 0 && !Supply.Busy && revision == watch.Version;
+        if (!Fresh()) return AwaitDelivery;
         if (StockBlocked() is string reason) return reason;
         if (!DisplayManager.HasInstance) return "Ждёт данных о полках";
         if (!PriceManager.HasInstance) return "Ждёт цен";
         if (!IDManager.HasInstance) return "Ждёт каталога товаров";
         if (!ProductLicenseManager.HasInstance) return "Ждёт данных о лицензиях";
         if (!MoneyManager.HasInstance) return "Ждёт данных о балансе";
-        if (!NetworkLimiter.HasInstance) return "Ждёт сетевых лимитов";
+        // Native stores have no Photon services. Even offline PUN rooms still
+        // use them. Procurement applies the shop's own limits in either case.
+        bool native = PhotonAuthority.Current.Native;
+        if (!native && !NetworkLimiter.HasInstance) return "Ждёт сетевых лимитов";
         if (!DeliveryManager.HasInstance) return "Ждёт службу доставки";
-        if (!NetworkObjectGenerator.HasInstance) return "Ждёт сетевую поставку";
+        if (!native && !NetworkObjectGenerator.HasInstance) return "Ждёт сетевую поставку";
         var money = MoneyManager.Instance;
         if (!PhotonAuthority.IsOfflineRoom && !money.NetworkMoneyManager) return "Ждёт сетевой баланс";
         int day = DayCycleManager.Instance.CurrentDay;
@@ -235,14 +237,9 @@ internal sealed class BuyingController : IDisposable
             fees.Add(new ShippingRate(range.x, range.y, Procurement.Cents(rate.ShippingPrice)));
         }
 
-        long revision = StaffFunds.SupplyRevision;
         var slots = new Dictionary<int, (int Count, List<RackSlot> Points)>();
         var boxes = ReadBoxes(slots, out int street, out bool invalidCapacity);
-        switch (deliveries.Scan(boxes, revision, now))
-        {
-            case Supply.AwaitingReceipt: return AwaitDelivery;
-            case Supply.Receiving: return "Ждёт остальные ящики поставки";
-        }
+        deliveries.Confirm(boxes);
         if (slots.Count == 0 && !invalidCapacity) return "Назначьте товар на стеллаже";
         var products = new List<ProductStock>();
         var licenses = ProductLicenseManager.Instance;
@@ -278,7 +275,7 @@ internal sealed class BuyingController : IDisposable
                 result = "Нельзя точно списать сумму заказа";
                 return false;
             }
-            if (!NetworkLimiter.Instance.IsEnoughSpaceToAddBox_ProductBoxBox(order.Boxes))
+            if (!native && !NetworkLimiter.Instance.IsEnoughSpaceToAddBox_ProductBoxBox(order.Boxes))
             {
                 result = "Игра отклонила число ящиков";
                 return false;
@@ -319,7 +316,7 @@ internal sealed class BuyingController : IDisposable
                 }
                 data.ProductInCarts.Add(item);
             }
-            if (StaffFunds.SupplyRevision != revision) { result = AwaitDelivery; return false; }
+            if (!Fresh()) { result = AwaitDelivery; return false; }
             if (order.Boxes == fees[0].Last && fees[0].Fee > 0)
             {
                 long needed = 0;
@@ -329,11 +326,13 @@ internal sealed class BuyingController : IDisposable
             }
             result = "Сверьте баланс и цену заказа";
             return purchases.Settle(order, state.MinimumBalance, balance,
-                () => SameShop() && revision == StaffFunds.SupplyRevision ? money.Money : float.NaN,
+                () => SameShop() && Fresh() ? money.Money : float.NaN,
                 () =>
                 {
                     trace.Add("Delivery begin");
-                    DeliveryManager.Instance.Delivery(data);
+                    Supply.OwnCart = data.Pointer;
+                    try { DeliveryManager.Instance.Delivery(data); }
+                    finally { Supply.OwnCart = IntPtr.Zero; }
                     trace.Add("Delivery returned");
                     if (!SameShop()) return false;
                     received = ReadBoxes(null, out _, out _);
@@ -437,6 +436,7 @@ internal sealed class BuyingController : IDisposable
     {
         if (disposed) return;
         disposed = true;
+        watch.Dispose();
         Finish(0, "");
     }
 }

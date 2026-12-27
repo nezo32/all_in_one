@@ -14,11 +14,13 @@ internal sealed class ShopEditor : IDisposable
     private const string Applied = "Применено в магазине. Прогресс записывается при сохранении игры.";
     private const string Updated = "Применено. Магазин уже обновлён.";
     private const string Blocked = "Платёж не подтверждён. Сверьте штат и баланс. Наём приостановлен.";
+    private const string SupplyChanged = "Данные изменились. Сверьте ещё раз.";
     private readonly SessionChannel bridge;
     private readonly Func<EmployeeRole, Quote?> quote;
     private long version;
     private SessionCommand? sent;
-    private (Guid Shop, bool Staff)? review;
+    private (Guid Shop, SessionAction Action)? review;
+    private (Guid Shop, long Version, long Token)? supply;
     private string message = "";
 
     public ShopEditor(SessionChannel bridge, Func<EmployeeRole, Quote?> quote)
@@ -39,20 +41,32 @@ internal sealed class ShopEditor : IDisposable
     public bool IsLimit => Editing is SessionAction.SetOrderLimit or SessionAction.SetUnloadingLimit;
     public bool Conflict => Editing.HasValue && version != bridge.Current?.Version;
     public bool Busy => !bridge.HasFreshSnapshot || bridge.Pending.HasValue;
-    public bool CanRefresh => !bridge.Pending.HasValue && !Confirming.HasValue;
-    public string HiringStatus => !Busy && bridge.Current is { PaymentBlocked: true } ? Blocked : Status;
+    public bool ReviewingSupply => supply.HasValue;
+    public bool CanReviewSupply => !Busy && !Editing.HasValue && !Confirming.HasValue &&
+        !ReviewingSupply && bridge.Current is { SupplyReview: > 0 };
+    public bool CanConfirmSupply => !Busy && supply is { } check && bridge.Current is { } state &&
+        check == (state.SessionId, state.Version, state.SupplyReview);
+    public bool CanRefresh => !bridge.Pending.HasValue && !Confirming.HasValue && !ReviewingSupply;
+    public string HiringStatus => !Busy && bridge.Current is { PaymentBlocked: true }
+        ? message == SupplyChanged ? SupplyChanged + " " + Blocked : Blocked
+        : Status;
     public Quote? Price(EmployeeRole role) => bridge.Current is { PaymentBlocked: false } ? quote(role) : null;
     public string Status
     {
         get
         {
             if (bridge.Current is not { } state) return "";
+            if ((ReviewingSupply && Busy) || sent?.Action == SessionAction.ConfirmSupply) return "Ждём ответ…";
             if (bridge.Pending.HasValue) return "Ждём ответа…";
             if (!bridge.HasFreshSnapshot) return "Проверяем состояние магазина…";
             if (state.PaymentBlocked && message.Length == 0) return Blocked;
             if (message.Length > 0 || review is not { } check || check.Shop != state.SessionId) return message;
-            return check.Staff ? "Ответ не получен. Сверьте штат и баланс магазина."
-                : "Ответ не получен. Проверьте настройки магазина.";
+            return check.Action switch
+            {
+                SessionAction.Hire or SessionAction.Fire => "Ответ не получен. Сверьте штат и баланс магазина.",
+                SessionAction.ConfirmSupply => "Ответ не получен. Проверьте статус автозакупок.",
+                _ => "Ответ не получен. Проверьте настройки магазина."
+            };
         }
     }
 
@@ -72,7 +86,7 @@ internal sealed class ShopEditor : IDisposable
 
     public void Edit(SessionAction field)
     {
-        if (Busy || Editing.HasValue || Confirming.HasValue || bridge.Current is not { } state) return;
+        if (Busy || ReviewingSupply || Editing.HasValue || Confirming.HasValue || bridge.Current is not { } state) return;
         long value = Value(state, field);
         version = state.Version;
         Editing = field;
@@ -83,7 +97,7 @@ internal sealed class ShopEditor : IDisposable
 
     public void Confirm(EmployeeRole role)
     {
-        if (Busy || Editing.HasValue || Confirming.HasValue || bridge.Current is not { } state) return;
+        if (Busy || ReviewingSupply || Editing.HasValue || Confirming.HasValue || bridge.Current is not { } state) return;
         bool hired = Hired(state, role);
         if (!hired && state.PaymentBlocked) { message = Blocked; return; }
         Offer = hired ? null : Price(role);
@@ -112,10 +126,29 @@ internal sealed class ShopEditor : IDisposable
         bridge.Refresh();
     }
 
+    public void ReviewSupply()
+    {
+        if (!CanReviewSupply || bridge.Current is not { } state) return;
+        supply = (state.SessionId, state.Version, state.SupplyReview);
+        message = "";
+        // Re-read the host ledger. On a client, Busy stays true until the
+        // challenge is answered, even if an unchanged broadcast arrives first.
+        bridge.Refresh();
+    }
+
+    public bool ConfirmSupply()
+    {
+        if (!CanConfirmSupply || supply is not { } check) return false;
+        supply = null;
+        return Send(new SessionCommand(check.Shop, check.Version, Guid.NewGuid(),
+            SessionAction.ConfirmSupply, check.Token));
+    }
+
     public void Cancel()
     {
         Editing = null;
         Confirming = null;
+        supply = null;
         Offer = null;
         message = Text = "";
         Unlimited = false;
@@ -162,8 +195,12 @@ internal sealed class ShopEditor : IDisposable
             action = Hired(state, role) ? SessionAction.Fire : SessionAction.Hire;
             value = (long)role;
         }
-        var command = new SessionCommand(state.SessionId, shownVersion, Guid.NewGuid(), action, value,
-            Offer?.Cost ?? 0, Offer?.Wage ?? 0);
+        return Send(new SessionCommand(state.SessionId, shownVersion, Guid.NewGuid(), action, value,
+            Offer?.Cost ?? 0, Offer?.Wage ?? 0));
+    }
+
+    private bool Send(SessionCommand command)
+    {
         if (!bridge.Submit(command))
         {
             if (Confirming.HasValue) Cancel();
@@ -181,14 +218,27 @@ internal sealed class ShopEditor : IDisposable
     private void OnSnapshot(SessionSnapshot state)
     {
         if (review?.Shop != state.SessionId) review = null;
-        if (Confirming.HasValue) CheckOffer();
-        else message = message == Applied ? Updated : "";
+        if (supply is { } check && check != (state.SessionId, state.Version, state.SupplyReview))
+        {
+            supply = null;
+            message = state.SupplyReview > 0 ? SupplyChanged : "";
+        }
+        else if (Confirming.HasValue) CheckOffer();
+        else if (state.SupplyReview == 0 || message != SupplyChanged)
+            message = message == Applied ? Updated : "";
     }
 
     private void Complete(Guid id, CommandResult result, long acknowledged)
     {
-        if (id != sent?.CommandId) return;
+        if (sent is not { } command || id != command.CommandId) return;
         sent = null;
+        if (command.Action == SessionAction.ConfirmSupply)
+        {
+            // Acknowledging the risk never proves that a delivery arrived.
+            message = bridge.Current?.SupplyReview == 0 ? "" :
+                result == CommandResult.Rejected ? "Не удалось снять паузу. Сверьте поставку." : SupplyChanged;
+            return;
+        }
         if (result is CommandResult.Applied or CommandResult.Duplicate) Cancel();
         message = result switch
         {
@@ -212,7 +262,7 @@ internal sealed class ShopEditor : IDisposable
         Cancel();
         // A read restores the roster, but cannot prove whether this operation was paid.
         // Keep the warning across reset and redraw only for the originating shop.
-        review = (command.SessionId, command.Action is SessionAction.Hire or SessionAction.Fire);
+        review = (command.SessionId, command.Action);
     }
 
     private void Reset()

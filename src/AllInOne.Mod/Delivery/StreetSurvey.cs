@@ -2,6 +2,7 @@ extern alias unity;
 
 using System;
 using System.Collections.Generic;
+using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using unity::UnityEngine;
 using unity::UnityEngine.AI;
 
@@ -12,41 +13,47 @@ internal sealed partial class StreetSurvey
     private const float HalfLane = DeliverySurvey.AisleMm / 2000f;
     private readonly StorageStreet street;
     private readonly Vector3 origin, approachStart;
-    private readonly NavMeshQueryFilter filter;
+    private readonly int areaMask;
     private readonly NavMeshPath path = new();
+    private readonly Il2CppReferenceArray<Collider> overlaps = new(1);
     private readonly List<(Bounds Box, Bounds Front, Bounds Back)> occupied = new();
     private readonly Dictionary<BoxSize, Bounds> shapes = new();
     private float side, height;
     private int outside, floor, blocked, route, cutOff;
 
-    private StreetSurvey(StorageStreet street, Vector3 origin, Vector3 approachStart,
-        NavMeshQueryFilter filter)
+    private StreetSurvey(StorageStreet street, Vector3 origin, Vector3 approachStart, int areaMask)
     {
         this.street = street;
         this.origin = origin;
         this.approachStart = approachStart;
-        this.filter = filter;
+        this.areaMask = areaMask;
     }
 
     public static StreetSurvey? Read(DeliveryManager manager, CartData cart, DeliveryManifest manifest,
         out string reason)
     {
+        // Only SpawnNetworkBox accepts this plan. In a native store the
+        // original Delivery still runs and the checkout observer stays active.
+        reason = "No network box generator for delivery placement";
+        if (!NetworkObjectGenerator.HasInstance) return null;
         reason = "Delivery marker, street, inventory or catalog unavailable";
         if (!manager.m_DeliveryPosition || !StorageStreet.HasInstance || !IDManager.HasInstance ||
-            !InventoryManager.HasInstance || !NetworkObjectGenerator.HasInstance) return null;
+            !InventoryManager.HasInstance) return null;
         // Furniture, paint and floor boxes have separate generators and could
         // otherwise be placed by the game in an already reserved product cell.
         reason = "Mixed delivery uses the game's shared placement";
         if (cart.FurnituresInCarts?.Count > 0 || cart.BucketsInCarts?.Count > 0 ||
             cart.FloorBoxesInCarts?.Count > 0) return null;
+        reason = "No walkable areas for the restocker";
+        int areaMask = RestockerAreas();
+        if (areaMask == 0) return null;
         reason = "Delivery marker outside the restocker NavMesh";
         var marker = manager.m_DeliveryPosition.position;
-        var filter = RestockerFilter();
         if (!float.IsFinite(marker.sqrMagnitude) ||
-            !NavMesh.SamplePosition(marker, out var start, 3f, filter) ||
+            !NavMesh.SamplePosition(marker, out var start, 3f, areaMask) ||
             !float.IsFinite(start.position.sqrMagnitude)) return null;
         var survey = new StreetSurvey(StorageStreet.Instance, start.position,
-            RestockerStart(start.position, filter), filter);
+            RestockerStart(start.position, areaMask), areaMask);
         var items = cart.ProductInCarts;
         for (int i = 0; i < items.Count; ++i)
         {
@@ -127,9 +134,10 @@ internal sealed partial class StreetSurvey
         occupied.Add((bounds, Approach(bounds.max.z + HalfLane), Approach(bounds.min.z - HalfLane)));
     }
 
-    private static NavMeshQueryFilter RestockerFilter()
+    private static int RestockerAreas()
     {
-        // The agent may use a different baked surface from the default one.
+        // Like StaffNavigation, use the default surface with the prefab's
+        // area restrictions. The int overloads are retained in Steam IL2CPP.
         var templates = IDManager.Instance.m_Restockers;
         if (templates != null)
             for (int i = 0; i < templates.Count; ++i)
@@ -138,19 +146,19 @@ internal sealed partial class StreetSurvey
                 if (!prefab) continue;
                 var agent = prefab!.m_NavmeshAgent;
                 if (!agent) agent = prefab.gameObject.GetComponentInChildren<NavMeshAgent>(true);
-                if (agent) return new() { agentTypeID = agent.agentTypeID, areaMask = agent.areaMask };
+                if (agent) return agent.areaMask;
             }
-        return new() { areaMask = -1 };
+        return -1;
     }
 
-    private static Vector3 RestockerStart(Vector3 fallback, NavMeshQueryFilter filter)
+    private static Vector3 RestockerStart(Vector3 fallback, int areaMask)
     {
         // Prefer a real staff post. The delivery marker alone may be on
         // an isolated NavMesh island, unreachable from the shop.
         var posts = EmployeeManager.HasInstance ? EmployeeManager.Instance.m_RestockerSpawnPositions : null;
         if (posts != null)
             foreach (var post in posts)
-                if (post && NavMesh.SamplePosition(post.position, out var hit, 3, filter) &&
+                if (post && NavMesh.SamplePosition(post.position, out var hit, 3, areaMask) &&
                     float.IsFinite(hit.position.sqrMagnitude)) return hit.position;
         return fallback;
     }
@@ -262,7 +270,7 @@ internal sealed partial class StreetSurvey
         foreach (var other in occupied)
             if (other.Box.Intersects(box) || other.Front.Intersects(box) || other.Back.Intersects(box))
                 { ++blocked; return null; }
-        if (Physics.CheckBox(center, extents, Quaternion.identity, -1, QueryTriggerInteraction.Ignore))
+        if (Blocked(center, extents))
             { ++blocked; return null; }
 
         // Both adjacent gaps are wide enough for the aisle, including
@@ -283,10 +291,17 @@ internal sealed partial class StreetSurvey
             1.9f, 2 * HalfLane - .002f));
         foreach (var other in occupied)
             if (other.Box.Intersects(lane)) return false;
-        return !Physics.CheckBox(lane.center, lane.extents, Quaternion.identity, -1, QueryTriggerInteraction.Ignore) &&
-            NavMesh.CalculatePath(approachStart, target, filter, path) &&
-            path.status == NavMeshPathStatus.PathComplete;
+        return !Blocked(lane.center, lane.extents) && CompletePath(approachStart, target);
     }
+
+    // CheckBox uses a reconstructed binding on this build. A single hit is
+    // enough to reject a cell, an approach or an entire side lane.
+    private bool Blocked(Vector3 center, Vector3 extents) =>
+        Physics.OverlapBoxNonAlloc(center, extents, overlaps, Quaternion.identity, -1,
+            QueryTriggerInteraction.Ignore) != 0;
+
+    private bool CompletePath(Vector3 from, Vector3 to) =>
+        NavMesh.CalculatePath(from, to, areaMask, path) && path.status == NavMeshPathStatus.PathComplete;
 
     private static bool Floor(Vector3 point, out float y)
     {

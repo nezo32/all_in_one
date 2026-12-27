@@ -37,43 +37,53 @@ namespace UnityEngine
 namespace UnityEngine.AI
 {
     public enum NavMeshPathStatus { PathComplete, PathPartial }
-    public sealed class NavMeshQueryFilter { public int agentTypeID, areaMask; }
-    public sealed class NavMeshPath { public NavMeshPathStatus status; public Vector3 target; }
+    // Deliberately expose only the methods retained in the Steam IL2CPP build.
+    public sealed class NavMeshPath
+    {
+        public NavMeshPathStatus status;
+        public Vector3 target;
+        public Vector3[] corners = [];
+    }
     public readonly record struct Hit(Vector3 position);
 
     public static class NavMesh
     {
-        public static bool Available = true, DoorClosed;
-        public static bool SamplePosition(Vector3 point, out Hit hit, float radius, NavMeshQueryFilter filter)
+        public static bool Available = true, DoorClosed, Detour, Partial;
+        public static int LastMask, Samples;
+        public static bool SamplePosition(Vector3 point, out Hit hit, float radius, int areaMask)
         {
+            Samples++;
             hit = new Hit(point);
-            return Available && filter.agentTypeID == 7 && filter.areaMask == 11;
+            return Available && areaMask == 11;
         }
-        public static bool CalculatePath(Vector3 from, Vector3 to, NavMeshQueryFilter filter, NavMeshPath path)
-            => Available;
-        public static bool Raycast(Vector3 from, Vector3 to, out Hit hit, NavMeshQueryFilter filter)
+        public static bool CrossesDoor(Vector3 from, Vector3 to) => (to.x < 8.2f) != (from.x < 8.2f);
+        public static bool CalculatePath(Vector3 from, Vector3 to, int areaMask, NavMeshPath path)
         {
-            hit = default;
-            return DoorClosed && (to.x < 8.2f) != (from.x < 8.2f);
+            LastMask = areaMask;
+            path.status = Partial || (DoorClosed && CrossesDoor(from, to))
+                ? NavMeshPathStatus.PathPartial : NavMeshPathStatus.PathComplete;
+            path.target = to;
+            path.corners = Detour && CrossesDoor(from, to) ? [from, new Vector3(8, 0, 4), to] : [from, to];
+            return Available && areaMask == 11;
         }
     }
 
     public sealed class NavMeshAgent : Object
     {
-        public int agentTypeID, areaMask, obstacleAvoidanceType, avoidancePriority, attempts;
-        public bool hasPath, pathPending, isPathStale, autoTraverseOffMeshLink, autoRepath, partial, reject;
+        public int areaMask = -1, attempts;
+        public bool hasPath, pathPending, partial, reject;
         public bool isOnNavMesh = true;
-        public float speed, stoppingDistance, height, radius, baseOffset, angularSpeed, acceleration;
-        public Vector3 nextPosition, velocity, target;
-        public float remainingDistance => Vector3.Distance(nextPosition, target);
+        public float speed, stoppingDistance, radius, acceleration;
+        public Vector3 velocity, target;
+        public readonly Transform transform = new();
+        public float remainingDistance => Vector3.Distance(transform.position, target);
         public NavMeshPathStatus pathStatus;
         public void ResetPath() => hasPath = false;
-        public bool Raycast(Vector3 point, out Hit hit) =>
-            NavMesh.Raycast(nextPosition, point, out hit, new NavMeshQueryFilter());
         public bool CalculatePath(Vector3 point, NavMeshPath path)
         {
             attempts++;
-            path.status = partial || Raycast(point, out _) ? NavMeshPathStatus.PathPartial : NavMeshPathStatus.PathComplete;
+            path.status = partial || (NavMesh.DoorClosed && NavMesh.CrossesDoor(transform.position, point))
+                ? NavMeshPathStatus.PathPartial : NavMeshPathStatus.PathComplete;
             path.target = point;
             return true;
         }

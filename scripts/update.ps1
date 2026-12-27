@@ -28,8 +28,9 @@ $pinned = @{
     'BepInEx/core/BepInEx.Core.dll' = '8C3FF9591881426EB4A271CDD1969EEC5B7E3F29F164EE070FBDDAED18A465AF'
     'BepInEx/core/BepInEx.Unity.IL2CPP.dll' = 'E46B8D51D34F09317897AD0797302055E193C5FDAD7DD2CAC8710C41C28A76B7'
 }
-# Exact Mod -> Core pairs accepted by the EXE, in order RC2, RC1 and 0.1.0.
+# Exact Mod -> Core pairs accepted by the EXE, in order RC3, RC2, RC1 and 0.1.0.
 $supportedPairs = @{
+    '7DDA880A8F4246F1683A679DEB25EE089873D836C7DBCA099558AC442F3F0A92' = '84B10C0B6185441249ECBE61F9CA02DDCF7880240D2618388D550E0369E9FB2B'
     '90B3311AB93BC3498C822200A613B57DD2A165942ACE2C0F5F65F3BAEA6B1E9D' = 'FBC5CA14BAD7365416C12CBA9B4D5EDD07D31A2FD27247748B0DB2CDC75A0ACF'
     '177BB73D8BFCF7DF22010AF805072C6949E9A8236EF587376D0C6386756DFB10' = '01748BD36B98C4877B8AE3FE916B5158FE34E67E51A9AF89649C6BC7916209F6'
     '3C205E454D815DA556FCA4977CD9B70996751AA82A16E1012B1AC6BDEB110945' = '3E92328BC25242511716E6B718F1D0D33B677F816B845E9F598BEB0B6B76067B'
@@ -223,12 +224,16 @@ try {
             if ([Console]::OpenStandardInput().ReadByte() -ne 1) { throw 'Setup receipt not confirmed.' }
         }
         else {
+            Write-Warning 'Back up the shop save and its AllInOne folder separately before playing. RC4 writes AIOS v2. All players need RC4 (protocol 3).'
             Write-Host "Backup: $backup"
             Write-Host "Manifest SHA-256: $ManifestHash"
         }
     }
     $plan = Read-Snapshot
-    if ($mode -eq 'Rollback') { Restore-Snapshot }
+    if ($mode -eq 'Rollback') {
+        Write-Warning 'Rollback restores only the plugin DLLs. Keep a separate backup of the shop save and its AllInOne folder. Older versions need a matching pre-RC4 copy.'
+        Restore-Snapshot
+    }
     else {
         if ($mode -eq 'Update') {
             foreach ($dll in $plugins) { Assert-Hash "$target/$dll" $plan.Before[$dll] }

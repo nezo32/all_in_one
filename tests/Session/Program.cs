@@ -15,6 +15,8 @@ Run("actor identity, stale versions and replay", Conflicts);
 Run("concurrent hire, debit and dismissal", Employees);
 Run("native refusal and reentrancy", Callbacks);
 Run("reconnect and snapshot authority", Reconnect);
+Run("manual supply review, stale commands, replicas and one-time confirmation", SupplyReview);
+Run("unresolved supply blocks only buyer purchases across rehire and reload", SupplySpending);
 Run("disk reload, rollback, paid dismissals and new shop isolation", Reload);
 Run("malformed commands and packets", InvalidData);
 
@@ -190,6 +192,93 @@ static void Reconnect()
     Check(latest.Roster.BuyerPaidPeriod == 0 && latest.Roster.PickerPaidPeriod == int.MaxValue);
 }
 
+static void SupplyReview()
+{
+    var host = new SessionHost(new EmployeeRoster(), _ => throw new Exception("Native action during review"));
+    var roster = host.Roster;
+    var replica = new SessionReplica();
+    var initial = host.Snapshot();
+    Check(initial.SupplyReview == 0 && !roster.TryCompleteSupply(0));
+    Check(host.Apply(1, Command(initial, ConfirmSupply, 1)) == Conflict);
+    roster.RequireSupplyReview();
+    var first = host.Snapshot();
+    Check(first.SupplyReview > 0 && first.Version == initial.Version + 1 && !first.PaymentBlocked);
+    Check(SessionCodec.TryDecodeSnapshot(SessionCodec.Encode(first), out var wire) && wire.Equals(first));
+    Check(replica.TryAccept(1, 1, wire));
+    var stale = Command(first, ConfirmSupply, first.SupplyReview);
+    roster.RequireSupplyReview();
+    Check(host.Apply(2, stale) == Conflict && host.Apply(2, stale) == Duplicate);
+    var latest = host.Snapshot();
+    Check(latest.Version == first.Version + 1 && latest.SupplyReview != first.SupplyReview);
+    Check(!roster.TryCompleteSupply(first.SupplyReview) && !roster.TryCompleteSupply(-1));
+    Check(host.Apply(1, Command(latest, ConfirmSupply, first.SupplyReview)) == Conflict);
+    Check(host.Snapshot().Equals(latest) && replica.TryAccept(1, 1, latest));
+    var results = new CommandResult[2];
+    Parallel.For(0, 2, i => results[i] = host.Apply(i + 1, Command(latest, ConfirmSupply, latest.SupplyReview)));
+    Check(results.Contains(Applied) && results.Contains(Conflict));
+    var clean = host.Snapshot();
+    Check(clean.Version == latest.Version + 1 && clean.SupplyReview == 0 && !clean.PaymentBlocked);
+    Check(replica.TryAccept(1, 1, clean) && !replica.TryAccept(1, 1, latest));
+    Check(!roster.TryCompleteSupply(latest.SupplyReview));
+
+    // Both edges occurred before any snapshot or command dispatch.
+    roster.RequireSupplyReview();
+    Check(roster.TryCompleteSupply(roster.SupplyReview));
+    Check(host.Apply(1, Command(clean, SetOrderLimit, 51)) == Conflict);
+    Check(host.Snapshot().Version == clean.Version + 2 && host.Snapshot().SupplyReview == 0);
+    foreach (int sender in new[] { 1, 2 })
+    {
+        roster.RequireSupplyReview();
+        Check(Send(host, sender, ConfirmSupply, roster.SupplyReview).SupplyReview == 0);
+    }
+    var blocked = SessionHost.Restore(new ShopState { Uncertain = true, SupplyRevision = long.MaxValue,
+        SupplyPending = true }, _ => throw new Exception("Native debit during review"));
+    Check(Send(blocked, 2, ConfirmSupply, long.MaxValue).PaymentBlocked);
+    blocked.Roster.RequireSupplyReview();
+    Check(blocked.Snapshot().SupplyReview > 0 && blocked.Snapshot().Version == 2);
+}
+
+static void SupplySpending()
+{
+    var host = Create();
+    host.Roster.RequireSupplyReview();
+    long token = host.Roster.SupplyReview;
+    Send(host, 1, Hire, (long)EmployeeRole.Buyer);
+    Send(host, 2, SetDailyBudget, 1000);
+    Send(host, 1, SetDailyBudget, 0);
+    Send(host, 2, Fire, (long)EmployeeRole.Buyer);
+    Send(host, 2, Hire, (long)EmployeeRole.Buyer);
+    Send(host, 1, SetDailyBudget, 1000);
+    Check(host.TryPay(EmployeeRole.Buyer, 8, 25, amount => amount == 25));
+    var before = host.Snapshot();
+    Check(before.SupplyReview == token && !before.PaymentBlocked);
+    var detached = new ShopState();
+    host.Capture(detached);
+    var restored = SessionHost.Restore(detached, (_, _) => throw new Exception("Rehired on reload"));
+    Check(restored.Snapshot().SupplyReview == token && restored.Snapshot().Version == 0);
+    Check(restored.Apply(1, Command(before, ConfirmSupply, token)) == Invalid);
+    var stock = new EmployeeStock();
+    stock.Set(new ProductStock(1, 1, 5, 100));
+    var buyer = new Buyer(restored.Roster, stock);
+    bool Unexpected() => throw new Exception("Unexpected order during review");
+    var ledger = restored.Roster.Ledger;
+    Check(!buyer.TryPurchase("order", 9, 1000, 1000, 0, _ => Unexpected()));
+    Check(!ledger.TryCharge(Unexpected, Unexpected, "order"));
+    Check(new EmployeeRoster(ledger).SupplyReview == token && ledger.TryCharge(() => true, () => true));
+    Check(Send(restored, 2, ConfirmSupply, token).SupplyReview == 0);
+    Check(!ledger.TryCharge(() =>
+    {
+        restored.Roster.RequireSupplyReview();
+        return restored.Roster.TryCompleteSupply(restored.Roster.SupplyReview);
+    }, Unexpected, "order") && !ledger.Uncertain);
+    Check(buyer.SpentToday == 0 && buyer.TryPurchase("order", 9, 1000, 1000, 0, _ => true));
+    Check(buyer.SpentToday == 100 && detached.SupplyPending && detached.SupplyRevision == token);
+    var after = new ShopState();
+    restored.Capture(after);
+    Check(!after.SupplyPending && after.SupplyRevision > token && after.Spent == 100);
+    Check(!after.Uncertain && after.Roster.BuyerPaidPeriod == 8 && after.Invoices.Count == 0);
+}
+
 static void Reload()
 {
     var directory = Directory.CreateTempSubdirectory("aio-session-");
@@ -261,7 +350,8 @@ static void InvalidData()
 {
     foreach (var invalid in new[] { new ShopState { OrderLimit = -1 }, new ShopState { UnloadingLimit = -1 },
         new ShopState { DailyBudget = -1 }, new ShopState { MinimumBalance = -1 },
-        new ShopState { Day = -1 }, new ShopState { Day = 7, Spent = -1 }, new ShopState { Spent = 1 } })
+        new ShopState { Day = -1 }, new ShopState { Day = 7, Spent = -1 }, new ShopState { Spent = 1 },
+        new ShopState { SupplyRevision = -1 }, new ShopState { SupplyPending = true } })
     {
         try { SessionHost.Restore(invalid, (_, _) => throw new Exception()); }
         catch (ArgumentException) { continue; }
@@ -278,6 +368,8 @@ static void InvalidData()
         new SessionCommand(state.SessionId, state.Version, Guid.NewGuid(), Hire, 0, 10000, 0),
         new SessionCommand(state.SessionId, state.Version, Guid.NewGuid(), Hire, 0, -1, 2500),
         new SessionCommand(state.SessionId, state.Version, Guid.NewGuid(), Fire, 0, 10000, 2500),
+        Command(state, ConfirmSupply, 0), Command(state, ConfirmSupply, -1),
+        new SessionCommand(state.SessionId, state.Version, Guid.NewGuid(), ConfirmSupply, 1, 100, 25),
         Command(state, (SessionAction)255, 0), Command(state, Hire, 0, Guid.Empty)
     })
     {
@@ -314,6 +406,8 @@ static void InvalidData()
         var old = bytes.ToArray();
         old[3] = 1;
         Reject(old);
+        old[3] = 2;
+        Reject(old);
     }
     var extendedFire = action.ToArray();
     extendedFire[45] = (byte)Fire;
@@ -331,7 +425,7 @@ static void InvalidData()
         bad[i] = 255;
         Reject(bad);
     }
-    foreach (int i in new[] { 28, 32, 36, 44, 52, 53, 54, 58 })
+    foreach (int i in new[] { 28, 32, 36, 44, 52, 53, 54, 58, 69 })
     {
         var bad = snapshot.ToArray();
         bad[i] = 254;

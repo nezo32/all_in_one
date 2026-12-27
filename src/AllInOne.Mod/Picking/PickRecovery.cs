@@ -1,12 +1,13 @@
 using System;
 using System.Collections.Generic;
 using AllInOne.Core.Employees;
+using AllInOne.Mod.Network;
 
 namespace AllInOne.Mod.Picking;
 
 // Reset runs after the host has been revoked. Only the next authorized host
 // in this room may clean up our exact, locally issued registration tokens.
-internal readonly record struct PickRecovery(IntPtr Room, string Worker, PickTicket Ticket,
+internal readonly record struct PickRecovery(ShopSession Room, string Worker, PickTicket Ticket,
     IntPtr Order, bool Touched)
 {
     private static readonly List<PickRecovery> Interrupted = new();
@@ -21,7 +22,7 @@ internal readonly record struct PickRecovery(IntPtr Room, string Worker, PickTic
             network.UnregisterWorking(worker, id);
     }
 
-    public static bool Reconcile(IntPtr room, ShopLedger shop, Func<bool> canAct)
+    public static bool Reconcile(ShopSession room, ShopLedger shop, Func<bool> canAct)
     {
         Interrupted.RemoveAll(entry => entry.Room != room);
         if (!Pending) return true;

@@ -6,7 +6,7 @@ namespace AllInOne.Core.Session;
 public enum SessionAction : byte
 {
     SetOrderLimit = 1, SetUnloadingLimit = 2, SetDailyBudget = 3, SetMinimumBalance = 4,
-    Hire = 5, Fire = 6
+    Hire = 5, Fire = 6, ConfirmSupply = 7
 }
 
 public enum CommandResult
@@ -44,6 +44,7 @@ public readonly struct SessionCommand
         {
             SessionAction.SetOrderLimit or SessionAction.SetUnloadingLimit => Value <= int.MaxValue,
             SessionAction.SetDailyBudget or SessionAction.SetMinimumBalance => true,
+            SessionAction.ConfirmSupply => Value > 0,
             SessionAction.Hire or SessionAction.Fire => Value == (long)EmployeeRole.Buyer ||
                                                         Value == (long)EmployeeRole.Picker,
             _ => false
@@ -61,9 +62,11 @@ public readonly struct SessionSnapshot
     public long MinimumBalance { get; }
     public RosterSnapshot Roster { get; }
     public bool PaymentBlocked { get; }
+    public long SupplyReview { get; }
 
     internal SessionSnapshot(Guid sessionId, long version, int orderLimit, int unloadingLimit,
-        long dailyBudget, long minimumBalance, RosterSnapshot roster, bool paymentBlocked = false)
+        long dailyBudget, long minimumBalance, RosterSnapshot roster, bool paymentBlocked = false,
+        long supplyReview = 0)
     {
         SessionId = sessionId;
         Version = version;
@@ -73,10 +76,11 @@ public readonly struct SessionSnapshot
         MinimumBalance = minimumBalance;
         Roster = roster;
         PaymentBlocked = paymentBlocked;
+        SupplyReview = supplyReview;
     }
 
     internal bool IsValid => SessionId != Guid.Empty && Version >= 0 && OrderLimit >= 0 &&
-        UnloadingLimit >= 0 && DailyBudget >= 0 && MinimumBalance >= 0;
+        UnloadingLimit >= 0 && DailyBudget >= 0 && MinimumBalance >= 0 && SupplyReview >= 0;
 }
 
 /// <summary>One replica per room and authority. Discard on room change or master migration.</summary>

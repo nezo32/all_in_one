@@ -7,7 +7,6 @@ using AllInOne.Core.Persistence;
 using AllInOne.Core.Session;
 using AllInOne.Mod.Network;
 using AllInOne.Mod.Staff;
-using Photon.Pun;
 using SupermarketSimulator.Courier;
 using unity::UnityEngine;
 
@@ -30,7 +29,7 @@ internal sealed class PickingController : IDisposable
     private bool fetchingBag;
     private Courier? walkingTo;
     private Vector3 destination;
-    private IntPtr room;
+    private ShopSession room;
     private bool disposed, active;
     private string? status;
     private long nextDiagnostic;
@@ -49,7 +48,7 @@ internal sealed class PickingController : IDisposable
     }
 
     private bool Host => PhotonAuthority.IsLocalMaster && (canAct == null || canAct()) &&
-        (room == IntPtr.Zero || room == PhotonNetwork.CurrentRoom?.Pointer);
+        (!room.Active || room == PhotonAuthority.Current);
     private bool Authorized() => Host;
 
     public static void Restore(EmployeeRoster roster, ShopState state) =>
@@ -104,7 +103,7 @@ internal sealed class PickingController : IDisposable
     internal void Tick(SessionSnapshot snapshot, long now)
     {
         if (disposed || !Host) return;
-        if (room == IntPtr.Zero) room = PhotonNetwork.CurrentRoom.Pointer;
+        if (!room.Active) room = PhotonAuthority.Current;
         try
         {
             if (PickRecovery.Pending && !RecoverOrders(snapshot.Roster.PickerHired, now)) return;
@@ -130,7 +129,7 @@ internal sealed class PickingController : IDisposable
             var manager = OrderManager.Instance;
             RefreshReview(manager);
             if (manager.GeneratedOrderLists == null) { Report("Список заказов недоступен"); return; }
-            if (!NetworkOrderManager.HasInstance) { Report("Нет связи с заказами"); return; }
+            if (!room.Native && !NetworkOrderManager.HasInstance) { Report("Нет связи с заказами"); return; }
             if (!CourierManager.HasInstance) { Report("Служба курьеров недоступна"); return; }
             if (!EmployeeManager.HasInstance) { Report("Список сотрудников недоступен"); return; }
             Scan(manager, now);

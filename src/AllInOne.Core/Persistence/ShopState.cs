@@ -15,6 +15,8 @@ public sealed class ShopState
     public int? Day { get; set; }
     public long Spent { get; set; }
     public bool Uncertain { get; set; }
+    public long SupplyRevision { get; set; }
+    public bool SupplyPending { get; set; }
     public HashSet<string> Placed { get; } = new(StringComparer.Ordinal);
     public HashSet<string> Invoices { get; } = new(StringComparer.Ordinal);
 

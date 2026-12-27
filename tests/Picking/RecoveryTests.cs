@@ -7,6 +7,7 @@ using AllInOne.Core.Employees;
 using AllInOne.Core.Persistence;
 using AllInOne.Core.Session;
 using AllInOne.Mod.Picking;
+using AllInOne.Mod.Network;
 using AllInOne.Mod.Staff;
 using Photon.Pun;
 using SupermarketSimulator.Courier;
@@ -32,6 +33,31 @@ internal static class RecoveryTests
         PhysicalBag();
         CarryConflicts();
         InterruptedCarry();
+        NativeSolo();
+    }
+
+    private static void NativeSolo()
+    {
+        PhotonNetwork.InRoom = false;
+        PhotonAuthority.NativeGeneration = () => 1;
+        NetworkOrderManager.HasInstance = false;
+        try
+        {
+            using var w = new World(3);
+            OnlineOrderService.LocalLabels = 0;
+            w.Run(14);
+            Check(w.Network.Registrations == 0 && w.Link.Takes == 0 && w.Link.Labels == 0 &&
+                w.Network.photonView.PublishedOrders.Count == 0 && OnlineOrderService.LocalLabels == 1 &&
+                w.Shelf.ProductCount == 0 && w.Rack.TotalProductCount == 0 && w.Bag.ProductCount == 3 &&
+                w.Courier.ReceiveCalls == 1 && w.Courier.IsDispatched && w.Courier.m_Parcels.Single().Bag == w.Bag,
+                $"Native solo did not complete exactly one local parcel, status {w.Status}");
+        }
+        finally
+        {
+            PhotonAuthority.NativeGeneration = null;
+            PhotonNetwork.InRoom = NetworkOrderManager.HasInstance = true;
+        }
+        Console.WriteLine("PASS native solo takes shelf and rack stock, seals and hands off once without Photon");
     }
 
     private static void ForeignBags()

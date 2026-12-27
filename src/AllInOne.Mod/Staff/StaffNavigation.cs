@@ -11,7 +11,7 @@ namespace AllInOne.Mod.Staff;
 internal sealed class StaffNavigation
 {
     private readonly NavMeshAgent agent;
-    private readonly NavMeshQueryFilter filter;
+    private readonly int areaMask;
     private readonly NavMeshPath path = new();
     private readonly RouteWatch watch = new();
     private Vector3? requested;
@@ -24,9 +24,6 @@ internal sealed class StaffNavigation
     public bool Ready => agent && agent.isOnNavMesh;
     public float Speed => agent.velocity.magnitude;
 
-    private static NavMeshQueryFilter Filter(NavMeshAgent source) =>
-        new() { agentTypeID = source.agentTypeID, areaMask = source.areaMask };
-
     // Serialized references can be wired in Clerk.Awake, which we deliberately
     // never invoke on the catalog template.
     private static NavMeshAgent Source(Clerk prefab) => prefab.m_NavmeshAgent
@@ -37,12 +34,15 @@ internal sealed class StaffNavigation
     public static bool TryHome(EmployeeRole role, Clerk prefab, StaffAvatar? other, out Vector3 home)
     {
         home = default;
-        if (!EmployeeManager.HasInstance) return false;
+        if (!prefab || !EmployeeManager.HasInstance) return false;
         var manager = EmployeeManager.Instance;
         var posts = manager.m_RestockerSpawnPositions;
         var agent = Source(prefab);
         if (!agent || posts == null || posts.Length == 0) return false;
-        var filter = Filter(agent);
+        // The Steam IL2CPP build retains the int overloads. The filter overload
+        // and agentTypeID getter are reconstructed bindings in its interop DLL.
+        int areaMask = agent.areaMask;
+        if (areaMask == 0) return false;
         var path = new NavMeshPath();
         var clerks = manager.m_ActiveRestockers;
         float radius = agent.radius;
@@ -60,13 +60,13 @@ internal sealed class StaffNavigation
         for (int i = 0; i < posts.Length; ++i)
         {
             var post = posts[(i + (int)role) % posts.Length];
-            if (!post || !NavMesh.SamplePosition(post.position, out var anchor, 3, filter)) continue;
+            if (!post || !NavMesh.SamplePosition(post.position, out var anchor, 3, areaMask)) continue;
             for (int j = 0; j < 24; ++j)
             {
                 float angle = (j + (int)role * 4) * Mathf.PI / 4;
                 var offset = new Vector3(Mathf.Cos(angle), 0, Mathf.Sin(angle)) * (1.2f + j / 8);
-                if (!NavMesh.SamplePosition(anchor.position + offset, out var hit, .65f, filter) ||
-                    !Free(hit.position) || !NavMesh.CalculatePath(anchor.position, hit.position, filter, path) ||
+                if (!NavMesh.SamplePosition(anchor.position + offset, out var hit, .65f, areaMask) ||
+                    !Free(hit.position) || !NavMesh.CalculatePath(anchor.position, hit.position, areaMask, path) ||
                     path.status != NavMeshPathStatus.PathComplete) continue;
                 home = hit.position;
                 return true;
@@ -75,23 +75,16 @@ internal sealed class StaffNavigation
         return false;
     }
 
-    public StaffNavigation(GameObject root, Clerk prefab, Vector3 start, EmployeeRole role)
+    public StaffNavigation(GameObject root, Clerk prefab, Vector3 start)
     {
         Home = start;
         var original = Source(prefab);
-        filter = Filter(original);
+        areaMask = original.areaMask;
         agent = root.AddComponent<NavMeshAgent>();
-        agent.agentTypeID = original.agentTypeID;
-        agent.areaMask = original.areaMask;
+        // Use the default agent type paired with the static int overloads.
+        // Restrict paths explicitly if the template has a narrower area mask.
         agent.radius = original.radius;
-        agent.height = original.height;
-        agent.baseOffset = original.baseOffset;
-        if (original.angularSpeed > 0) agent.angularSpeed = original.angularSpeed;
         if (original.acceleration > 0) agent.acceleration = original.acceleration;
-        agent.obstacleAvoidanceType = original.obstacleAvoidanceType;
-        agent.avoidancePriority = Math.Clamp(original.avoidancePriority + (int)role + 1, 0, 99);
-        agent.autoTraverseOffMeshLink = true;
-        agent.autoRepath = true;
         var speeds = prefab.m_RestockerWalkingSpeeds;
         var speed = speeds != null && speeds.Count > 0 && speeds[0] > 0 ? speeds[0] : original.speed;
         if (speed > 0) agent.speed = speed;
@@ -141,7 +134,7 @@ internal sealed class StaffNavigation
         {
             if (AtTarget() && Project(point, out var current) && CanReach(current)) return Arrive();
             if (!watch.Stalled(agent.remainingDistance, now) &&
-                (agent.pathPending || (agent.hasPath && !agent.isPathStale &&
+                (agent.pathPending || (agent.hasPath &&
                     agent.pathStatus == NavMeshPathStatus.PathComplete))) return false;
             if (agent.hasPath || agent.pathPending) agent.ResetPath();
             detour = true;
@@ -160,16 +153,15 @@ internal sealed class StaffNavigation
                 {
                     float angle = (i + watch.Detours) * Mathf.PI / 4;
                     var offset = new Vector3(Mathf.Cos(angle), 0, Mathf.Sin(angle)) * .65f;
-                    if (!NavMesh.SamplePosition(centre + offset, out var side, .25f, filter) ||
-                        NavMesh.Raycast(centre, side.position, out _, filter) ||
+                    if (!NavMesh.SamplePosition(centre + offset, out var side, .25f, areaMask) ||
+                        !Direct(centre, side.position) ||
                         new Vector2(side.position.x - point.x, side.position.z - point.z).magnitude > .9f)
                         continue;
                     candidate = side.position;
                 }
                 target = candidate;
                 if (AtTarget() && CanReach(centre)) return Arrive();
-                if (!agent.CalculatePath(target, path) || path.status != NavMeshPathStatus.PathComplete ||
-                    !agent.SetPath(path)) continue;
+                if (!Calculate(target) || !agent.SetPath(path)) continue;
                 Obstacle = detour ? "Обходит препятствие" : null;
                 return false;
             }
@@ -181,24 +173,36 @@ internal sealed class StaffNavigation
 
     private bool Project(Vector3 point, out Vector3 centre)
     {
-        bool found = NavMesh.SamplePosition(point, out var hit, 2, filter);
+        bool found = NavMesh.SamplePosition(point, out var hit, 2, areaMask);
         centre = hit.position;
         return found && Math.Abs(centre.y - point.y) < 1.9f &&
             new Vector2(centre.x - point.x, centre.z - point.z).magnitude <= .8f;
     }
 
+    private bool Calculate(Vector3 point) =>
+        agent.CalculatePath(point, path) && path.status == NavMeshPathStatus.PathComplete &&
+        (agent.areaMask == areaMask ||
+            (NavMesh.CalculatePath(agent.transform.position, point, areaMask, path) &&
+                path.status == NavMeshPathStatus.PathComplete));
+
+    // Both NavMesh raycasts use reconstructed injections on this build. For a
+    // short interaction require a complete path with no intervening corner.
+    private bool Direct(Vector3 from, Vector3 to) =>
+        Vector3.Distance(from, to) < .001f ||
+        (NavMesh.CalculatePath(from, to, areaMask, path) && path.status == NavMeshPathStatus.PathComplete &&
+            path.corners is { Length: 2 });
+
     // A door can close between a side approach and the interaction point
     // while the employee is walking, or between arrival and the stock check.
     private bool CanReach(Vector3 centre) =>
-        !agent.Raycast(centre, out _) && !NavMesh.Raycast(target, centre, out _, filter);
+        Direct(agent.transform.position, centre) && Direct(target, centre);
 
     private bool AtTarget()
     {
-        var here = agent.nextPosition;
-        // The agent's pivot can sit above the walkable surface.
-        return Math.Abs(here.y - target.y) <= Math.Abs(agent.baseOffset) + .45f &&
+        var here = agent.transform.position;
+        return Math.Abs(here.y - target.y) <= .45f &&
             new Vector2(here.x - target.x, here.z - target.z).magnitude <= agent.stoppingDistance + .13f &&
-            !agent.Raycast(target, out _);
+            Direct(here, target);
     }
 
     private bool Arrive()

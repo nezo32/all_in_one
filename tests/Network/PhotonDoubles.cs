@@ -36,6 +36,7 @@ namespace ExitGames.Client.Photon
 
 namespace Photon.Realtime
 {
+    internal enum ClientState { PeerCreated, ConnectingToMasterServer, Joined, Disconnected }
     internal sealed record Player(int ActorNumber, bool IsInactive = false, bool HasRejoined = false);
     internal sealed class Room(int id)
     {
@@ -65,6 +66,8 @@ namespace Photon.Pun
     internal static class PhotonNetwork
     {
         public static bool InRoom, OfflineMode, IsMasterClient;
+        public static bool IsConnected { get; set; }
+        public static ClientState NetworkClientState { get; set; }
         public static bool RefuseNextEvent { get; set; }
         public static Player? LocalPlayer, MasterClient;
         public static LoadBalancingClient? NetworkingClient;

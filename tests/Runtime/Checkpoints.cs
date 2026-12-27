@@ -50,6 +50,9 @@ internal static class Checkpoints
             runtime.Update();
         }
 
+        Check(bridge.Current!.Value.SupplyReview > 0, "existing native shop, missing mod checkpoint");
+        Apply(SessionAction.ConfirmSupply, bridge.Current.Value.SupplyReview);
+        Check(bridge.Current.Value.SupplyReview == 0 && bridge.Pending == null, "first review accepted");
         Apply(SessionAction.SetOrderLimit, 0);
         Apply(SessionAction.SetUnloadingLimit, 24);
         Apply(SessionAction.SetDailyBudget, 350);
@@ -166,7 +169,7 @@ internal static class Checkpoints
         game.CreateLoadNewSave(game.m_SlotInfo);
         runtime.Update();
         runtime.Update();
-        Check(bridge.Current is { DailyBudget: 0, OrderLimit: 3, Roster.BuyerHired: false } &&
+        Check(bridge.Current is { DailyBudget: 0, OrderLimit: 3, Roster.BuyerHired: false, SupplyReview: 0 } &&
             !RackController.Layout!.HasChoices && ShopPanel.Review() == null &&
             ShopPanel.Read(EmployeeRole.Buyer) == null && ShopPanel.Read(EmployeeRole.Picker) == null,
             "fresh shop in occupied slot");
@@ -177,7 +180,23 @@ internal static class Checkpoints
         File.WriteAllText(file, "fresh");
         game.OnSaveFinished.Invoke();
         Reload();
-        Check(bridge.Current?.DailyBudget == 0 && ShopPanel.Notice() == null, "fresh first confirmed save");
+        Check(bridge.Current is { DailyBudget: 0, SupplyReview: 0 } && ShopPanel.Notice() == null,
+            "fresh first confirmed save");
+        System.Threading.Tasks.Task.Run(() => StaffFunds.Observe(-3.5f, false, true, request: true))
+            .GetAwaiter().GetResult();
+        game.DuringSave = () => File.WriteAllText(file, "immediate checkpoint");
+        game.Save(); // No Update between the request and saving.
+        game.DuringSave = null;
+        Reload();
+        Check(bridge.Current is { SupplyReview: > 0, PaymentBlocked: false, Roster.BuyerHired: false },
+            "unobserved payment before Tick survives a full save and load");
+        Apply(SessionAction.ConfirmSupply, bridge.Current!.Value.SupplyReview);
+        game.DuringSave = () => File.WriteAllText(file, "reviewed");
+        game.Save();
+        game.DuringSave = null;
+        Reload();
+        Check(bridge.Current is { SupplyReview: 0, PaymentBlocked: false }, "completed review stays complete");
+        Console.WriteLine("PASS missing versus new shop, save before buyer Tick, reload, versioned confirmation");
         var first = PickHistory.For(bridge.Host!.Roster.Ledger);
         game.OnSaveRequested.Invoke();
         var loose = new PickCheckpoint(PickStage.Loose);

@@ -11,6 +11,30 @@ namespace AllInOne.Mod.Persistence
     }
 }
 
+internal static class MoneyManager
+{
+    public static bool HasInstance { get; set; }
+}
+
+internal class PlayerManager
+{
+    public static readonly PlayerManager Instance = new();
+    public static bool HasInstance => true;
+    public bool LocalPlayer { get; set; }
+}
+
+internal sealed class SaveSlotsLoadBehaviour
+{
+    public bool m_IsMultiplayer { get; set; }
+    public void OnSlotPressed(SaveInfo info) => Harmony.InvokeMenu(nameof(OnSlotPressed), this, info);
+    public void OnSlotPressed_MP(SaveInfo info) => Harmony.InvokeMenu(nameof(OnSlotPressed_MP));
+}
+
+internal sealed class MainMenuManager
+{
+    public void Continue() => Harmony.InvokeMenu(nameof(Continue));
+}
+
 internal sealed class SaveInfo
 {
     public string Path = "";
@@ -106,6 +130,8 @@ namespace HarmonyLib
             var method = Hooks[(name, after)];
             method.Invoke(null, method.GetParameters().Length == 0 ? null : new object[] { manager });
         }
+        public static void InvokeMenu(string name, params object[] parameters) =>
+            Hooks[(name, false)].Invoke(null, parameters);
         public static void InvokeSave(SaveManager manager, object? target, Action save)
         {
             Type[] signature = target == null ? Type.EmptyTypes : new[] { target.GetType() };

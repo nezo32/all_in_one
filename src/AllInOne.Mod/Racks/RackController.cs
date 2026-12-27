@@ -27,6 +27,7 @@ internal sealed class RackController : IDisposable
     private LoadBalancingClient? client;
     private Il2CppSystem.Action<EventData>? handler;
     private Room? room;
+    private ShopSession session;
     private RackSurvey? survey;
     private int master, lastRevision;
     private long nextScan, nextSync;
@@ -43,14 +44,14 @@ internal sealed class RackController : IDisposable
         layout = new RackLayout(state, lastRevision);
         owner = true;
         // Bind immediately. The first Update may follow a save request.
-        Attach(PhotonNetwork.CurrentRoom, PhotonAuthority.IsOfflineRoom,
-            PhotonAuthority.IsOfflineRoom ? PhotonAuthority.OfflineActor : PhotonNetwork.MasterClient.ActorNumber);
+        var current = PhotonAuthority.Current;
+        Attach(current, current.Offline ? PhotonAuthority.OfflineActor : PhotonNetwork.MasterClient.ActorNumber);
     }
 
     public void Capture(ShopState state)
     {
-        if (disposed || !owner || room == null || !PhotonAuthority.IsLocalMaster ||
-            room.Pointer != PhotonNetwork.CurrentRoom?.Pointer || offline != PhotonAuthority.IsOfflineRoom ||
+        if (disposed || !owner || !session.Active || !PhotonAuthority.IsLocalMaster ||
+            session != PhotonAuthority.Current ||
             (!offline && (master != PhotonNetwork.MasterClient?.ActorNumber ||
                           client?.Pointer != PhotonNetwork.NetworkingClient?.Pointer)))
             throw new InvalidOperationException("XL rack authority changed.");
@@ -59,12 +60,13 @@ internal sealed class RackController : IDisposable
         layout.Capture(state);
     }
 
-    private void Attach(Room current, bool local, int host)
+    private void Attach(ShopSession current, int host)
     {
-        room = current;
-        client = local ? null : PhotonNetwork.NetworkingClient;
+        session = current;
+        room = current.Offline ? null : PhotonNetwork.CurrentRoom;
+        client = current.Offline ? null : PhotonNetwork.NetworkingClient;
         master = host;
-        offline = local;
+        offline = current.Offline;
         survey = new RackSurvey();
         if (client != null)
         {
@@ -78,21 +80,20 @@ internal sealed class RackController : IDisposable
         if (disposed) return;
         try
         {
-            var current = PhotonNetwork.InRoom ? PhotonNetwork.CurrentRoom : null;
-            bool local = PhotonAuthority.IsOfflineRoom;
+            var current = PhotonAuthority.Current;
+            bool local = current.Offline;
             var source = local ? null : PhotonNetwork.NetworkingClient;
             int host = local ? PhotonAuthority.OfflineActor :
-                current == null ? 0 : PhotonNetwork.MasterClient?.ActorNumber ?? 0;
-            if (current?.Pointer != room?.Pointer || local != offline ||
-                (room != null && source?.Pointer != client?.Pointer))
+                !current.Active ? 0 : PhotonNetwork.MasterClient?.ActorNumber ?? 0;
+            if (current != session || (session.Active && source?.Pointer != client?.Pointer))
             {
                 Reset();
                 // Only Restore can activate a host. A new room or transport
                 // must not turn an unbound client into a shop owner.
-                if (current == null || local || source == null || host <= 0 || PhotonAuthority.IsLocalMaster) return;
-                Attach(current, local, host);
+                if (!current.Active || local || source == null || host <= 0 || PhotonAuthority.IsLocalMaster) return;
+                Attach(current, host);
             }
-            if (room == null || failed || host <= 0) return;
+            if (!session.Active || failed || host <= 0) return;
             if (!local && (PhotonNetwork.LocalPlayer?.ActorNumber is not > 0 ||
                 (PhotonNetwork.LocalPlayer.ActorNumber == host) != PhotonAuthority.IsLocalMaster)) return;
             if (master != host || owner != PhotonAuthority.IsLocalMaster)
@@ -202,7 +203,8 @@ internal sealed class RackController : IDisposable
 
     private void Send(byte[] message, ReceiverGroup receivers)
     {
-        if (offline || PhotonNetwork.OfflineMode) return;
+        if (offline || !session.Active || session != PhotonAuthority.Current ||
+            client?.Pointer != PhotonNetwork.NetworkingClient?.Pointer) return;
         var payload = new Il2CppStructArray<byte>(message);
         if (!PhotonNetwork.RaiseEvent(EventCode, payload.Cast<Il2CppSystem.Object>(),
                 new RaiseEventOptions { Receivers = receivers }, SendOptions.SendReliable))
@@ -214,8 +216,7 @@ internal sealed class RackController : IDisposable
         if (disposed || failed || offline || ev.Code != EventCode || room == null) return;
         try
         {
-            if (!PhotonNetwork.InRoom || PhotonNetwork.OfflineMode ||
-                room.Pointer != PhotonNetwork.CurrentRoom?.Pointer ||
+            if (session != PhotonAuthority.Current ||
                 client?.Pointer != PhotonNetwork.NetworkingClient?.Pointer ||
                 master != PhotonNetwork.MasterClient?.ActorNumber ||
                 room.GetPlayer(ev.Sender, false) is not { IsInactive: false } member ||
@@ -244,6 +245,7 @@ internal sealed class RackController : IDisposable
         handler = null;
         client = null;
         room = null;
+        session = default;
         survey = null;
         master = 0;
         nextScan = nextSync = 0;

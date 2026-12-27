@@ -41,11 +41,12 @@ internal sealed class StaffFunds
 
     // Harmony observes requests during the synchronous call, even when their
     // effect on Money is deferred. An unchanged balance alone is not permission
-    // to issue another debit. Outside the current payment only invalidate
-    // the buyer's stock observation. Never attach a manual order to a bill.
+    // to issue another debit. Signal manual supply before its native effect,
+    // including when the next callback is a save rather than an Update.
     [ThreadStatic] private static Payment? current;
     private static long supplyRevision;
     public static long SupplyRevision => Interlocked.Read(ref supplyRevision);
+    public static event Action<long, float, bool>? SupplyPayment;
     private sealed class Payment
     {
         public float Amount;
@@ -60,7 +61,11 @@ internal sealed class StaffFunds
         var payment = current;
         if (payment == null)
         {
-            if (supply && delta < 0) Interlocked.Increment(ref supplyRevision);
+            if (supply && delta < 0)
+            {
+                long revision = Interlocked.Increment(ref supplyRevision);
+                SupplyPayment?.Invoke(revision, -delta, request);
+            }
             return;
         }
         if (request)

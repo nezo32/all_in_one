@@ -8,6 +8,7 @@ using System.Security.Cryptography;
 using System.Text;
 using AllInOne.Core.Employees;
 using AllInOne.Core.Persistence;
+using AllInOne.Core.Session;
 
 static void Check(bool condition, string test)
 {
@@ -23,6 +24,7 @@ static ShopState Example()
         OrderLimit = 65, UnloadingLimit = 80,
         DailyBudget = 1000, MinimumBalance = long.MaxValue, Day = 7, Spent = 1250,
         Roster = new RosterSnapshot(true, false, 0, 6),
+        SupplyRevision = 5_000_000_000, SupplyPending = true,
         Uncertain = true, PickerUncertain = true, PickerState = new byte[] { 0, 255, 17 }
     };
     state.Placed.UnionWith(new[] { "order", "ORDER" });
@@ -63,11 +65,14 @@ if (args.Length == 2 && args[0] == "restart")
         state.Roster.PickerPaidPeriod == 6, "dismissed worker retains paid period");
     Check(state.Uncertain && state.PickerUncertain && state.Placed.SetEquals(Example().Placed) &&
         state.Invoices.SetEquals(Example().Invoices), "blocked debit and order history");
+    Check(SessionHost.Restore(state, (_, _) => false).Snapshot().SupplyReview == 5_000_000_000,
+        "unresolved manual order survives restart");
     Check(state.Tickets.SetEquals(Example().Tickets) && state.PickerState.SequenceEqual(Example().PickerState) &&
         state.Racks.SequenceEqual(Example().Racks), "ticket, picker progress, rack keys");
     var defaults = Read(reopened, b);
     Check(defaults.Day == null && defaults.Roster.BuyerPaidPeriod == null && !defaults.Uncertain &&
-        defaults.Racks.Count == 0 && defaults.OrderLimit == 0, "independent slot");
+        defaults.Racks.Count == 0 && defaults.OrderLimit == 0 && !defaults.SupplyPending &&
+        defaults.SupplyRevision == 0, "independent slot");
     Check(Read(reopened, next).OrderLimit == 11, "independent revision");
     Absent(reopened, Key("shop-a", "new world"), SaveRead.Missing);
     return;
@@ -161,10 +166,55 @@ try
     File.Delete(undo);
     Console.WriteLine("PASS interruption after either replacement, damaged undo, retry");
 
+    // v1 ended at the rack list and had four flag bits. Simulate a shop
+    // with an active buyer, no payment block and no supply provenance.
+    const int flags = 8 + 64 + 4 + 4 + 8 + 8;
+    static void Sign(byte[] data) => SHA256.HashData(data.AsSpan(0, data.Length - 32), data.AsSpan(data.Length - 32));
+    var legacy = original[..^8];
+    BinaryPrimitives.WriteInt32LittleEndian(legacy.AsSpan(4), 1);
+    legacy[flags] = 1;
+    Sign(legacy);
+    void CheckLegacy(SaveRead expected)
+    {
+        var saved = Read(store, a, expected);
+        var restored = SessionHost.Restore(saved, (_, _) => throw new Exception("replayed legacy hire"));
+        Check(restored.Snapshot().SupplyReview > 0 && !restored.Snapshot().PaymentBlocked &&
+            saved.Roster.BuyerHired && saved.Roster.BuyerPaidPeriod == 0 && saved.DailyBudget == 1000 &&
+            saved.Invoices.SetEquals(Example().Invoices) && saved.Racks.SequenceEqual(Example().Racks),
+            "v1 requires an initial supply check without inventing a blocked payment");
+    }
+    File.WriteAllBytes(undo, legacy);
+    CheckLegacy(SaveRead.Recovered);
+    File.Delete(undo);
+    File.WriteAllBytes(backup, legacy);
+    File.Delete(primary);
+    CheckLegacy(SaveRead.Recovered);
+    File.WriteAllBytes(primary, legacy);
+    CheckLegacy(SaveRead.Loaded);
+    if (OperatingSystem.IsWindows())
+    {
+        using (File.Open(backup, FileMode.Open, FileAccess.Read, FileShare.Read))
+            Check(!store.Save(a, changed), "locked mirror denies migration");
+        Check(File.ReadAllBytes(primary).SequenceEqual(legacy) && File.ReadAllBytes(backup).SequenceEqual(legacy) &&
+            !File.Exists(undo), "failed migration leaves v1 byte-for-byte intact");
+    }
+    var migrated = SessionHost.Restore(Read(store, a), (_, _) => false);
+    Check(migrated.Roster.TryCompleteSupply(migrated.Snapshot().SupplyReview), "verify old shop");
+    var reviewed = new ShopState();
+    migrated.Capture(reviewed);
+    Check(store.Save(a, reviewed), "upgrade after review");
+    var current = Read(store, a);
+    Check(!current.SupplyPending && current.SupplyRevision == reviewed.SupplyRevision &&
+        current.SupplyRevision > 0 && BinaryPrimitives.ReadInt32LittleEndian(File.ReadAllBytes(primary).AsSpan(4)) == 2 &&
+        File.ReadAllBytes(primary).SequenceEqual(File.ReadAllBytes(backup)), "no repeated initial review on v2");
+    Check(store.Save(a, Example()), "restore original fixture");
+    Console.WriteLine("PASS v1 primary, mirror, rollback, denied migration, initial review and clean v2 reload");
+
     foreach (var invalid in new ShopState[]
     {
         new() { OrderLimit = -1 }, new() { UnloadingLimit = -1 }, new() { DailyBudget = -1 },
         new() { MinimumBalance = -1 }, new() { Day = -1 }, new() { Spent = 1 },
+        new() { SupplyRevision = -1 }, new() { SupplyPending = true },
         new() { Day = 0, Spent = -1 }, new() { Placed = { " " } },
         new() { Invoices = { new string('я', 129) } }, new() { PickerState = new byte[1024 * 1024 + 1] },
         new() { Racks = { ("a", "a") } }, new() { Racks = { ("a", "b"), ("c", "a") } },
@@ -199,7 +249,7 @@ try
 
     // Unknown schemas stay read-only even if an older mirror looks valid.
     var newer = original.ToArray();
-    BinaryPrimitives.WriteInt32LittleEndian(newer.AsSpan(4), 2);
+    BinaryPrimitives.WriteInt32LittleEndian(newer.AsSpan(4), 3);
     SHA256.HashData(newer.AsSpan(0, newer.Length - 32), newer.AsSpan(newer.Length - 32));
     foreach (string target in new[] { backup, undo })
     {
@@ -217,7 +267,22 @@ try
     File.Delete(backup);
     Reject(Array.Empty<byte>(), SaveRead.Invalid);
     Reject(original[..^1], SaveRead.Invalid);
-    Reject(new byte[8 * 1024 * 1024 + 1], SaveRead.Invalid);
+    Reject(new byte[8 * 1024 * 1024 + 9], SaveRead.Invalid);
+    foreach (long invalid in new[] { -1L, 0L })
+    {
+        var malformed = original.ToArray();
+        BinaryPrimitives.WriteInt64LittleEndian(malformed.AsSpan(malformed.Length - 40), invalid);
+        Sign(malformed);
+        Reject(malformed, SaveRead.Invalid);
+    }
+    var invalidLegacy = legacy.ToArray();
+    invalidLegacy[flags] |= 16;
+    Sign(invalidLegacy);
+    Reject(invalidLegacy, SaveRead.Invalid);
+    var noRevision = legacy.ToArray();
+    BinaryPrimitives.WriteInt32LittleEndian(noRevision.AsSpan(4), 2);
+    Sign(noRevision);
+    Reject(noRevision, SaveRead.Invalid);
     var corrupt = original.ToArray();
     corrupt[^33] ^= 1;
     Reject(corrupt, SaveRead.Invalid);

@@ -17,7 +17,8 @@ internal sealed class PickerBag
     private readonly IntPtr orderPointer;
     private readonly ShopLedger shop;
     private PickHistory History => PickHistory.For(shop);
-    private readonly NetworkOrderManager network;
+    private readonly NetworkOrderManager? network;
+    private readonly bool native;
     private OrderPaperBag? bag;
     private Vector3? parked;
     private bool inTransit;
@@ -29,7 +30,7 @@ internal sealed class PickerBag
     public HashSet<Vector3> FailedRoutes { get; } = new();
     public List<Vector3> FailedCouriers { get; } = new();
     public Vector3? BagPosition => bag ? bag!.transform.position : null;
-    public bool CurrentNetwork => network && NetworkOrderManager.HasInstance && network == NetworkOrderManager.Instance;
+    public bool CurrentNetwork => native || (network && NetworkOrderManager.HasInstance && network == NetworkOrderManager.Instance);
     public bool CanAct() => canAct() && CurrentNetwork;
     public bool Retired { get; private set; }
     public long RetryAfter { get; set; }
@@ -42,7 +43,8 @@ internal sealed class PickerBag
         this.worker = worker;
         this.canAct = canAct;
         shop = roster.Ledger;
-        network = NetworkOrderManager.Instance;
+        native = PhotonAuthority.Current.Native;
+        network = NetworkOrderManager.HasInstance ? NetworkOrderManager.Instance : null;
         Order = order;
         orderPointer = order.Pointer;
         Ticket = new PickTicket(order.ID, order.OrderDay, order.OrderTime);
@@ -106,7 +108,7 @@ internal sealed class PickerBag
             Order.IsExpired || Ticket != new PickTicket(Order.ID, Order.OrderDay, Order.OrderTime) ||
             OrderManager.Instance.GetOrder(Ticket.Id)?.Pointer != Order.Pointer) return "Заказ изменился";
         if (WithCourier(Order.ID)) return "Заказ уже у курьера";
-        bool claimed = network.IsBeingWorkedOn(Order.ID, worker, out _) ||
+        bool claimed = (network && network!.IsBeingWorkedOn(Order.ID, worker, out _)) ||
             CourierManager.Instance.m_PlayerClaimedOrders?.Contains(Order.ID) == true;
         if (!reservation.Available(claimed, PhotonAuthority.IsOfflineRoom, SoleWorker))
             return claimed ? "Заказ занят" : Unconfirmed;
@@ -187,15 +189,19 @@ internal sealed class PickerBag
     private bool HoldsBag() => CanAct() && ExpectedTag &&
         bag!.NetworkOrderPaperBag && bag.NetworkOrderPaperBag.m_Holder == worker;
 
-    private bool SoleWorker() => network.m_WorkInfo != null &&
+    private bool SoleWorker() => network?.m_WorkInfo != null &&
         network.m_WorkInfo.TryGetValue(Order.ID, out var workers) &&
         workers != null && workers.Count == 1 && workers.Contains(worker);
 
-    public bool Reserve(long now) => reservation.Reserve(() => network.RegisterWorking(worker, Order.ID), now);
+    public bool Reserve(long now) => reservation.Reserve(() =>
+    {
+        if (!native) network!.RegisterWorking(worker, Order.ID);
+    }, now);
     public bool AwaitingConfirmation(long now) => reservation.AwaitingConfirmation(now);
 
-    public void Interrupt(IntPtr room)
+    public void Interrupt(ShopSession room)
     {
+        if (room.Native) return; // No network registration to clean up in a later room.
         bool disputed = Ticket.Touched(shop) && Progress.Order.Status != OnlineOrderStatus.HandedOff;
         if (reservation.Requested || disputed)
             new PickRecovery(room, worker, Ticket, orderPointer, disputed).Remember();
@@ -209,14 +215,15 @@ internal sealed class PickerBag
             if (CurrentNetwork && !handover.Started && Progress.Count == 0 && bag && !bag!.HasProduct && !bag.IsTagAttached &&
                 bag.NetworkOrderPaperBag.m_Holder == worker)
             {
-                PhotonNetwork.Destroy(bag.gameObject);
+                if (native) OnlineOrderPaperBagContainer.Despawn(bag);
+                else PhotonNetwork.Destroy(bag.gameObject);
                 bag = null;
             }
         }
         finally
         {
-            if (CanAct()) network.UnregisterWorking(worker, Ticket.Id);
-            else if (canAct() && NetworkOrderManager.HasInstance)
+            if (!native && CanAct()) network!.UnregisterWorking(worker, Ticket.Id);
+            else if (!native && canAct() && NetworkOrderManager.HasInstance)
                 PickRecovery.ReleaseIfPresent(NetworkOrderManager.Instance, worker, Ticket.Id);
         }
     }
@@ -224,17 +231,29 @@ internal sealed class PickerBag
     private void Create(Vector3 point, OrderPaperBag prefab)
     {
         if (!Available() || !prefab) throw new InvalidOperationException("Cannot create bag");
-        var instance = PhotonNetwork.InstantiateRoomObject(prefab.gameObject.name, point + Vector3.up,
-            Quaternion.identity, 0, null);
-        if (!instance) throw new InvalidOperationException("Missing room bag");
-        bag = instance.GetComponent<OrderPaperBag>();
-        if (!bag || !bag.NetworkOrderPaperBag || bag.NetworkOrderPaperBag.photonView.ViewID <= 0 ||
+        if (native)
+        {
+            // Use the game's own world container without taking over the player's interaction.
+            bag = OnlineOrderPaperBagContainer.Create();
+        }
+        else
+        {
+            var instance = PhotonNetwork.InstantiateRoomObject(prefab.gameObject.name, point + Vector3.up,
+                Quaternion.identity, 0, null);
+            if (!instance) throw new InvalidOperationException("Missing room bag");
+            bag = instance.GetComponent<OrderPaperBag>();
+        }
+        if (!bag || !bag.NetworkOrderPaperBag || (!native && bag.NetworkOrderPaperBag.photonView.ViewID <= 0) ||
             bag.HasProduct || bag.IsTagAttached || bag.NetworkOrderPaperBag.HasHolder)
         {
             bool empty = bag && bag.NetworkOrderPaperBag && !bag.HasProduct &&
                 !bag.IsTagAttached && !bag.NetworkOrderPaperBag.HasHolder;
+            if (empty && CanAct())
+            {
+                if (native) OnlineOrderPaperBagContainer.Despawn(bag);
+                else PhotonNetwork.Destroy(bag.gameObject);
+            }
             bag = null;
-            if (empty && CanAct()) PhotonNetwork.Destroy(instance);
             throw new InvalidOperationException("Invalid room bag");
         }
         Acquire();
@@ -295,7 +314,7 @@ internal sealed class PickerBag
         var data = bag!.CreateInstanceDataCopy();
         if (!FreeBag()) throw new InvalidOperationException("Bag changed");
         int orderId = bag.IsTagAttached ? bag.OrderData.ID : OrderListData.Empty.ID;
-        network.photonView.RPC(nameof(NetworkOrderManager.UpdatePaperBagData_RPC), RpcTarget.Others,
+        network!.photonView.RPC(nameof(NetworkOrderManager.UpdatePaperBagData_RPC), RpcTarget.Others,
             bag.NetworkOrderPaperBag.photonView.ViewID, orderId, data.Cast<Il2CppSystem.Object>(), true);
     }
 
@@ -348,14 +367,15 @@ internal sealed class PickerBag
         {
             if (!CanAct() || id != Ticket.Id || (bag!.IsTagAttached && !OwnTag))
                 throw new InvalidOperationException("Label changed");
-            tools.BroadcastLabel(id, value);
+            if (native) OnlineOrderService.RefreshLabelIconForLocalPlayer(Order);
+            else tools.BroadcastLabel(id, value);
         }));
         if (!OwnTag || !Order.IsAttachedToBag || !OnlineOrderPaperBagContainer.HasAttachedOrder(Order))
             throw new InvalidOperationException("Unconfirmed label");
         return true;
     }
 
-    public static bool FreeCourier(Courier courier) => courier && courier.NetworkCourier &&
+    public static bool FreeCourier(Courier courier) => courier && (PhotonAuthority.Current.Native || courier.NetworkCourier) &&
         courier.IsWaitingAtStore && !courier.IsFull && courier.CanReceiveBag &&
         !courier.CurrentBag && courier.ClaimedOrder == null && courier.ParcelCount == 0;
 
@@ -376,10 +396,10 @@ internal sealed class PickerBag
         var saved = History.Pending(Ticket);
         VerifySealed(saved);
         Acquire();
-        if (!Courier.TryResolveHandOverOrder(bag!, out var resolved) || resolved?.Pointer != Order.Pointer)
+        if (bag == null || !Courier.TryResolveHandOverOrder(bag, out var resolved) || resolved?.Pointer != Order.Pointer)
             throw new InvalidOperationException("Courier cannot resolve order");
-        int viewId = bag!.NetworkOrderPaperBag.photonView.ViewID;
-        if (viewId <= 0) throw new InvalidOperationException("Missing bag view");
+        int viewId = native ? 0 : bag!.NetworkOrderPaperBag.photonView.ViewID;
+        if (!native && viewId <= 0) throw new InvalidOperationException("Missing bag view");
         Ticket.Mark(shop);
         handover.Receive(() =>
         {
@@ -400,7 +420,8 @@ internal sealed class PickerBag
             return false;
         });
         var parcel = courier.FindParcel(bag, viewId);
-        if (!CanAct() || parcel?.Order?.ID != Ticket.Id || parcel.BagViewId != viewId)
+        if (!CanAct() || parcel?.Order?.ID != Ticket.Id ||
+            (native ? parcel.Bag?.Pointer != bag!.Pointer : parcel.BagViewId != viewId))
             throw new InvalidOperationException("Unconfirmed parcel");
         if (!courier.IsDispatched && (!courier.CanDispatch || !courier.RequestDispatch()))
             throw new InvalidOperationException("Courier dispatch pending");

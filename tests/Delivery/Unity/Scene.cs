@@ -43,7 +43,8 @@ namespace UnityEngine
         public Vector3 position;
         public Vector3 lossyScale = new(1, 1, 1);
     }
-    public class BoxCollider(Transform root) : Object
+    public class Collider : Object { }
+    public class BoxCollider(Transform root) : Collider
     {
         public Transform transform = root;
         public Vector3 center, size;
@@ -57,7 +58,8 @@ namespace UnityEngine
     {
         public static Func<Vector3, float?> Floor = _ => 0;
         public static Func<Bounds, bool> Blocked = _ => false;
-        public static void SyncTransforms() { }
+        private static Collider[]? buffer;
+        public static void SyncTransforms() => buffer = null;
         public static bool Raycast(Vector3 from, Vector3 direction, out RaycastHit hit, float distance,
             int mask, QueryTriggerInteraction triggers)
         {
@@ -65,8 +67,15 @@ namespace UnityEngine
             hit = new RaycastHit(new Vector3(from.x, y ?? 0, from.z), Vector3.up, null);
             return from.y >= y && from.y - distance <= y;
         }
-        public static bool CheckBox(Vector3 center, Vector3 extents, Quaternion rotation, int mask,
-            QueryTriggerInteraction triggers) => Blocked(new Bounds(center, extents * 2));
+        public static int OverlapBoxNonAlloc(Vector3 center, Vector3 extents, Collider[] results,
+            Quaternion rotation, int mask, QueryTriggerInteraction triggers)
+        {
+            buffer ??= results;
+            if (results.Length != 1 || results != buffer || rotation != Quaternion.identity ||
+                mask != -1 || triggers != QueryTriggerInteraction.Ignore)
+                throw new InvalidOperationException("Unexpected overlap query or per-cell buffer");
+            return Blocked(new Bounds(center, extents * 2)) ? 1 : 0;
+        }
     }
 }
 
@@ -78,35 +87,26 @@ namespace UnityEngine.AI
         public NavMeshPathStatus status;
         public Vector3[] corners = [];
     }
-    public sealed class NavMeshAgent : Object { public int agentTypeID, areaMask = -1; }
-    public struct NavMeshQueryFilter { public int agentTypeID, areaMask; }
+    public sealed class NavMeshAgent : Object { public int areaMask = -1; }
     public readonly record struct NavMeshHit(Vector3 position);
     public static class NavMesh
     {
-        public static int Agent;
+        public static int Areas = -1;
         public static float Elevation, Drift;
         public static Func<Vector3, Vector3, bool> Route = (_, _) => true;
-        public static Func<Vector3, Vector3, bool> Obstructed = (_, _) => false;
         public static Func<Vector3, Vector3, Vector3[]> Corners = (from, to) => [from, to];
-        public static bool SamplePosition(Vector3 p, out NavMeshHit hit, float radius, NavMeshQueryFilter filter)
+        public static bool SamplePosition(Vector3 p, out NavMeshHit hit, float radius, int mask)
         {
+            if (mask != Areas || mask == 0) throw new InvalidOperationException("Wrong sample areas");
             hit = new NavMeshHit(new Vector3(p.x, Elevation, p.z + (radius < 1 ? Drift : 0)));
-            return filter.agentTypeID == Agent && Math.Abs(p.y - Elevation) <= radius;
+            return Math.Abs(p.y - Elevation) <= radius;
         }
-        public static bool CalculatePath(Vector3 from, Vector3 to, NavMeshQueryFilter filter, NavMeshPath path)
+        public static bool CalculatePath(Vector3 from, Vector3 to, int mask, NavMeshPath path)
         {
+            if (mask != Areas || mask == 0) throw new InvalidOperationException("Wrong route areas");
             path.status = Route(from, to) ? NavMeshPathStatus.PathComplete : NavMeshPathStatus.PathPartial;
             path.corners = Corners(from, to);
             return true;
         }
-        public static bool Raycast(Vector3 from, Vector3 to, out NavMeshHit hit, NavMeshQueryFilter filter)
-        {
-            hit = new NavMeshHit(to);
-            return Obstructed(from, to);
-        }
-        public static bool SamplePosition(Vector3 p, out NavMeshHit hit, float radius, int mask) =>
-            SamplePosition(p, out hit, radius, new NavMeshQueryFilter { areaMask = mask });
-        public static bool CalculatePath(Vector3 from, Vector3 to, int mask, NavMeshPath path) =>
-            CalculatePath(from, to, new NavMeshQueryFilter { areaMask = mask }, path);
     }
 }

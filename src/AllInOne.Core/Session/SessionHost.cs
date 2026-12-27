@@ -17,6 +17,7 @@ public sealed class SessionHost
     private readonly Func<SessionCommand, CommandResult> changeEmployee;
     private readonly HashSet<(int Sender, Guid CommandId)> seen = new();
     private long version;
+    private long supplyRevision;
     private int orderLimit;
     private int unloadingLimit;
     private long dailyBudget;
@@ -31,6 +32,7 @@ public sealed class SessionHost
         this.roster = roster ?? throw new ArgumentNullException(nameof(roster));
         this.changeEmployee = changeEmployee ?? throw new ArgumentNullException(nameof(changeEmployee));
         paymentBlocked = roster.Ledger.PaymentBlocked;
+        supplyRevision = roster.Ledger.SupplyRevision;
     }
 
     private static Func<SessionCommand, CommandResult> Adapt(Func<EmployeeRole, bool, bool> changeEmployee)
@@ -49,9 +51,14 @@ public sealed class SessionHost
     public static SessionHost Restore(ShopState? saved, Func<SessionCommand, CommandResult> changeEmployee)
     {
         if (saved == null) return new SessionHost(new EmployeeRoster(), changeEmployee);
-        if (saved.OrderLimit < 0 || saved.UnloadingLimit < 0 || saved.DailyBudget < 0 || saved.MinimumBalance < 0)
+        if (saved.OrderLimit < 0 || saved.UnloadingLimit < 0 || saved.DailyBudget < 0 || saved.MinimumBalance < 0 ||
+            saved.SupplyRevision < 0 || (saved.SupplyPending && saved.SupplyRevision == 0))
             throw new ArgumentException("Invalid shop settings.", nameof(saved));
-        var ledger = new ShopLedger(saved.Day, saved.Spent, saved.Uncertain, saved.Placed, saved.Invoices);
+        var ledger = new ShopLedger(saved.Day, saved.Spent, saved.Uncertain, saved.Placed, saved.Invoices)
+        {
+            SupplyRevision = saved.SupplyRevision,
+            SupplyPending = saved.SupplyPending
+        };
         return new SessionHost(new EmployeeRoster(ledger, saved.Roster), changeEmployee)
         {
             orderLimit = saved.OrderLimit,
@@ -72,6 +79,8 @@ public sealed class SessionHost
             state.MinimumBalance = minimumBalance;
             state.Roster = roster.Snapshot();
             var ledger = roster.Ledger;
+            state.SupplyRevision = ledger.SupplyRevision;
+            state.SupplyPending = ledger.SupplyPending;
             state.Day = ledger.Day;
             state.Spent = ledger.Spent;
             // TryCharge raises this before delivery or a debit, even for a nested save.
@@ -87,16 +96,26 @@ public sealed class SessionHost
     {
         lock (gate)
         {
-            SyncPaymentBlock();
+            SyncChanges();
             return new(sessionId, version, orderLimit, unloadingLimit, dailyBudget, minimumBalance, roster.Snapshot(),
-                paymentBlocked);
+                paymentBlocked, roster.SupplyReview);
         }
     }
 
     // A failed debit is a shop change even if no employee was added.
     // Payroll and automatic purchases also use the same ledger.
-    private void SyncPaymentBlock()
+    private void SyncChanges()
     {
+        // Invalidate even a command queued before a complete open/close cycle.
+        // A restored shop has a fresh session version independent of disk history.
+        long current = roster.Ledger.SupplyRevision;
+        if (current != supplyRevision)
+        {
+            long changes = current > supplyRevision ? current - supplyRevision :
+                long.MaxValue - supplyRevision + current;
+            version += Math.Min(changes, long.MaxValue - version);
+            supplyRevision = current;
+        }
         if (paymentBlocked || !roster.Ledger.PaymentBlocked) return;
         paymentBlocked = true;
         if (version < long.MaxValue) version++;
@@ -110,8 +129,8 @@ public sealed class SessionHost
         {
             // Native callbacks may re-enter through Unity hooks on the same thread.
             if (roster.Applying) return CommandResult.Busy;
+            SyncChanges();
             if (!seen.Add((sender, command.CommandId))) return CommandResult.Duplicate;
-            SyncPaymentBlock();
             if (command.ExpectedVersion != version) return CommandResult.Conflict;
             if (version == long.MaxValue) return CommandResult.Rejected;
 
@@ -129,6 +148,11 @@ public sealed class SessionHost
                 case SessionAction.SetMinimumBalance:
                     minimumBalance = command.Value;
                     break;
+                case SessionAction.ConfirmSupply:
+                    if (!roster.TryCompleteSupply(command.Value)) return CommandResult.Conflict;
+                    // The shared increment below accounts for this transition.
+                    supplyRevision = roster.Ledger.SupplyRevision;
+                    break;
                 case SessionAction.Hire:
                 case SessionAction.Fire:
                     var role = (EmployeeRole)command.Value;
@@ -140,7 +164,7 @@ public sealed class SessionHost
                     bool changed = hire ? roster.TryHire(role, id, Change) : roster.TryFire(role, id, Change);
                     if (!changed)
                     {
-                        SyncPaymentBlock();
+                        SyncChanges();
                         return hire && paymentBlocked ? CommandResult.PaymentBlocked : result;
                     }
                     break;

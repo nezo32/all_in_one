@@ -68,8 +68,7 @@ internal sealed partial class StreetSurvey
                 {
                     float z = j == 0 ? front + turn : back - turn;
                     if (WalkPoint(new Vector3(x, aisle.y, z), out var entry, out _) &&
-                        Lane(entry, bend) && NavMesh.CalculatePath(approachStart, entry, filter, path) &&
-                        path.status == NavMeshPathStatus.PathComplete && ClearPath(entry)) return true;
+                        Lane(entry, bend) && CompletePath(approachStart, entry) && ClearPath(entry)) return true;
                 }
             }
             return false;
@@ -91,11 +90,18 @@ internal sealed partial class StreetSurvey
 
         bool Lane(Vector3 a, Vector3 b)
         {
-            if (!Clear(a, b) || NavMesh.Raycast(a, b, out _, filter)) return false;
+            if (!Clear(a, b)) return false;
             var center = (a + b) * .5f + Vector3.up;
             var extents = new Vector3(MathF.Abs(a.x - b.x) * .5f + HalfLane,
                 .95f, MathF.Abs(a.z - b.z) * .5f + HalfLane);
-            return !Physics.CheckBox(center, extents, Quaternion.identity, -1, QueryTriggerInteraction.Ignore);
+            if (Blocked(center, extents) || !CompletePath(a, b)) return false;
+            // Only the straight corridor was checked. Reject detours and
+            // snapped endpoints even if Unity reports a complete path.
+            const float tolerance = .001f;
+            var corners = path.corners;
+            return corners is { Length: 2 } &&
+                (corners[0] - a).sqrMagnitude <= tolerance * tolerance &&
+                (corners[1] - b).sqrMagnitude <= tolerance * tolerance;
         }
 
         bool Clear(Vector3 a, Vector3 b)
@@ -119,7 +125,7 @@ internal sealed partial class StreetSurvey
         walk = default;
         if (!Floor(point, out ground) || MathF.Abs(ground - point.y) > .12f) return false;
         point.y = ground;
-        if (!NavMesh.SamplePosition(point, out var hit, .25f, filter)) return false;
+        if (!NavMesh.SamplePosition(point, out var hit, .25f, areaMask)) return false;
         // Permit vertical mesh offsets while rejecting horizontal drift.
         var drift = hit.position - point;
         walk = hit.position;

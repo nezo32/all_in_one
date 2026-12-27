@@ -131,6 +131,15 @@ namespace AllInOne.Setup
                 var path = controls.OfType<ComboBox>().Single();
                 var status = controls.OfType<TextBox>().Single();
                 var bar = controls.OfType<ProgressBar>().Single();
+                Require(controls.OfType<Label>().Any(c => c.Text == "All In One 1.0.0-rc.4"), "Candidate version");
+
+                void CheckBackupWarning(bool beforeUpdate)
+                {
+                    Require(status.Text.Contains(beforeUpdate ? "До обновления" : "Откат меняет только файлы мода") &&
+                        status.Text.Contains("магазина и папки AllInOne из сохранений") &&
+                        status.Text.Contains(beforeUpdate ? "Всем игрокам нужна RC4" : "до RC4") &&
+                        status.ScrollBars == ScrollBars.None, "Visible backup warning");
+                }
 
                 void Save(string name)
                 {
@@ -185,6 +194,7 @@ namespace AllInOne.Setup
                 rollback.PerformClick();
                 Require(status.Text.Contains(Installer.LongGame) && form.CancelButton == rollback &&
                     rollback.Text == "Отмена" && !path.Enabled, "Confirmation");
+                CheckBackupWarning(false);
                 Save("confirm");
                 rollback.PerformClick();
                 await Ready();
@@ -202,6 +212,7 @@ namespace AllInOne.Setup
                     else primary.PerformClick();
                     await Ready();
                     Require(!rollback.Visible && primary.Text == (state == "update" ? "Обновить" : "Проверить"), state);
+                    if (state == "update") CheckBackupWarning(true);
                     Save(state);
                     if (state != "conflict") continue;
 
@@ -216,6 +227,7 @@ namespace AllInOne.Setup
                     Require(!path.Enabled && !browse.Enabled && form.CancelButton == rollback &&
                         rollback.Text == "Отмена" && primary.Text == "Восстановить" &&
                         status.Text.Contains(Installer.LongGame) && status.Text.Contains("магазина"), "Recovery confirmation");
+                    CheckBackupWarning(false);
                     Save("recovery-confirm");
                     var dialogKey = typeof(Form).GetMethod("ProcessDialogKey",
                         System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);

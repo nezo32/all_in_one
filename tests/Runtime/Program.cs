@@ -6,6 +6,7 @@ using AllInOne.Mod;
 using AllInOne.Mod.Network;
 using AllInOne.Mod.Persistence;
 using AllInOne.Mod.Runtime;
+using AllInOne.Mod.Staff;
 using AllInOne.Mod.UI;
 using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using Photon.Realtime;
@@ -28,8 +29,136 @@ try
     File.WriteAllText(file, "solo");
     Lifecycle(manager);
     Checkpoints.Run(manager, file);
+    NativeSolo(manager);
 }
 finally { dir.Delete(true); }
+
+static void NativeSolo(SaveManager game)
+{
+    Trace.Events.Clear();
+    Trace.SessionEvents.Clear();
+    Sent.Clear();
+    InRoom = OfflineMode = IsConnected = IsMasterClient = false;
+    CurrentRoom = null;
+    LocalPlayer = MasterClient = null;
+    NetworkingClient = new LoadBalancingClient(44);
+    NetworkClientState = ClientState.Disconnected;
+    game.m_SlotInfo = new SaveInfo { SlotIndex = 2, Path = "private-solo.es3" };
+    game.CurrentSaveFilePath = game.m_SlotInfo.Path;
+    File.WriteAllText(Path.Combine(GameSaveRoot.Path, game.CurrentSaveFilePath), "private-content");
+    game.IsSaveFileLoaded = MoneyManager.HasInstance = PlayerManager.Instance.LocalPlayer = true;
+    var menu = new SaveSlotsLoadBehaviour();
+    var plugin = new Plugin();
+    using var runtime = new GameRuntime(plugin, Trace.Record);
+    var bridge = ShopPanel.Bridge;
+    void FrameWithoutShop(string message)
+    {
+        runtime.Update();
+        Check(!plugin.CanPurchase() && bridge.Current == null && !PhotonAuthority.IsLocalMaster, message);
+    }
+    FrameWithoutShop("loaded world alone cannot authorize a disconnected peer");
+    game.OnSaveLoaded!.Invoke();
+    FrameWithoutShop("a late load is not a single-player choice");
+    menu.m_IsMultiplayer = true;
+    menu.OnSlotPressed(game.m_SlotInfo);
+    game.OnSaveLoaded.Invoke();
+    FrameWithoutShop("multiplayer flag denied");
+    menu.m_IsMultiplayer = false;
+    menu.OnSlotPressed(game.m_SlotInfo);
+    menu.OnSlotPressed_MP(game.m_SlotInfo);
+    game.OnSaveLoaded.Invoke();
+    FrameWithoutShop("multiplayer path consumes pending solo choice");
+    menu.OnSlotPressed(new SaveInfo { SlotIndex = 1 });
+    game.OnSaveLoaded.Invoke();
+    FrameWithoutShop("unexpected slot denied");
+    menu.OnSlotPressed(game.m_SlotInfo);
+    game.Clear();
+    game.Load(game.m_SlotInfo);
+    FrameWithoutShop("stale loaded flag cannot bypass native load event");
+    game.IsSaveFileLoaded = MoneyManager.HasInstance = PlayerManager.Instance.LocalPlayer = false;
+    game.OnSaveLoaded.Invoke();
+    FrameWithoutShop("await native loaded flag");
+    game.IsSaveFileLoaded = true;
+    FrameWithoutShop("await native money");
+    MoneyManager.HasInstance = true;
+    FrameWithoutShop("await avatar");
+    int waiting = Trace.SessionEvents.Count;
+    for (int i = 0; i < 40; i++) runtime.Update();
+    Check(Trace.SessionEvents.Count == waiting, "waiting diagnostic spam");
+    PlayerManager.Instance.LocalPlayer = true;
+    runtime.Update();
+    Check(bridge.ActiveHost && PhotonAuthority.Current.Native && plugin.CanPurchase() &&
+        Trace.Events.Contains("ready:solo") && Trace.Events.Contains("picker") &&
+        Trace.Events.Contains("delivery:True") && Trace.Events.Contains("racks") &&
+        Trace.SessionEvents.Contains("Solo binding=ready") &&
+        !Trace.SessionEvents.Any(s => s.Contains("private") || s.Contains(GameSaveRoot.Path)), "native ready");
+    var first = bridge.Current!.Value;
+    Check(bridge.Submit(new(first.SessionId, first.Version, Guid.NewGuid(), SessionAction.SetDailyBudget, 568)),
+        "local command queued");
+    runtime.Update();
+    Check(bridge.Current?.DailyBudget == 568 && Trace.Events.Contains("buyer:568"), "local settings");
+    game.Save();
+    var previous = bridge.Current!.Value;
+    Check(bridge.Submit(new(previous.SessionId, previous.Version, Guid.NewGuid(), SessionAction.SetDailyBudget, 999)),
+        "stale command queued");
+    game.Clear();
+    Check(!plugin.CanPurchase(), "revoke on Clear before update");
+    FrameWithoutShop("exit cleared local shop");
+    game.OnSaveLoaded.Invoke();
+    FrameWithoutShop("unexpected load cannot restore old authority");
+    new MainMenuManager().Continue();
+    game.LoadLast();
+    game.OnSaveLoaded.Invoke();
+    runtime.Update();
+    Check(plugin.CanPurchase() && bridge.Current?.DailyBudget == 568 &&
+        bridge.Current?.SessionId != first.SessionId && bridge.Pending == null &&
+        NetworkingClient.Handlers.Count == 0 && Sent.Count == 0, "solo restore without network or queued action");
+    Console.WriteLine("PASS explicit solo load, scene wait, local command, checkpoint, queue reset, no packets or PII");
+
+    NetworkClientState = ClientState.ConnectingToMasterServer;
+    Check(!plugin.CanPurchase(), "connection attempt revokes solo between frames");
+    NetworkClientState = ClientState.Disconnected;
+    FrameWithoutShop("failed network connection cannot revive solo");
+    menu.OnSlotPressed(game.m_SlotInfo);
+    IsConnected = true;
+    FrameWithoutShop("network transition revokes pending selection");
+    IsConnected = false;
+    game.OnSaveLoaded.Invoke();
+    FrameWithoutShop("late completion after disconnect");
+    CurrentRoom = new Room(49);
+    CurrentRoom.Players[1] = MasterClient = new Player(1);
+    CurrentRoom.Players[2] = LocalPlayer = new Player(2);
+    NetworkClientState = ClientState.Joined;
+    IsConnected = InRoom = true;
+    runtime.Update();
+    Check(bridge.Refreshing && !bridge.IsHost && NetworkingClient.Handlers.Count == 1, "joined as client");
+    int sent = Sent.Count;
+    InRoom = IsConnected = false;
+    CurrentRoom = null;
+    NetworkClientState = ClientState.Disconnected;
+    FrameWithoutShop("client disconnect cannot grant host");
+    game.OnSaveLoaded.Invoke();
+    FrameWithoutShop("late client load does not grant host");
+    menu.OnSlotPressed(game.m_SlotInfo);
+    game.Load(game.m_SlotInfo);
+    game.OnSaveLoaded.Invoke();
+    runtime.Update();
+    Check(bridge.ActiveHost && PhotonAuthority.Current.Native && bridge.Current?.DailyBudget == 568 &&
+        NetworkingClient.Handlers.Count == 0 && Sent.Count == sent, "fresh native selection after multiplayer");
+    game.m_SlotInfo.SlotIndex++;
+    Check(!plugin.CanPurchase(), "slot switch before next tick");
+    game.m_SlotInfo.SlotIndex--;
+    FrameWithoutShop("slot reversal cannot revive old authority");
+    menu.OnSlotPressed(game.m_SlotInfo);
+    game.CreateLoadNewSave(game.m_SlotInfo);
+    runtime.Update();
+    Check(bridge.ActiveHost && bridge.Current?.DailyBudget == 0, "new solo shop does not inherit old progress");
+    PlayerManager.Instance.LocalPlayer = false;
+    FrameWithoutShop("loss of avatar revokes current local session");
+    PlayerManager.Instance.LocalPlayer = true;
+    FrameWithoutShop("avatar alone cannot restore an old roster");
+    Console.WriteLine("PASS network connection and client loss revoke solo, new slot and explicit return after multiplayer");
+}
 
 static void Lifecycle(SaveManager manager)
 {
@@ -104,6 +233,42 @@ static void Lifecycle(SaveManager manager)
     snapshot = bridge.Current!.Value;
     Check(snapshot.OrderLimit == 46 && plugin.CanPurchase(), "host uses changed limit");
     Console.WriteLine("PASS online authority, host, frame order and command propagation");
+
+    void Confirm()
+    {
+        var state = bridge.Current!.Value;
+        Check(state.SupplyReview > 0 && bridge.Submit(new SessionCommand(state.SessionId, state.Version,
+            Guid.NewGuid(), SessionAction.ConfirmSupply, state.SupplyReview)), "queue supply confirmation");
+    }
+    Confirm();
+    runtime.Update();
+    Check(bridge.Current?.SupplyReview == 0 && bridge.Pending == null, "initial supply review");
+    int broadcasts = Sent.Count;
+    StaffFunds.Observe(-3.5f, false, true);
+    long token = bridge.Host!.Roster.SupplyReview;
+    Check(token > 0 && bridge.Current?.SupplyReview == 0, "synchronous safeguard before bridge tick");
+    runtime.Update();
+    Check(bridge.Current?.SupplyReview == token && Sent.Count == broadcasts + 1 &&
+        SessionCodec.TryDecodeSnapshot(Sent.Last().Payload, out var pending) && pending.SupplyReview == token,
+        "payment published before buyer hired");
+    Confirm();
+    System.Threading.Tasks.Task.Run(() => StaffFunds.Observe(-1.5f, false, true, request: true))
+        .GetAwaiter().GetResult();
+    runtime.Update();
+    Check(bridge.Current?.SupplyReview > token && bridge.Pending == null, "late payment beats queued confirmation");
+    Confirm();
+    runtime.Update();
+    long version = bridge.Current!.Value.Version;
+    var roster = bridge.Host!.Roster;
+    roster.RequireSupplyReview();
+    Check(roster.TryCompleteSupply(roster.SupplyReview), "one complete receipt between frames");
+    broadcasts = Sent.Count;
+    runtime.Update();
+    snapshot = bridge.Current!.Value;
+    Check(snapshot.SupplyReview == 0 && snapshot.Version == version + 2 && Sent.Count == broadcasts + 1 &&
+        SessionCodec.TryDecodeSnapshot(Sent.Last().Payload, out var done) && done.Equals(snapshot),
+        "both edges published even if both snapshots say ready");
+    Console.WriteLine("PASS host broadcasts manual supply, stale review conflict and complete between-frame cycle");
 
     IsMasterClient = false;
     LocalPlayer = new Player(2);

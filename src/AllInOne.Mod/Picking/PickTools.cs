@@ -23,6 +23,8 @@ internal readonly record struct PickTools(int Capacity, NetworkOnlineOrderIntera
         if (!source)
             foreach (var child in player.GetComponentsInChildren<OnlineOrderInteraction>(true))
                 if (Usable(child)) { source = child; break; }
+        if (PhotonAuthority.Current.Native)
+            return new PickTools(source ? source!.m_MaxBagItemCount : 0, null, OnlineOrderPaperBagContainer.Prefab);
         var link = source ? source!.m_NetworkOrderInteraction : null;
         if (!LocalLink(link) && Local(local)) link = local.m_NetworkOrderInteraction;
         if (!LocalLink(link) && Local(cached)) link = cached.m_NetworkOrderInteraction;

@@ -10,21 +10,10 @@ using AllInOne.Mod.Network;
 internal static class Trace
 {
     public static readonly List<string> Events = new();
+    public static readonly List<string> SessionEvents = new();
     public static bool FailPurchase, FailConstruction, FailReport, FailCapture;
     public static int Hires;
     public static void Record(string message) => Events.Add(message);
-}
-
-internal static class MoneyManager
-{
-    public static bool HasInstance;
-}
-
-internal class PlayerManager
-{
-    public static readonly PlayerManager Instance = new();
-    public static bool HasInstance => true;
-    public bool LocalPlayer;
 }
 
 namespace AllInOne.Mod
@@ -48,6 +37,7 @@ namespace AllInOne.Mod
             Trace.Record("restore");
         }
         public void Unload() => Trace.Record("unload");
+        public void ReportSession(string message) => Trace.SessionEvents.Add(message);
         public void ReportReady(string role)
         {
             if (Trace.FailReport) throw new InvalidOperationException("private");
@@ -104,6 +94,7 @@ namespace AllInOne.Mod.Delivery
 {
     internal class DeliveryController(Func<bool> host, Action<string> log) : IDisposable
     {
+        public Buying.SupplyWatch? Observer { get; set; }
         public void Update() => log($"delivery:{host()}");
         public void Dispose() => log("delivery disposed");
     }
@@ -160,12 +151,14 @@ namespace AllInOne.Mod.Buying
 {
     internal class BuyingController : IDisposable
     {
+        public SupplyWatch Supply { get; }
         private readonly Action<string>? activity;
         public BuyingController(EmployeeRoster roster, Func<EmployeeRole, int, bool> move,
             Action<EmployeeRole, bool> work, Action<EmployeeRole> stop, Action<string> log, Func<bool> canAct,
             Action<string>? activity = null)
         {
             this.activity = activity;
+            Supply = new SupplyWatch(roster, canAct);
             Trace.Record("buyer created");
         }
         public void Update(SessionSnapshot state)
@@ -174,7 +167,11 @@ namespace AllInOne.Mod.Buying
             if (Trace.FailPurchase) throw new InvalidOperationException();
             if (state.Roster.BuyerHired) activity?.Invoke($"Бюджет {state.DailyBudget}");
         }
-        public void Dispose() => Trace.Record("buyer disposed");
+        public void Dispose()
+        {
+            Supply.Dispose();
+            Trace.Record("buyer disposed");
+        }
     }
 }
 

@@ -8,6 +8,7 @@
   <ItemGroup>
     <ProjectReference Include="../../src/AllInOne.Core/AllInOne.Core.csproj" />
     <Compile Include="../../src/AllInOne.Mod/Persistence/SaveBinding.cs" Link="SaveBinding.cs" />
+    <Compile Include="../../src/AllInOne.Mod/Persistence/NativeSolo.cs" Link="NativeSolo.cs" />
     <Compile Include="../../src/AllInOne.Mod/Persistence/NativeSnapshot.cs" Link="NativeSnapshot.cs" />
     <Compile Include="../../src/AllInOne.Mod/Picking/PickHistory.cs" Link="PickHistory.cs" />
     <Compile Include="../../src/AllInOne.Mod/Picking/PickProgress.cs" Link="PickProgress.cs" />

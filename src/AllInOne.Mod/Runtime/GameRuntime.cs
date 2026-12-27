@@ -41,7 +41,7 @@ internal sealed class GameRuntime : IDisposable
         this.log = log;
         try
         {
-            binding = new SaveBinding(log, LoadShop, Capture, SaveShop);
+            binding = new SaveBinding(log, LoadShop, Capture, SaveShop, plugin.ReportSession);
             staff = new StaffController(log, IsHost);
             bridge = new PhotonBridge(CreateHost, Defaults, log);
             prepareHost = PrepareHost;
@@ -63,7 +63,7 @@ internal sealed class GameRuntime : IDisposable
 
     private static SaveStore Store() => new(Path.Combine(GameSaveRoot.Path, "AllInOne"));
 
-    // Only called after Photon has checked the original owner of this room.
+    // Called after checking the room owner or the native solo load.
     private bool PrepareHost()
     {
         if (!binding.Update(true)) return false;
@@ -95,6 +95,9 @@ internal sealed class GameRuntime : IDisposable
     {
         if (!binding.Ready || !restorePending) throw new InvalidOperationException();
         var host = staff.CreateHost(loaded);
+        // A confirmed new game has no key. Only an existing native save with
+        // no matching mod snapshot needs a first manual reconciliation.
+        if (lastRead == SaveRead.Missing) host.Roster.RequireSupplyReview();
         if (loaded != null) PickingController.Restore(host.Roster, loaded);
         racks.Restore(loaded ?? new ShopState());
         restorePending = false;
@@ -118,6 +121,7 @@ internal sealed class GameRuntime : IDisposable
     private ShopState? Capture()
     {
         if (!IsHost() || staff.Roster is not { } current || current != bridge.Host?.Roster) return null;
+        buying?.Supply.Flush();
         var state = new ShopState();
         staff.Capture(state);
         PickingController.Capture(current, state);
@@ -176,7 +180,8 @@ internal sealed class GameRuntime : IDisposable
             if (!MoneyManager.HasInstance || !PlayerManager.HasInstance || !PlayerManager.Instance.LocalPlayer)
                 return;
             readyReported = true;
-            plugin.ReportReady(PhotonAuthority.IsOfflineRoom ? "offline" : bridge.IsHost ? "host" : "client");
+            plugin.ReportReady(PhotonAuthority.Current.Native ? "solo" :
+                PhotonAuthority.IsOfflineRoom ? "offline" : bridge.IsHost ? "host" : "client");
         }
         catch (Exception error)
         {
@@ -193,14 +198,24 @@ internal sealed class GameRuntime : IDisposable
         staff.Apply(snapshot);
     }
 
+    private void PublishChanges()
+    {
+        // The same token (including zero) may bracket a complete purchase
+        // between updates. Broadcast its version to invalidate old actions.
+        if (bridge.Host is { } host && bridge.Current is { } current &&
+            host.Snapshot().Version != current.Version && IsHost()) publish();
+    }
+
     public void Update()
     {
         if (stopped) return;
         try
         {
             if (!PhotonAuthority.IsLocalMaster) binding.Update(false);
+            buying?.Supply.Flush();
             bridge.Update(prepareHost);
             if (bridge.Suspended) binding.Reset();
+            PublishChanges();
             staff.Update(bridge.Host, publish);
             delivery.Update();
             if (bridge.Current.HasValue && (!bridge.IsHost || IsHost())) racks.Update();
@@ -214,10 +229,12 @@ internal sealed class GameRuntime : IDisposable
                 roster = staff.Roster;
                 buying = new BuyingController(roster, staff.MoveTo, staff.Work, staff.Stop, log, IsHost,
                     status => staff.SetActivity(EmployeeRole.Buyer, status));
+                delivery.Observer = buying.Supply;
                 picking = new PickingController(roster, staff.MoveTo, staff.Work, staff.Stop, log, IsHost,
                     status => staff.SetActivity(EmployeeRole.Picker, status));
             }
             buying!.Update(snapshot);
+            PublishChanges();
             picking!.Update(snapshot);
         }
         catch (Exception error)
@@ -232,6 +249,7 @@ internal sealed class GameRuntime : IDisposable
 
     private void ReleaseWorkers()
     {
+        if (delivery != null) delivery.Observer = null;
         Release(picking);
         Release(buying);
         picking = null;

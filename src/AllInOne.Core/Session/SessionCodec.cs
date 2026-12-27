@@ -7,14 +7,14 @@ namespace AllInOne.Core.Session;
 /// <summary>Fixed-size Photon payloads. Little-endian integers, GUIDs in .NET byte order.</summary>
 public static class SessionCodec
 {
-    // v1 hires carried only a role. Never negotiate down to an unpriced hire.
-    public const byte ProtocolVersion = 2;
+    // v1 lacks hire prices and v2 cannot display or confirm a supply review.
+    public const byte ProtocolVersion = 3;
     private const byte Request = 1, Command = 2, Snapshot = 3;
     private const int HeaderSize = 5; // AIO, protocol version, message kind
     private const int PrefixSize = HeaderSize + 16 + 8; // room epoch, state version
     private const int CommandSize = PrefixSize + 16 + 1 + 8;
     private const int HireSize = CommandSize + 8 + 8;
-    private const int SnapshotSize = PrefixSize + 4 + 4 + 8 + 8 + 1 + 4 + 4;
+    private const int SnapshotSize = PrefixSize + 4 + 4 + 8 + 8 + 1 + 4 + 4 + 8;
 
     public static byte[] SnapshotRequest() => new byte[] { (byte)'A', (byte)'I', (byte)'O', ProtocolVersion, Request };
 
@@ -85,6 +85,7 @@ public static class SessionCodec
             (snapshot.PaymentBlocked ? 4 : 0));
         WriteInt32LittleEndian(payload.Slice(25), roster.BuyerPaidPeriod ?? -1);
         WriteInt32LittleEndian(payload.Slice(29), roster.PickerPaidPeriod ?? -1);
+        WriteInt64LittleEndian(payload.Slice(33), snapshot.SupplyReview);
         return data;
     }
 
@@ -102,7 +103,8 @@ public static class SessionCodec
         var candidate = new SessionSnapshot(new Guid(data.AsSpan(HeaderSize, 16)),
             ReadInt64LittleEndian(data.AsSpan(HeaderSize + 16)), ReadInt32LittleEndian(payload),
             ReadInt32LittleEndian(payload.Slice(4)), ReadInt64LittleEndian(payload.Slice(8)),
-            ReadInt64LittleEndian(payload.Slice(16)), roster, (flags & 4) != 0);
+            ReadInt64LittleEndian(payload.Slice(16)), roster, (flags & 4) != 0,
+            ReadInt64LittleEndian(payload.Slice(33)));
         if (!candidate.IsValid) return false;
         snapshot = candidate;
         return true;

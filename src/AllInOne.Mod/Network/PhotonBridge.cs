@@ -15,6 +15,7 @@ internal sealed class PhotonBridge : SessionChannel, IDisposable
     private LoadBalancingClient? client;
     private Il2CppSystem.Action<EventData>? handler;
     private Room? room;
+    private ShopSession session;
     private int local, master;
     private bool offline, suspended, disposed;
     private Guid pausedSession;
@@ -41,29 +42,29 @@ internal sealed class PhotonBridge : SessionChannel, IDisposable
     public void Update(Func<bool> prepareHost)
     {
         if (disposed) return;
-        var current = PhotonNetwork.InRoom ? PhotonNetwork.CurrentRoom : null;
-        if (current == null)
+        var current = PhotonAuthority.Current;
+        if (!current.Active)
         {
             Disconnect();
             return;
         }
-        if (room?.Pointer != current.Pointer) Disconnect();
+        if (session.Room != current.Room || session.Generation != current.Generation) Disconnect();
         if (suspended) return;
 
-        bool solo = PhotonNetwork.OfflineMode;
+        bool solo = current.Offline;
         var source = solo ? null : PhotonNetwork.NetworkingClient;
         int actor = solo ? PhotonAuthority.OfflineActor : PhotonNetwork.LocalPlayer?.ActorNumber ?? 0;
         int authority = solo ? PhotonAuthority.OfflineActor : PhotonNetwork.MasterClient?.ActorNumber ?? 0;
         bool ready = solo || (source != null && actor > 0 && authority > 0 &&
             PhotonNetwork.IsMasterClient == (actor == authority));
-        if (room != null && !offline && !solo && local != master && !ready)
+        if (session.Active && !offline && !solo && local != master && !ready)
         {
             // Keep the original authority binding while the transport reconnects.
             // Drop all pending commands and require a fresh challenge on return.
             Detach();
             return;
         }
-        if (room != null && (!ready || offline != solo || local != actor || master != authority ||
+        if (session.Active && (!ready || offline != solo || local != actor || master != authority ||
             (local == master && client?.Pointer != source?.Pointer)))
         {
             // A replacement client must not bypass migration checks or restart native actions.
@@ -71,10 +72,11 @@ internal sealed class PhotonBridge : SessionChannel, IDisposable
             return;
         }
         if (!ready) return;
-        if (room == null || client?.Pointer != source?.Pointer)
+        if (!session.Active || client?.Pointer != source?.Pointer)
         {
             Detach();
-            room = current;
+            session = current;
+            room = solo ? null : PhotonNetwork.CurrentRoom;
             client = source;
             offline = solo;
             local = actor;
@@ -152,8 +154,7 @@ internal sealed class PhotonBridge : SessionChannel, IDisposable
     protected override bool IsMember(int actor) =>
         !offline && room?.GetPlayer(actor, false) is { IsInactive: false } player && player.ActorNumber == actor;
 
-    protected override bool Connected => !disposed && !suspended && room != null && PhotonNetwork.InRoom &&
-        room.Pointer == PhotonNetwork.CurrentRoom?.Pointer && offline == PhotonNetwork.OfflineMode &&
+    protected override bool Connected => !disposed && !suspended && session.Active && session == PhotonAuthority.Current &&
         (offline || (OriginalMaster && client != null && client.Pointer == PhotonNetwork.NetworkingClient?.Pointer &&
             master == PhotonNetwork.MasterClient?.ActorNumber && local == PhotonNetwork.LocalPlayer?.ActorNumber &&
             PhotonNetwork.IsMasterClient == (local == master)));
@@ -205,9 +206,10 @@ internal sealed class PhotonBridge : SessionChannel, IDisposable
 
     private void Disconnect()
     {
-        if (room == null) return;
+        if (!session.Active) return;
         Detach();
         room = null;
+        session = default;
         suspended = false;
         RoomLeft?.Invoke();
     }

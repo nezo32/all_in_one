@@ -15,6 +15,21 @@ static class HostTests
     delegate void Begin(DeliveryManager manager, CartData cart, ref bool state);
     delegate void Place(NetworkObjectGenerator generator, ref Vector3 point, Quaternion rotation,
         BoxData box, int view, int slot);
+    delegate void Purchase(ref ISupplyObserver? state);
+    private sealed class Receipt : ISupplyObserver
+    {
+        public readonly List<string> Events = new();
+        public void EnterPurchase() => Events.Add("purchase");
+        public void LeavePurchase(bool failed) => Events.Add($"paid:{!failed}");
+        public bool EnterDelivery(CartData cart)
+        {
+            Events.Add($"cart:{cart.ProductInCarts.Single().FirstItemCount}");
+            return true;
+        }
+        public void Spawned(BoxData data, int view, int slot) => Events.Add($"box:{data.UID}:{view}:{slot}");
+        public void LeaveDelivery(bool failed) => Events.Add($"received:{!failed}");
+        public void Invalidate() => Events.Add("invalid");
+    }
     static T Hook<T>(string name) where T : Delegate =>
         AccessTools.Method(typeof(DeliveryController), name).CreateDelegate<T>();
 
@@ -22,7 +37,8 @@ static class HostTests
     {
         var begin = Hook<Begin>("Begin");
         var place = Hook<Place>("Place");
-        var end = Hook<Action<bool>>("End");
+        var finish = Hook<Action<bool, Exception?>>("End");
+        void end(bool state) => finish(state, null);
         List<string> log = [];
         using var controller = new DeliveryController(() => true, log.Add);
         controller.Update();
@@ -93,6 +109,41 @@ static class HostTests
                 Check(!log.Single().Contains(reason + "0"), "missing rejection count " + reason);
         }
 
+        var enter = Hook<Purchase>("EnterPurchase");
+        var leave = Hook<Action<ISupplyObserver?, Exception?>>("LeavePurchase");
+        var returned = Hook<Action<NetworkObjectGenerator, BoxData, int, int, Box?>>("Spawned");
+        var receipt = new Receipt();
+        controller.Observer = receipt;
+        ISupplyObserver? checkout = null;
+        enter(ref checkout);
+        bool manual = Open(1, mixed: true); // No mod placement plan.
+        var delivered = Spawn(false);
+        Check(receipt.Events.SequenceEqual(["purchase", "cart:1"]), "spawn prefix proved receipt");
+        returned(NetworkObjectGenerator.Instance, delivered, -1, -1, new Box { Data = delivered });
+        end(manual);
+        leave(checkout, null);
+        Check(receipt.Events.SequenceEqual(["purchase", "cart:1", $"box:{delivered.UID}:-1:-1",
+            "received:True", "paid:True"]), "actual returned box missing when street plan declined");
+        receipt.Events.Clear();
+        checkout = null;
+        enter(ref checkout);
+        manual = Open(2, mixed: true);
+        returned(NetworkObjectGenerator.Instance, delivered, -1, -1, null);
+        returned(NetworkObjectGenerator.Instance, delivered, -1, -1, new Box { Data = new() { UID = 2000 } });
+        var failure = new InvalidOperationException();
+        finish(manual, failure);
+        leave(checkout, failure);
+        Check(receipt.Events.SequenceEqual(["purchase", "cart:2", "invalid", "invalid",
+            "received:False", "paid:False"]), "missing box, UID substitution or exception accepted");
+        receipt.Events.Clear();
+        checkout = null;
+        PhotonNetwork.IsMasterClient = false;
+        enter(ref checkout);
+        Check(!Open(1) && checkout == null && receipt.Events.Count == 0, "client opened checkout scope");
+        PhotonNetwork.IsMasterClient = true;
+        controller.Observer = null;
+        Console.WriteLine("PASS host-only checkout, returned UID independent of placement, mismatch and failed calls");
+
         street.m_RestockableArea = (10, 6);
         foreach (var z in new[] { 0, .4f, -.4f })
         foreach (int count in new[] { 49, 50, 51, 52 })
@@ -154,16 +205,38 @@ static class HostTests
         Receive(1);
         Reject("cutOff=");
         EmptyStreet();
-        NavMesh.Route = (_, _) => true;
+        void RejectSideRoute(string test)
+        {
+            bool rejected = Open(3);
+            for (int i = 0; i < 3; ++i) Spawn(false);
+            end(rejected);
+            Check(log.Single().Contains("cutOff=") && !log.Single().Contains("cutOff=0") &&
+                street.Stock.Count == 0, test);
+        }
+        var agent = catalog.m_Restockers[0].RestockerPrefab.m_NavmeshAgent;
+        NavMesh.Areas = agent.areaMask = 7;
         Physics.Blocked = _ => false;
-        NavMesh.Obstructed = (_, _) => true;
-        trapped = Open(3);
-        Spawn(false);
-        end(trapped);
-        Check(log.Single().Contains("cutOff="), "detour crossed a NavMesh gap");
-        NavMesh.Obstructed = (_, _) => false;
+        // The post can reach either side of the lot. Neither leg of the
+        // alternate route may cross a gap or leave the inspected corridor.
+        NavMesh.Route = (from, to) => from.z == 8 || from.x == to.x;
+        RejectSideRoute("partial cross-row path accepted");
+        NavMesh.Route = (from, to) => from.z == 8 || from.x != to.x;
+        RejectSideRoute("partial path along a row accepted");
+        NavMesh.Route = (_, _) => true;
+        NavMesh.Corners = (from, to) => from.z == 8 ? [from, to] : [from, from + Vector3.forward, to];
+        RejectSideRoute("side path left the inspected corridor");
+        NavMesh.Corners = (from, to) => from.z == 8 ? [from, to] : [from + Vector3.up * .05f, to];
+        RejectSideRoute("side path started past a gap");
+        NavMesh.Corners = (from, to) => from.z == 8 ? [from, to] : [from, to + Vector3.up * .05f];
+        RejectSideRoute("side path ended before the target");
+        NavMesh.Corners = (from, to) => from.z == 8 ? [from, to] : [];
+        RejectSideRoute("missing side path accepted");
+        NavMesh.Corners = (from, to) => [from, to];
+        Physics.Blocked = b => b.size.x > 1f;
+        RejectSideRoute("side path crossed a physical obstacle");
+        Physics.Blocked = _ => false;
         Receive(3);
-        Console.WriteLine("PASS single-entry batches, prior access, blocked and open side detours");
+        Console.WriteLine("PASS single-entry batches, prior access, both side legs, corners, endpoints and clearance");
 
         EmptyStreet();
         street.m_RestockableArea = (20, 20);
@@ -215,13 +288,15 @@ static class HostTests
         Spawn(false);
         end(state);
         Check(log.Single().Contains("best=1/2"), "layout leaked a partial plan");
-        NavMesh.Agent = catalog.m_Restockers[0].RestockerPrefab.m_NavmeshAgent.agentTypeID = 7;
+        NavMesh.Areas = agent.areaMask = 0;
+        Reject("No walkable areas");
+        NavMesh.Areas = agent.areaMask = 7;
         NavMesh.Elevation = .16f;
         NavMesh.Route = (from, to) => from.z == 8 && to.z < 0;
         NavMesh.Corners = (from, to) => [from, new Vector3(1, from.y, 1), new Vector3(1, to.y, to.z), to];
         Receive(1);
         NavMesh.Corners = (from, to) => [from, to];
-        Console.WriteLine("PASS catalog collider, offset grid, raised custom restocker mesh and reverse aisle");
+        Console.WriteLine("PASS catalog collider, offset grid, restocker areas, raised mesh and reverse aisle");
         EmptyStreet();
         NavMesh.Route = (_, _) => false;
         Reject("route=");
@@ -268,19 +343,51 @@ static class HostTests
         Check(!nested && log.Single().Contains("Nested"), "nested delivery stole the outer plan");
         state = Open(2);
         Spawn(true);
-        ++PhotonNetwork.CurrentRoom.Pointer;
+        ++PhotonNetwork.CurrentRoom!.Pointer;
         Spawn(false);
         end(state);
         Check(log.Single().Contains("authority"), "stale room");
-        PhotonAuthority.IsLocalMaster = false;
+        PhotonNetwork.IsMasterClient = false;
         controller.Update();
         state = Open(1);
         Spawn(false);
         end(state);
         Check(!state && log.Count == 0, "client opened a plan");
-        PhotonAuthority.IsLocalMaster = PhotonAuthority.IsOfflineRoom = true;
+        PhotonNetwork.OfflineMode = true;
         controller.Update();
         Receive(1);
         Console.WriteLine("PASS partial batch, restoration, replay, room change, client and offline recovery");
+        PhotonNetwork.InRoom = PhotonNetwork.OfflineMode = false;
+        PhotonNetwork.CurrentRoom = null;
+        long generation = 1;
+        PhotonAuthority.NativeGeneration = () => generation;
+        controller.Update();
+        NetworkObjectGenerator.HasInstance = false;
+        controller.Observer = receipt;
+        receipt.Events.Clear();
+        checkout = null;
+        enter(ref checkout);
+        state = Open(1);
+        Check(state && checkout == receipt, "native checkout skipped without generator");
+        end(state);
+        leave(checkout, null);
+        Check(log.Single().Contains("No network box generator") &&
+            receipt.Events.SequenceEqual(["purchase", "cart:1", "received:True", "paid:True"]),
+            "native delivery skipped observer or claimed a spawn without a returned UID");
+        controller.Observer = null;
+        NetworkObjectGenerator.HasInstance = true;
+        Console.WriteLine("PASS native checkout without generator preserves observer scope and reports no spawn");
+        Receive(1);
+        state = Open(2);
+        Spawn(true);
+        ++generation;
+        Spawn(false);
+        end(state);
+        Check(log.Single().Contains("authority"), "delivery crossed native loads");
+        controller.Update();
+        Receive(1);
+        PhotonAuthority.NativeGeneration = null;
+        Check(!Open(1), "delivery opened after solo exit");
+        Console.WriteLine("PASS native delivery without a room, new load aborts old plan, exit before next frame");
     }
 }

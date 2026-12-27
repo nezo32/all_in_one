@@ -47,11 +47,15 @@ namespace Photon.Pun
         public static Player LocalPlayer { get; } = new(1);
         public static Player MasterClient { get; } = new(1);
         public static bool IsMasterClient { get; set; } = true;
-        public static bool InRoom => true;
+        public static bool InRoom { get; set; } = true;
         public static bool OfflineMode { get; set; }
         public static GameObject InstantiateRoomObject(string name, Vector3 point, Quaternion rotation,
-            int group, object? data) => new() { Child = new OrderPaperBag() };
-        public static void Destroy(GameObject instance) { }
+            int group, object? data) => InRoom ? new() { Child = new OrderPaperBag() }
+                : throw new InvalidOperationException("Photon spawn without room");
+        public static void Destroy(GameObject instance)
+        {
+            if (!InRoom) throw new InvalidOperationException("Photon destroy without room");
+        }
     }
 }
 
@@ -185,6 +189,9 @@ internal class OrderPaperBag : Native
 }
 internal static class OnlineOrderPaperBagContainer
 {
+    public static OrderPaperBag Prefab { get; } = new();
+    public static OrderPaperBag Create() => new();
+    public static void Despawn(OrderPaperBag bag) => m_PaperBags.Remove(bag);
     public static List<OrderPaperBag> m_PaperBags { get; } = [];
     public static bool IsCarried(OrderPaperBag bag) => bag.NetworkOrderPaperBag.HasHolder;
     public static void Add(OrderPaperBag bag) => m_PaperBags.Add(bag);
@@ -192,6 +199,8 @@ internal static class OnlineOrderPaperBagContainer
 }
 internal static class OnlineOrderService
 {
+    public static int LocalLabels { get; set; }
+    public static void RefreshLabelIconForLocalPlayer(OrderListData order) => ++LocalLabels;
     public enum TakeProductStatus { Success }
     public static bool FailAfterTake { get; set; }
     public static TakeProductStatus TryTakeProductIntoBag(DisplaySlot slot, OrderPaperBag bag,
@@ -279,7 +288,7 @@ namespace SupermarketSimulator.Courier
         public HashSet<int> m_PlayerClaimedOrders { get; } = [];
         public bool IsClaimedByCourier(int id) => false;
     }
-    internal record Parcel(OrderListData Order, int BagViewId);
+    internal record Parcel(OrderListData Order, int BagViewId, OrderPaperBag? Bag = null);
     internal class Courier : Native
     {
         public Transform transform { get; } = new() { position = new Vector3(3) };
@@ -302,10 +311,10 @@ namespace SupermarketSimulator.Courier
             ++ReceiveCalls;
             if (Receipt != null) return Receipt(bag);
             if (bag.NetworkOrderPaperBag.HasHolder) return false;
-            m_Parcels.Add(new(bag.OrderData, bag.NetworkOrderPaperBag.photonView.ViewID));
+            m_Parcels.Add(new(bag.OrderData, bag.NetworkOrderPaperBag.photonView.ViewID, bag));
             return true;
         }
-        public Parcel? FindParcel(OrderPaperBag bag, int view) => m_Parcels.Find(p => p.BagViewId == view);
+        public Parcel? FindParcel(OrderPaperBag bag, int view) => m_Parcels.Find(p => p.Bag == bag || p.BagViewId == view);
         public static bool TryResolveHandOverOrder(OrderPaperBag bag, out OrderListData result)
         {
             result = bag.OrderData;

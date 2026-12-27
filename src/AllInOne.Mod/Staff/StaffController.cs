@@ -25,7 +25,7 @@ internal sealed class StaffController : IDisposable
     private readonly StaffStatus[] statuses = { new(), new() };
     private readonly Harmony payroll = new("sms.allinone.staff");
     private StaffFunds funds = new(new ShopLedger());
-    private IntPtr? hostRoom;
+    private ShopSession hostRoom;
     private SessionHost? authority;
     private SessionSnapshot? state;
     private LoadBalancingClient? client;
@@ -83,7 +83,7 @@ internal sealed class StaffController : IDisposable
             command => authority == host ? ChangeEmployee(command) : CommandResult.Rejected);
         Roster = host.Roster;
         funds = new StaffFunds(Roster.Ledger);
-        hostRoom = PhotonNetwork.CurrentRoom?.Pointer;
+        hostRoom = PhotonAuthority.Current;
         if (funds.Uncertain) log("Unconfirmed payment restored. Staff charges and purchases remain blocked.");
         return authority = host;
     }
@@ -154,7 +154,7 @@ internal sealed class StaffController : IDisposable
 
     // Payroll hooks may run between a load request and the next controller update.
     private bool IsAuthority() => authority != null && (canAct?.Invoke() ?? true) && PhotonAuthority.IsLocalMaster &&
-        hostRoom == PhotonNetwork.CurrentRoom?.Pointer;
+        hostRoom == PhotonAuthority.Current;
 
     private bool Debit(long cents) => Debit(cents, out _);
 
@@ -305,7 +305,7 @@ internal sealed class StaffController : IDisposable
             {
                 Unavailable(role, now, error.GetType().Name);
             }
-            if (!send) continue;
+            if (!send || !IsAuthority()) continue;
             try
             {
                 long serial = ++sequence;
@@ -366,7 +366,7 @@ internal sealed class StaffController : IDisposable
     {
         state = null;
         authority = null;
-        hostRoom = null;
+        hostRoom = default;
         Roster = null;
         funds = new StaffFunds(new ShopLedger());
         publishPayroll = false;

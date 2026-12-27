@@ -106,6 +106,8 @@ internal sealed class ProductLicenseManager : Singleton<ProductLicenseManager>
 
 internal sealed class ProductSO : Native
 {
+    public sealed class Grid { public int boxSize => 1; }
+    public Grid GridLayoutInBox { get; } = new();
     public bool IsHiddenInMarketApp => false;
     public int ProductAmountOnPurchase => 10;
 }
@@ -118,6 +120,8 @@ internal sealed class DisplayManager : Singleton<DisplayManager>
 }
 internal sealed class BoxData(int uid, int product, int count)
 {
+    public int Size { get; set; } = 1;
+    public bool IsOpen { get; set; }
     public int UID => uid;
     public int ProductID => product;
     public int ProductCount { get; set; } = count;
@@ -158,16 +162,20 @@ internal sealed class InventoryManager : Singleton<InventoryManager>
 }
 internal sealed class ItemQuantity(int id, float price)
 {
+    public Dictionary<int, int> Products => new() { [FirstItemID] = FirstItemCount };
     public int FirstItemID => id;
     public float Price => price;
     public int FirstItemCount { get; set; } = 1;
 }
 internal sealed class CartData
 {
+    private static int next;
+    public IntPtr Pointer { get; } = new(++next);
     public Items ProductInCarts = new(), FurnituresInCarts = new(), BucketsInCarts = new(), FloorBoxesInCarts = new();
 }
 internal sealed class DeliveryManager : Singleton<DeliveryManager>
 {
+    public AllInOne.Mod.Delivery.ISupplyObserver? Observer { get; set; }
     public List<CartData> Deliveries { get; } = new();
     public Action? DuringDelivery { get; set; }
     public bool Partial { get; set; }
@@ -175,6 +183,8 @@ internal sealed class DeliveryManager : Singleton<DeliveryManager>
 
     public void Delivery(CartData cart)
     {
+        if (Observer?.EnterDelivery(cart) == true)
+            throw new InvalidOperationException("Buyer's own delivery classified as manual");
         Deliveries.Add(cart);
         DuringDelivery?.Invoke();
         foreach (var item in cart.ProductInCarts)
