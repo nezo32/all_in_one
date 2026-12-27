@@ -212,7 +212,7 @@ internal sealed class GameRuntime : IDisposable
         try
         {
             if (!PhotonAuthority.IsLocalMaster) binding.Update(false);
-            buying?.Supply.Flush();
+            buying?.FlushSignals();
             bridge.Update(prepareHost);
             if (bridge.Suspended) binding.Reset();
             PublishChanges();

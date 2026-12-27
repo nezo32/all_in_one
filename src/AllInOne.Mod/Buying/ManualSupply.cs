@@ -27,11 +27,12 @@ internal sealed class ManualSupply : ISupplyObserver
     private Checkout? checkout, registering;
     private int depth;
     private bool direct;
-    private long token;
+    private long token, transitReview;
     private long nextCheck;
     public IntPtr OwnCart { get; set; }
     public bool Busy => depth > 0;
     public bool Registering => registering != null && token == watch.Review;
+    public bool CheckingTransit => transitReview != 0 && transitReview == watch.Review;
 
     public ManualSupply(SupplyWatch watch, BoxInventory.Deliveries deliveries, Func<BoxInventory> inventory)
     {
@@ -50,7 +51,7 @@ internal sealed class ManualSupply : ISupplyObserver
     public void EnterPurchase()
     {
         if (++depth != 1) return;
-        Flush();
+        FlushSignals();
         // A second distinct checkout may finish while the first set of
         // proven UIDs is still being registered. Preserve both sets, but
         // never allow a new checkout to clear an unrelated dispute.
@@ -146,18 +147,52 @@ internal sealed class ManualSupply : ISupplyObserver
         Verify();
     }
 
-    public void Flush()
+    public void FlushSignals()
     {
         watch.Flush();
         if (token != watch.Review) registering = null;
     }
 
+    // Save callbacks can run between two buyer scans. A live UID cannot be
+    // reconstructed from a checkpoint taken while the box is out of sight.
+    public void Flush()
+    {
+        FlushSignals();
+        if (CheckingTransit || watch.Review == 0) CheckTransit();
+    }
+
+    private void CheckTransit()
+    {
+        try
+        {
+            deliveries.Confirm(inventory());
+            if (!deliveries.HasMissing)
+            {
+                // Only the original controller knows which UIDs went missing.
+                // A restored or superseding review needs player confirmation.
+                if (CheckingTransit) watch.Complete(transitReview);
+                return;
+            }
+        }
+        catch (Exception)
+        {
+            // A partial inventory cannot prove receipt. Keep the checkpoint safe.
+        }
+        if (watch.Review != 0) return;
+        watch.Change();
+        // Before the first observation, an unreadable source leaves no UID
+        // to verify. A later empty inventory is not proof of receipt.
+        if (deliveries.HasPending) transitReview = watch.Review;
+        nextCheck = 0;
+    }
+
     public void Update(long now)
     {
-        Flush();
-        if (!Registering || now < nextCheck) return;
+        FlushSignals();
+        if ((!Registering && !CheckingTransit) || now < nextCheck) return;
         nextCheck = now + 500; // Throttle stock reads only. Time cannot release a payment.
-        Verify();
+        if (CheckingTransit) CheckTransit();
+        else Verify();
     }
 
     private void Verify()

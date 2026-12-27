@@ -26,6 +26,8 @@ internal static class RecoveryTests
         Routes();
         Managers();
         Reconnect();
+        ReplacedOrder();
+        ReplacedShop();
         RecoveryRetry();
         LocalTools();
         Handover();
@@ -33,6 +35,7 @@ internal static class RecoveryTests
         PhysicalBag();
         CarryConflicts();
         InterruptedCarry();
+        RecoveryBoundaries();
         NativeSolo();
     }
 
@@ -236,6 +239,79 @@ internal static class RecoveryTests
         Console.WriteLine("PASS same-room reopen, live or cleared registry, partial work, no stale authority or foreign cleanup");
     }
 
+    private static void ReplacedOrder()
+    {
+        foreach (bool replaceNetwork in new[] { false, true })
+        foreach (bool lateOrder in new[] { false, true })
+        {
+            using var w = new World(2);
+            w.Run(2);
+            var partial = w.Bag;
+            w.Disconnect();
+            if (replaceNetwork) NetworkOrderManager.Instance = new();
+            var orders = OrderManager.Instance.GeneratedOrderLists;
+            orders.Clear();
+            w.Allowed = true;
+            if (lateOrder) w.Tick();
+            orders.Add(new OrderListData(101, new OrderData(7, 2)));
+            w.Run(25);
+            Check(w.Review == 101 && w.Bag == partial && partial.ProductCount == 1 && partial.Interactable &&
+                w.Shelf.ProductCount == 1 && w.Rack.TotalProductCount == 1 && w.Link.Takes == 1 &&
+                w.Courier.ReceiveCalls == 0 && w.Network.m_WorkInfo.GetValueOrDefault(101)?.Count is null or 0,
+                $"Replaced order was picked twice (manager={replaceNetwork}, late={lateOrder})");
+            w.Reload();
+            w.Run(8);
+            Check(w.Review == 101 && w.Bag == partial && w.Link.Takes == 1 && w.Courier.ReceiveCalls == 0,
+                "Reload forgot interrupted ticket");
+        }
+        foreach (bool nextDay in new[] { false, true })
+        {
+            using var w = new World(2);
+            w.Run(2);
+            var partial = w.Bag;
+            w.Disconnect();
+            OrderManager.Instance.GeneratedOrderLists[0] = new OrderListData(101, new OrderData(7, 1))
+                { OrderDay = nextDay ? 2 : 1, OrderTime = nextDay ? 1 : 2 };
+            w.Allowed = true;
+            w.Run(12);
+            Check(w.Review == null && w.Bags.Count == 2 && partial.ProductCount == 1 && partial.Interactable &&
+                w.Shelf.ProductCount == 0 && w.Rack.TotalProductCount == 1 && w.Courier.ReceiveCalls == 1 &&
+                w.Courier.IsDispatched && w.Courier.m_Parcels.Single().Order == w.Order,
+                "Reused numeric ID blocked a new order");
+        }
+        Console.WriteLine("PASS same-room replacement and late order retain review, new day or time can reuse ID");
+    }
+
+    private static void ReplacedShop()
+    {
+        foreach (string mode in new[] { "same", "unknown", "new" })
+        {
+            using var w = new World(2);
+            w.Run(2);
+            var partial = w.Bag;
+            w.Disconnect();
+            SaveManager.Instance.m_SlotInfo = new SaveInfo { SlotIndex = mode == "new" ? 1 : 0 };
+            SaveManager.Instance.IsSaveFileLoaded = mode != "unknown";
+            OrderManager.Instance.GeneratedOrderLists[0] = new OrderListData(101, new OrderData(7, 2));
+            if (mode == "new")
+            {
+                w.Bags.Clear();
+                w.Shelf.ProductCount = 2;
+            }
+            w.Allowed = true;
+            w.Run(15);
+            if (mode == "new")
+            {
+                w.Delivered(2);
+                Check(w.Review == null && w.Bag != partial, "Review leaked to a different shop");
+            }
+            else
+                Check(w.Review == 101 && w.Bag == partial && w.Shelf.ProductCount == 1 && w.Courier.ReceiveCalls == 0,
+                    "A missing or replaced slot descriptor cleared a disputed ticket");
+        }
+        Console.WriteLine("PASS same room only drops an interrupted review on a confirmed slot switch");
+    }
+
     private static void RecoveryRetry()
     {
         const string failure = "Сбой восстановления. Повторю позже";
@@ -375,6 +451,111 @@ internal static class RecoveryTests
             if (mode != "revoke") Check(w.Review == 101, "Unconfirmed handover not flagged");
         }
         Console.WriteLine("PASS clean courier refusal, changed holder, interruption and lost authority after acceptance");
+    }
+
+    private static void RecoveryBoundaries()
+    {
+        foreach (bool native in new[] { false, true })
+        {
+            PhotonNetwork.InRoom = NetworkOrderManager.HasInstance = !native;
+            PhotonAuthority.NativeGeneration = native ? () => 1 : null;
+            try
+            {
+                WaitForOrders();
+                InterruptedReceipt();
+            }
+            finally
+            {
+                PhotonAuthority.NativeGeneration = null;
+                PhotonNetwork.InRoom = NetworkOrderManager.HasInstance = true;
+            }
+        }
+        Console.WriteLine("PASS solo and Photon wait for order initialization, preserve partial stock and resume once");
+        Console.WriteLine("PASS solo and Photon receipt exceptions only unlock an unchanged unclaimed world bag");
+    }
+
+    private static void WaitForOrders()
+    {
+        foreach (int ticks in new[] { 1, 2, 4 }) // reserve, first item, sealed
+        {
+            using var w = new World(2);
+            w.Run(ticks);
+            w.Reload();
+            var manager = OrderManager.Instance;
+            manager.m_Initialized = false;
+            int claims = w.Network.Registrations, moves = w.Targets.Count, stock = w.Shelf.ProductCount;
+            var original = w.Bags.SingleOrDefault();
+            w.Run(20);
+            Check(w.Status == "Жду восстановления заказов" && w.Network.Registrations == claims &&
+                w.Targets.Count == moves && w.Shelf.ProductCount == stock && w.Rack.TotalProductCount == 1 &&
+                w.Bags.SingleOrDefault() == original && w.Courier.ReceiveCalls == 0,
+                $"Picker acted during order restore after tick {ticks}");
+            manager.m_Initialized = true;
+            w.Run(20);
+            if (ticks == 2)
+                Check(w.Review == 101 && w.Bag == original && w.Bag.ProductCount == 1 && w.Shelf.ProductCount == 1 &&
+                    w.Courier.ReceiveCalls == 0, "Partial bag replayed after restore");
+            else
+                Check(w.Courier.IsDispatched && w.Courier.ReceiveCalls == 1 && w.Bag.ProductCount == 2 &&
+                    w.Shelf.ProductCount == 0 && w.Rack.TotalProductCount == 1 &&
+                    (original == null || original == w.Bag), "Did not resume exactly once after initialization");
+        }
+        using (var w = new World())
+        {
+            w.Reachable = id => id != 3;
+            w.Run(4);
+            int moves = w.Targets.Count;
+            var bag = w.Bag;
+            var position = bag.transform.position;
+            OrderManager.Instance.m_Initialized = false;
+            w.Reachable = _ => true;
+            w.Tick(46000);
+            Check(w.Status == "Жду восстановления заказов" && w.Targets.Count == moves &&
+                w.Courier.ReceiveCalls == 0 && bag.transform.position == position, "Walk completed during restore");
+            OrderManager.Instance.m_Initialized = true;
+            w.Run(12);
+            Check(w.Courier.IsDispatched && w.Courier.ReceiveCalls == 1 && w.Bag == bag && w.Shelf.ProductCount == 1,
+                "Interrupted walk did not resume safely");
+        }
+    }
+
+    private static void InterruptedReceipt()
+    {
+        foreach (string mode in new[] { "before", "accepted", "held", "moved", "relabelled", "contents",
+            "courier", "other courier", "unregistered", "duplicate", "claim", "view" })
+        {
+            if (mode == "view" && PhotonAuthority.Current.Native) continue;
+            using var w = new World(2);
+            w.Run(4);
+            var bag = w.Bag;
+            w.Courier.Receipt = attempted =>
+            {
+                if (mode == "accepted")
+                    w.Courier.m_Parcels.Add(new(w.Order, attempted.NetworkOrderPaperBag.photonView.ViewID, attempted));
+                if (mode == "held") attempted.NetworkOrderPaperBag.SetHolder("player");
+                if (mode == "moved") attempted.transform.position = new Vector3(90);
+                if (mode == "relabelled") w.LabelForPlayer();
+                if (mode == "contents") { attempted.RemoveProductById(7); attempted.AddProduct(8); }
+                if (mode == "courier") w.Courier.CurrentBag = attempted;
+                if (mode == "other courier") EmployeeManager.Instance.ActiveCouriers.Add(new() { CurrentBag = attempted });
+                if (mode == "unregistered") w.Bags.Clear();
+                if (mode == "duplicate") w.Bags.Add(new OrderPaperBag { OrderData = w.Order });
+                if (mode == "claim") CourierManager.Instance.m_PlayerClaimedOrders.Add(101);
+                if (mode == "view") attempted.NetworkOrderPaperBag.photonView.ViewID++;
+                throw new TimeoutException();
+            };
+            w.Run(20);
+            Check(w.Courier.ReceiveCalls == 1 && !w.Courier.IsDispatched && w.Review == 101 &&
+                w.Courier.ParcelCount == (mode == "accepted" ? 1 : 0) && bag.ProductCount == 2 &&
+                bag.Interactable == (mode == "before") && bag.NetworkOrderPaperBag.HasHolder == (mode == "held") &&
+                w.Network.m_WorkInfo.GetValueOrDefault(101)?.Count is null or 0,
+                $"Unsafe receipt cleanup ({mode})");
+            w.Reload();
+            w.Run(20);
+            Check(w.Review == 101 && w.Courier.ReceiveCalls == 1 && !w.Courier.IsDispatched &&
+                bag.Interactable == (mode == "before") && w.Shelf.ProductCount == 0 && w.Rack.TotalProductCount == 1,
+                $"Replayed receipt or changed disputed bag after reload ({mode})");
+        }
     }
 
     private static void CourierRoutes()
@@ -554,6 +735,8 @@ internal static class RecoveryTests
 
     private sealed class World : IDisposable
     {
+        // Each fixture is a separate shop. A reconnect within it keeps the same room.
+        private static int nextRoom = 2;
         private EmployeeRoster roster = new();
         private PickingController controller;
         private long clock;
@@ -573,7 +756,8 @@ internal static class RecoveryTests
 
         public World(int requested = 1)
         {
-            PhotonNetwork.CurrentRoom = new(1);
+            PhotonNetwork.CurrentRoom = new(++nextRoom);
+            SaveManager.Instance = new();
             NetworkOrderManager.Instance = new();
             OrderManager.Instance = new();
             DisplayManager.Instance = new();

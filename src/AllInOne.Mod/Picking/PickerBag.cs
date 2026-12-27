@@ -14,11 +14,11 @@ internal sealed class PickerBag
 {
     private readonly string worker;
     private readonly Func<bool> canAct;
-    private readonly IntPtr orderPointer;
     private readonly ShopLedger shop;
     private PickHistory History => PickHistory.For(shop);
     private readonly NetworkOrderManager? network;
     private readonly bool native;
+    private readonly int? slot;
     private OrderPaperBag? bag;
     private Vector3? parked;
     private bool inTransit;
@@ -44,9 +44,9 @@ internal sealed class PickerBag
         this.canAct = canAct;
         shop = roster.Ledger;
         native = PhotonAuthority.Current.Native;
+        slot = native ? null : PickRecovery.CurrentSlot();
         network = NetworkOrderManager.HasInstance ? NetworkOrderManager.Instance : null;
         Order = order;
-        orderPointer = order.Pointer;
         Ticket = new PickTicket(order.ID, order.OrderDay, order.OrderTime);
         bag = restored;
         parked = BagPosition;
@@ -77,7 +77,7 @@ internal sealed class PickerBag
         return found;
     }
 
-    private static bool WithCourier(int id)
+    private bool WithCourier(int id)
     {
         if (CourierManager.Instance.IsClaimedByCourier(id)) return true;
         var couriers = EmployeeManager.Instance.ActiveCouriers;
@@ -85,7 +85,8 @@ internal sealed class PickerBag
         {
             var courier = couriers[i];
             if (!courier) continue;
-            if (courier.ClaimedOrder?.ID == id || courier.ActiveParcel?.Order?.ID == id) return true;
+            if (courier.ClaimedOrder?.ID == id || courier.ActiveParcel?.Order?.ID == id ||
+                (bag && courier.CurrentBag?.Pointer == bag!.Pointer)) return true;
             var parcels = courier.m_Parcels;
             if (parcels == null) continue;
             for (int j = 0; j < parcels.Count; ++j)
@@ -104,7 +105,7 @@ internal sealed class PickerBag
 
     public string? Obstacle()
     {
-        if (!CanAct() || !OrderManager.HasInstance ||
+        if (!CanAct() || !OrderManager.HasInstance || !OrderManager.Instance.m_Initialized ||
             Order.IsExpired || Ticket != new PickTicket(Order.ID, Order.OrderDay, Order.OrderTime) ||
             OrderManager.Instance.GetOrder(Ticket.Id)?.Pointer != Order.Pointer) return "Заказ изменился";
         if (WithCourier(Order.ID)) return "Заказ уже у курьера";
@@ -204,7 +205,7 @@ internal sealed class PickerBag
         if (room.Native) return; // No network registration to clean up in a later room.
         bool disputed = Ticket.Touched(shop) && Progress.Order.Status != OnlineOrderStatus.HandedOff;
         if (reservation.Requested || disputed)
-            new PickRecovery(room, worker, Ticket, orderPointer, disputed).Remember();
+            new PickRecovery(room, slot, worker, Ticket, disputed).Remember();
     }
 
     public void ReleaseReservation()
@@ -408,16 +409,24 @@ internal sealed class PickerBag
             VerifySealed(saved);
         }, FreeBag, Drop, () =>
         {
-            if (courier.ReceiveBag(bag)) return true;
-            // A clean refusal can leave the parcel exactly where we released
-            // it, still disabled. Never reclaim a held, stowed or disputed bag.
-            if (FreeBag() && Available() && !courier.CurrentBag && courier.FindParcel(bag, viewId) == null &&
-                OnlineOrderPaperBagContainer.m_PaperBags?.Contains(bag) == true)
+            bool accepted = false;
+            try
             {
-                CheckContents();
-                bag.SetInteractable(true);
+                accepted = courier.ReceiveBag(bag);
+                return accepted;
             }
-            return false;
+            finally
+            {
+                // An exception can occur on either side of acceptance. Restore
+                // manual access only to the same free, uniquely sealed world bag.
+                if (!accepted && FreeBag() && CourierManager.HasInstance && EmployeeManager.HasInstance &&
+                    Ready() && !courier.IsDispatched && (native || bag.NetworkOrderPaperBag.photonView.ViewID == viewId) &&
+                    courier.FindParcel(bag, viewId) == null)
+                {
+                    VerifySealed(saved);
+                    bag.SetInteractable(true);
+                }
+            }
         });
         var parcel = courier.FindParcel(bag, viewId);
         if (!CanAct() || parcel?.Order?.ID != Ticket.Id ||

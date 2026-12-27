@@ -212,8 +212,9 @@ internal sealed partial class StreetSurvey
         int columns = checked(1 + 2 * (int)MathF.Ceiling(MathF.Abs(area.width) / side));
         int rows = checked(1 + 2 * (int)MathF.Ceiling(MathF.Abs(area.height) /
             (side + DeliverySurvey.AisleMm / 1000f)));
+        var prior = PriorGrid(width, area.width, area.height, out var markerGrid);
         var result = DeliverySurvey.Plan(count, width, columns, rows, Inspect, out int probes,
-            out int best, Accessible, PriorGrid(width));
+            out int best, Accessible, prior, RetryShifts(width, area.width, area.height, prior, markerGrid));
         if (result == null)
         {
             var limit = probes == DeliverySurvey.MaxCells ? " (survey budget reached)" : "";
@@ -225,11 +226,11 @@ internal sealed partial class StreetSurvey
 
     // Continue the most common existing grid before trying a new one. A
     // single box placed between two vacant rows can otherwise consume both.
-    private (int X, int Z) PriorGrid(int width)
+    private (int X, int Z) PriorGrid(int width, float spanX, float spanZ, out (int X, int Z) markerGrid)
     {
         var votes = new Dictionary<(int, int), int>();
-        (int, int) best = default;
-        int most = 1;
+        (int X, int Z) best = default;
+        int most = 0;
         foreach (var old in occupied)
         {
             var delta = old.Box.center - origin;
@@ -241,7 +242,77 @@ internal sealed partial class StreetSurvey
             most = count;
             best = phase;
         }
-        return best;
+        if (most > 0) return markerGrid = best;
+
+        // Choose the grid for a full lot even when the first order is one
+        // box. The delivery marker need not be at the centre of the lot.
+        var post = approachStart - origin;
+        var x = Phase(Math.Abs(spanX), width, post.x, new Vector3(1, 0, 0), out int markerX);
+        var z = Phase(Math.Abs(spanZ), width + DeliverySurvey.AisleMm, post.z, Vector3.forward, out int markerZ);
+        markerGrid = (markerX, markerZ);
+        return (x, z);
+
+        int Phase(float span, int step, float direction, Vector3 axis, out int phase)
+        {
+            int slots = 1 + (int)Math.Floor((span * 1000d - width) / step);
+            phase = slots > 0 && slots % 2 == 0 ? (direction > 0 ? -step : step) / 2 : 0;
+            if (slots <= 0) return 0;
+            float reach = (float)(((slots - 1d) * step + width) / 2000d);
+            bool Inside(float offset) => street.IsWithinRestockableArea(origin + axis * offset);
+            bool positive = Inside(reach), negative = Inside(-reach);
+            if (positive == negative || !Inside(0)) return phase;
+
+            // Locate the nearer edge through the game's world-space test.
+            // Keep the marker as the search origin and adjust only the
+            // phase. Inspect still checks every corner, floor and route.
+            int sign = positive ? -1 : 1;
+            float low = 0, high = reach;
+            for (int i = 0; i < 16 && high - low > .0005f; ++i)
+            {
+                float mid = (low + high) * .5f;
+                if (Inside(sign * mid)) low = mid;
+                else high = mid;
+            }
+            float shift = sign * ((low + high - span) * .5f);
+            if (!Inside(shift - reach) || !Inside(shift + reach)) return phase;
+            return (int)Math.IEEERemainder(Math.Round(shift * 1000d) + phase, step);
+        }
+    }
+
+    private (int X, int Z)[] RetryShifts(int width, float spanX, float spanZ,
+        (int X, int Z) prior, (int X, int Z) markerGrid)
+    {
+        var away = origin - approachStart;
+        // Keep the same grid and aisles. Try away from the post first,
+        // then either side and finally towards the post. Even an empty
+        // street may have a barrier through the middle of the first plan.
+        static int Shift(float direction, int step, float span)
+        {
+            double distanceMm = Math.Min(5000d, Math.Abs(span) * 1000d / 2);
+            return (direction < 0 ? -1 : 1) * (int)Math.Round(distanceMm / step) * step;
+        }
+        int dx = Shift(away.x, width, spanX);
+        int dz = Shift(away.z, width + DeliverySurvey.AisleMm, spanZ);
+        var shifts = new List<(int, int)>(5);
+        bool horizontal = MathF.Abs(away.x) > MathF.Abs(away.z);
+        // On a wide street the first clear strip can be well beyond the
+        // shop entrance. Start eleven columns away on the marker grid,
+        // independent of the near-edge correction for a full empty lot.
+        // With existing stock both centres keep its original aisles.
+        const int farColumns = 11;
+        if (horizontal && Math.Abs(spanX) * 1000d >= 2d * farColumns * width)
+            shifts.Add((Math.Sign(away.x) * farColumns * width + markerGrid.X - prior.X,
+                markerGrid.Z - prior.Z));
+        (int X, int Z) forward = horizontal ? (dx, 0) : (0, dz);
+        (int X, int Z) lateral = horizontal ? (0, dz) : (dx, 0);
+        if (forward != default) shifts.Add(forward);
+        if (lateral != default)
+        {
+            shifts.Add(lateral);
+            shifts.Add((-lateral.X, -lateral.Z));
+        }
+        if (forward != default) shifts.Add((-forward.X, -forward.Z));
+        return shifts.ToArray();
     }
 
     private Landing? Inspect(int x, int z)

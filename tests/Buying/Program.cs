@@ -27,6 +27,10 @@ Run("Host, route, conflicting stock, timeout, diagnostics and retry", Controller
 Run("Automatic native payment, reentry and partial delivery", ControllerTests.Payment);
 Run("Alternate label, other product, unreachable shop, recovery and one-box cap", ControllerTests.Alternatives);
 Run("Paid UID missing, carried by a clerk, overlapping lists, then real sale", ControllerTests.Carried);
+Run("Native and Photon checkpoint before and after transit gap, repeat load, review and sale", ControllerTests.TransitCheckpoint);
+Run("Restored paid UID, active and idle partial scans, delayed registration, zero budget and save", ControllerTests.BeforeFirstScan);
+Run("Idle observation throttling, empty shop and overlapping rack inventory", ControllerTests.IdleObservation);
+Run("Unreadable inventory at save, recovery and newer manual payment keep separate reviews", ControllerTests.TransitReviewIsolation);
 Run("Split manual shipment, reversed order, coalesced payments, PC and budget pauses, real sale", ControllerTests.SplitSupply);
 Run("Linked returned UIDs, unrelated same-product box, 4900/8000/12900/3612900 ms and sale", ControllerTests.SupplyBoundary);
 Run("Same 350-cent invoice for 1+2 and 3x1, unrelated UID 777 cannot unlock F2", ControllerTests.SamePrice);

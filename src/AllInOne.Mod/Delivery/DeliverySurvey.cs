@@ -17,7 +17,8 @@ internal static class DeliverySurvey
 
     public static Landing[]? Plan(int count, int sideMm, int columns, int rows,
         Func<int, int, Landing?> inspect, out int probes, out int best,
-        Func<Landing[], bool>? accessible = null, (int X, int Z) prior = default)
+        Func<Landing[], bool>? accessible = null, (int X, int Z) prior = default,
+        (int X, int Z)[]? retryShifts = null)
     {
         probes = best = 0;
         if (count <= 0 || sideMm <= 0 || sideMm > int.MaxValue / MaxCells - AisleMm ||
@@ -38,18 +39,30 @@ internal static class DeliverySurvey
             int dz = phase < 0 ? prior.Z :
                 (phase / 2) switch { 1 => stride / 2, 2 => stride / 4, 3 => -stride / 4, _ => 0 };
             if (phase >= 0 && (dx, dz) == prior) continue;
-            int found = 0;
-            foreach (var (x, z) in Outwards(columns, rows))
+            // Retry only the first full grid that seals a route. Each
+            // alternative starts from scratch under the original budget.
+            var shifts = retryShifts;
+            for (int attempt = 0; attempt <= (shifts?.Length ?? 0); ++attempt)
             {
-                if (probes == MaxCells) return null;
-                ++probes;
-                var point = inspect(Offset(x) * sideMm + dx, Offset(z) * stride + dz);
-                if (point == null) continue;
-                result[found++] = point.Value;
-                best = Math.Max(best, found);
-                if (found != count) continue;
+                var shift = attempt == 0 ? default : shifts![attempt - 1];
+                int found = 0;
+                foreach (var (x, z) in Outwards(columns, rows))
+                {
+                    if (probes == MaxCells) return null;
+                    ++probes;
+                    var point = inspect(Offset(x) * sideMm + dx + shift.X, Offset(z) * stride + dz + shift.Z);
+                    if (point == null) continue;
+                    result[found++] = point.Value;
+                    best = Math.Max(best, found);
+                    if (found == count) break;
+                }
+                if (found < count)
+                {
+                    if (attempt == 0) break;
+                    continue;
+                }
                 if (accessible == null || accessible(result)) return result;
-                break;
+                retryShifts = null;
             }
         }
         return null;

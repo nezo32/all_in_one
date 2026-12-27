@@ -161,6 +161,7 @@ namespace AllInOne.Mod.Buying
             Supply = new SupplyWatch(roster, canAct);
             Trace.Record("buyer created");
         }
+        public void FlushSignals() => Supply.Flush();
         public void Update(SessionSnapshot state)
         {
             Trace.Record($"buyer:{state.DailyBudget}");

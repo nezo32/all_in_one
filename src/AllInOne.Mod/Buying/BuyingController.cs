@@ -32,13 +32,14 @@ internal sealed class BuyingController : IDisposable
     private long observedSupply;
     private int target;
     private Computer? linkedComputer;
-    private long nextAction, timeout, nextDiagnostic;
-    private bool disposed, updating;
+    private long nextAction, timeout, nextDiagnostic, nextObservation;
+    private bool disposed, updating, stockRead;
     private string status = "";
     private const string Unconfirmed = "Сверьте оплату и доставку";
     private const string Delivered = "Заказ оплачен и доставлен";
     private const string SplitDelivery = "Партия оплачена, далее новый сбор";
     private const string AwaitDelivery = "Сверьте оплаченную поставку";
+    private const string CheckTransit = "Сверьте ящики в пути";
     private const string Registering = "Ждёт остальные ящики поставки";
 
     public BuyingController(EmployeeRoster roster, Func<EmployeeRole, Vector3, bool> moveTo,
@@ -53,15 +54,13 @@ internal sealed class BuyingController : IDisposable
         this.canAct = canAct;
         this.activity = activity;
         watch = new SupplyWatch(roster, () => !disposed && Host);
-        Supply = new ManualSupply(watch, deliveries, () =>
-        {
-            if (StockBlocked() != null) throw new InvalidOperationException("Stock sources unavailable.");
-            return ReadBoxes(null, out _, out _);
-        });
+        Supply = new ManualSupply(watch, deliveries, () => ReadBoxes(null, out _, out _));
     }
 
     private bool Host => (canAct?.Invoke() ?? true) && PhotonAuthority.IsLocalMaster &&
         session == PhotonAuthority.Current;
+
+    public void FlushSignals() => Supply.FlushSignals();
 
     public void Update(SessionSnapshot snapshot) => Tick(snapshot, Environment.TickCount64);
 
@@ -69,6 +68,8 @@ internal sealed class BuyingController : IDisposable
     {
         if (disposed || updating) return;
         updating = true;
+        stockRead = false;
+        bool observe = false;
         string failure = "Ошибка проверки рынка";
         try
         {
@@ -77,6 +78,7 @@ internal sealed class BuyingController : IDisposable
                 Finish(now, "");
                 return;
             }
+            observe = now >= nextObservation;
             try { Supply.Update(now); }
             catch (Exception) { Supply.Invalidate(); }
             if (watch.Version != observedSupply)
@@ -89,10 +91,10 @@ internal sealed class BuyingController : IDisposable
             if (purchases.Uncertain) { Finish(now, Unconfirmed); return; }
             if (watch.Review != 0 || !watch.Current || Supply.Busy)
             {
-                Finish(now, Supply.Registering ? Registering : AwaitDelivery);
+                Finish(now, Supply.Registering ? Registering : Supply.CheckingTransit ? CheckTransit : AwaitDelivery);
                 return;
             }
-            if (status is AwaitDelivery or Registering)
+            if (status is AwaitDelivery or Registering || (status == CheckTransit && !deliveries.HasMissing))
             {
                 Show("");
                 nextAction = now;
@@ -151,7 +153,18 @@ internal sealed class BuyingController : IDisposable
         {
             Finish(now, purchases.Uncertain ? Unconfirmed : failure, error);
         }
-        finally { updating = false; }
+        finally
+        {
+            // A restored box may leave the street before the PC, budget or
+            // buyer is available. Reuse a normal scan whenever one ran.
+            if (observe && !stockRead && !disposed && !Supply.Busy)
+            {
+                try { ReadBoxes(null, out _, out _, observeOnly: true); }
+                catch (Exception) { /* The next scan or checkpoint still requires a complete read. */ }
+            }
+            if (stockRead) nextObservation = now + 500;
+            updating = false;
+        }
     }
 
     private string? MarketBlocked(out MarketShoppingCart cart, out Computer pc)
@@ -257,7 +270,7 @@ internal sealed class BuyingController : IDisposable
             var stock = boxes.Product(id, entry.Value.Count, pack, price,
                 DisplayManager.Instance.GetDisplayedProductCount(id));
             if (stock.Total >= stock.Target) continue;
-            if (deliveries.Missing(id)) { result = "Сверьте ящики в пути"; continue; }
+            if (deliveries.Missing(id)) { result = CheckTransit; continue; }
             products.Add(stock);
         }
         if (products.Count == 0) return result;
@@ -358,53 +371,98 @@ internal sealed class BuyingController : IDisposable
         }
     }
 
-    private static BoxInventory ReadBoxes(Dictionary<int, (int Count, List<RackSlot> Points)>? capacities,
-        out int street, out bool invalidCapacity)
+    private BoxInventory ReadBoxes(Dictionary<int, (int Count, List<RackSlot> Points)>? capacities,
+        out int street, out bool invalidCapacity, bool observeOnly = false)
     {
-        invalidCapacity = false;
+        stockRead = true;
         var result = new BoxInventory();
-        var inventory = InventoryManager.Instance;
-        var racks = RackManager.Instance.m_Racks;
-        // A rack or a slot can appear in more than one list entry. Different
-        // slots can share an approach, so count native instances per scan.
-        var seenSlots = new HashSet<int>();
-        for (int r = 0; r < racks.Count; ++r)
+        Exception? failure = null;
+        // IL2CPP can fail while fetching a list or any of its entries. Continue
+        // at the next independent entry, but never price an incomplete scan.
+        void Source(Action read)
         {
-            var slots = racks[r].RackSlots;
-            for (int s = 0; s < slots.Count; ++s)
+            try { read(); }
+            catch (Exception error) { failure ??= error; }
+        }
+        void Entries(int count, Action<int> read)
+        {
+            for (int i = 0; i < count; ++i)
             {
-                var slot = slots[s];
-                if (!slot) throw new InvalidOperationException("Missing rack slot.");
-                if (!seenSlots.Add(slot.GetInstanceID())) continue;
-                var data = slot.Data;
-                var stored = data.RackedBoxDatas;
-                for (int b = 0; b < stored.Count; ++b) result.Observe(stored[b], StockArea.Warehouse);
-                if (capacities == null || !slot.HasLabel || data.ProductID < 0) continue;
-                int id = data.ProductID;
-                int capacity = inventory.GetSlotBoxCapacity(slot, id);
-                if (capacity <= 0) { invalidCapacity = true; continue; }
-                if (!capacities.TryGetValue(id, out var prior)) prior = (0, new List<RackSlot>());
-                prior.Points.Add(slot);
-                capacities[id] = (checked(prior.Count + capacity), prior.Points);
+                try { read(i); }
+                catch (Exception error) { failure ??= error; }
             }
         }
-        var unloading = StorageStreet.Instance.GetAllBoxesFromStreet();
-        street = unloading.Count;
-        for (int i = 0; i < street; ++i) result.Observe(unloading[i].Data, StockArea.Unloading);
+
+        int streetCount = 0;
+        Source(() =>
+        {
+            if (!StorageStreet.HasInstance) throw new InvalidOperationException("Street unavailable.");
+            var unloading = StorageStreet.Instance.GetAllBoxesFromStreet();
+            streetCount = unloading.Count;
+            Entries(streetCount, i => result.Observe(unloading[i].Data, StockArea.Unloading));
+        });
+        street = streetCount;
         // Loose boxes, including those being carried away by staff, still
         // belong to the store even after leaving the unloading zone.
-        var loose = inventory.Boxes;
-        for (int i = 0; i < loose.Count; ++i) result.Observe(loose[i], StockArea.Transit);
-        var carriers = EmployeeManager.Instance.m_ActiveRestockers;
-        if (carriers == null) return result;
-        for (int i = 0; i < carriers.Count; ++i)
+        Source(() =>
         {
-            var clerk = carriers[i];
-            if (!clerk || !clerk.CarryingBox) continue;
-            var box = clerk.CurrentBox;
-            if (!box) throw new InvalidOperationException("Missing carried box.");
-            result.Observe(box.Data, StockArea.Transit);
+            if (!InventoryManager.HasInstance) throw new InvalidOperationException("Inventory unavailable.");
+            var loose = InventoryManager.Instance.Boxes;
+            Entries(loose.Count, i => result.Observe(loose[i], StockArea.Transit));
+        });
+        Source(() =>
+        {
+            if (!EmployeeManager.HasInstance) throw new InvalidOperationException("Restockers unavailable.");
+            var carriers = EmployeeManager.Instance.m_ActiveRestockers;
+            if (carriers == null) return;
+            Entries(carriers.Count, i =>
+            {
+                var clerk = carriers[i];
+                if (!clerk || !clerk.CarryingBox) return;
+                var box = clerk.CurrentBox;
+                if (!box) throw new InvalidOperationException("Missing carried box.");
+                result.Observe(box.Data, StockArea.Transit, carried: true);
+            });
+        });
+
+        bool invalid = false;
+        void ReadRacks()
+        {
+            if (!RackManager.HasInstance) throw new InvalidOperationException("Racks unavailable.");
+            var inventory = capacities == null ? null : InventoryManager.Instance;
+            var racks = RackManager.Instance.m_Racks;
+            // A rack or slot can be listed twice. Count native instances per scan.
+            var seenSlots = new HashSet<int>();
+            Entries(racks.Count, r =>
+            {
+                var slots = racks[r].RackSlots;
+                Entries(slots.Count, s =>
+                {
+                    var slot = slots[s];
+                    if (!slot) throw new InvalidOperationException("Missing rack slot.");
+                    if (!seenSlots.Add(slot.GetInstanceID())) return;
+                    var data = slot.Data;
+                    var stored = data.RackedBoxDatas;
+                    Entries(stored.Count, b => result.Observe(stored[b], StockArea.Warehouse));
+                    if (capacities == null || !slot.HasLabel || data.ProductID < 0) return;
+                    int id = data.ProductID;
+                    int capacity = inventory!.GetSlotBoxCapacity(slot, id);
+                    if (capacity <= 0) { invalid = true; return; }
+                    if (!capacities.TryGetValue(id, out var prior)) prior = (0, new List<RackSlot>());
+                    prior.Points.Add(slot);
+                    capacities[id] = (checked(prior.Count + capacity), prior.Points);
+                });
+            });
         }
+        if (!observeOnly || !result.Empty || deliveries.HasPending) Source(ReadRacks);
+        invalidCapacity = invalid;
+        if (failure != null)
+        {
+            if (!deliveries.Remember(result) && (watch.Review == 0 || Supply.CheckingTransit))
+                watch.Change(); // No unique product for a new UID across independent sources.
+            if (!observeOnly) throw new InvalidOperationException("Incomplete box inventory.", failure);
+        }
+        else if (observeOnly) deliveries.Confirm(result);
         return result;
     }
 

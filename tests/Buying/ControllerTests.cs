@@ -382,6 +382,341 @@ internal sealed class ControllerTests : IDisposable
         Check(Orders.Count == 2 && Money.Charges == 2 && test.roster.Ledger.Spent == 300);
     }
 
+    public static void TransitCheckpoint()
+    {
+        foreach (bool native in new[] { false, true })
+        foreach (bool afterTick in new[] { false, true })
+        foreach (bool reload in new[] { false, true })
+        foreach (bool missing in new[] { true, false })
+            TransitCheckpoint(native, afterTick, reload, missing);
+    }
+
+    public static void BeforeFirstScan()
+    {
+        foreach (bool native in new[] { false, true })
+        foreach (string gate in new[] { "pc", "budget", "save", "unavailable", "delayed", "unknown", "rack",
+                     "active rack", "unreadable box", "delayed inventory", "conflicting count", "conflicting UID",
+                     "street prefix", "street only", "inventory prefix", "conflict prefix", "carrier prefix",
+                     "unreadable street", "empty prefix", "idle prefix", "street conflict", "save prefix",
+                     "cross conflict", "street corroborated", "carrier corroborated",
+                     "reused UID", "false empty", "partial rack" })
+        {
+            using var test = new ControllerTests(() =>
+            {
+                PhotonNetwork.InRoom = !native;
+                PhotonAuthority.NativeGeneration = native ? () => 1 : null;
+            });
+            Slots.RemoveAt(1);
+            test.Tick(0, "Проверяет запасы");
+            test.Tick(900, "Заказ оплачен и доставлен");
+            var first = StorageStreet.Instance.Street.Single();
+            Check(first.Data.UID == 100 && first.Data.ProductCount == 10);
+            var saved = new ShopState();
+            test.controller.Supply.Flush();
+            new SessionHost(test.roster, (_, _) => false).Capture(saved);
+            Check(!saved.SupplyPending && saved.Spent == 150);
+            saved.DailyBudget = gate == "budget" ? 0 : 1000;
+            test.controller.Dispose();
+            if (native) PhotonAuthority.NativeGeneration = () => 2;
+            else PhotonNetwork.CurrentRoom = new(2);
+            var host = SessionHost.Restore(saved, (_, _) => false);
+            string status = "";
+            using var buyer = new BuyingController(host.Roster, (_, _) => true, (_, _) => { }, _ => { }, _ => { },
+                activity: value => status = value);
+            DeliveryManager.Instance.Observer = buyer.Supply;
+            void Tick(long now) => buyer.Tick(host.Snapshot(), now);
+            void Apply(SessionAction action, long value)
+            {
+                var state = host.Snapshot();
+                Check(host.Apply(1, new(state.SessionId, state.Version, Guid.NewGuid(), action, value))
+                    == CommandResult.Applied);
+            }
+            void Save(bool pending)
+            {
+                buyer.Supply.Flush();
+                host.Capture(saved);
+                Check(saved.SupplyPending == pending && saved.Spent == 150 && saved.Day == 1 &&
+                    !saved.Uncertain && saved.Placed.Count == 1 && saved.Invoices.Count == 1, gate);
+            }
+            try
+            {
+                if (gate is "delayed" or "unknown") StorageStreet.Instance.Street.Clear();
+                if (gate == "delayed") InventoryManager.Instance.Boxes.Clear();
+                if (gate is "pc" or "budget" or "delayed" or "rack" or "idle prefix")
+                {
+                    Cart.m_computerRef.IsOccupied = gate != "budget";
+                    if (gate == "rack") Slots.Add(null!); // Slot not loaded yet.
+                    if (gate == "idle prefix") StorageStreet.Instance.Street.Insert(0, null!);
+                    Tick(4900);
+                    if (gate == "rack") Slots.RemoveAt(1);
+                    Check(status == (gate == "budget" ? "Задайте дневной бюджет" : "Ждёт свободный компьютер"));
+                    if (gate == "delayed")
+                    {
+                        InventoryManager.Instance.Boxes.Add(first.Data);
+                        Tick(5500); // Still waiting for the next market check.
+                    }
+                    Cart.m_computerRef.IsOccupied = false;
+                    if (gate == "budget") Apply(SessionAction.SetDailyBudget, 1000);
+                }
+                else if (gate is "save" or "unavailable" or "unknown" or "save prefix")
+                {
+                    if (gate == "save prefix") StorageStreet.Instance.Street.Insert(0, null!);
+                    InventoryManager.HasInstance = gate is "save" or "save prefix";
+                    Save(gate != "save"); // No Tick in the new shop yet.
+                    InventoryManager.HasInstance = true;
+                }
+                else
+                {
+                    // A bad entry before or after the paid box must not lose its UID,
+                    // even when only one source has registered the delivery so far.
+                    var loose = InventoryManager.Instance.Boxes;
+                    var street = StorageStreet.Instance.Street;
+                    if (gate is "delayed inventory" or "street only" or "carrier prefix") loose.Clear();
+                    if (gate is "active rack" or "delayed inventory") Slots.Add(null!);
+                    if (gate == "unreadable box") loose.Add(null!);
+                    if (gate == "conflicting count") loose.Add(new(first.Data.UID, 1, 9));
+                    if (gate == "conflicting UID") loose.AddRange([new(777, 1, 10), new(777, 2, 10)]);
+                    if (gate is "street prefix" or "street only") street.Insert(0, null!);
+                    if (gate == "street conflict") street.InsertRange(0, [new(new(777, 2, 10)), new(new(777, 1, 10))]);
+                    if (gate == "cross conflict")
+                    {
+                        street[0] = new(new(first.Data.UID, 2, 10));
+                    }
+                    if (gate == "street corroborated")
+                    {
+                        street.Insert(0, new(new(first.Data.UID, 2, 10)));
+                        street.Add(new(new(first.Data.UID, 2, 10)));
+                    }
+                    if (gate == "carrier corroborated")
+                    {
+                        street.Clear();
+                        loose.Insert(0, new(first.Data.UID, 2, 10));
+                        EmployeeManager.Instance.m_ActiveRestockers.Add(new() { CarryingBox = true, CurrentBox = first });
+                    }
+                    if (gate is "reused UID" or "false empty" or "partial rack")
+                    {
+                        Save(false); // This controller knows the paid box before the faulty scan.
+                        street.Clear();
+                        loose.Clear();
+                        if (gate == "reused UID") loose.Add(new(first.Data.UID, 2, 0));
+                        if (gate == "false empty") loose.AddRange([new(first.Data.UID, 1, 0), first.Data]);
+                        if (gate == "partial rack") Slots[0].Data.RackedBoxDatas.AddRange([first.Data, null!]);
+                    }
+                    if (gate is "inventory prefix" or "conflict prefix" or "carrier prefix" or "empty prefix")
+                        street.Clear();
+                    if (gate == "inventory prefix") loose.Insert(0, null!);
+                    if (gate == "conflict prefix")
+                        loose.InsertRange(0, [new(777, 1, 10), new(777, 2, 10), new(777, 1, 10)]);
+                    if (gate == "empty prefix") loose.Insert(0, new(first.Data.UID, 1, 0));
+                    if (gate == "carrier prefix")
+                        EmployeeManager.Instance.m_ActiveRestockers.AddRange([
+                            new() { CarryingBox = true }, new() { CarryingBox = true, CurrentBox = first }]);
+                    if (gate == "unreadable street") StorageStreet.Instance.Unreadable = true;
+                    Tick(4900);
+                    Check(status == "Ошибка проверки запасов", gate);
+                    StorageStreet.Instance.Unreadable = false;
+                    EmployeeManager.Instance.m_ActiveRestockers.Clear();
+                    Slots[0].Data.RackedBoxDatas.Clear();
+                    if (gate is "active rack" or "delayed inventory") Slots.RemoveAt(1);
+                }
+                StorageStreet.Instance.Street.Clear();
+                InventoryManager.Instance.Boxes.Clear();
+                Tick(8900);
+                Tick(9800);
+                Check(Orders.Count == 1 && Money.Charges == 1 && Money.Money == 98.5f &&
+                    host.Roster.Ledger.Spent == 150, gate);
+                bool manual = gate is "unknown" or "cross conflict";
+                Check(status == (manual ? Review : "Сверьте ящики в пути"), gate);
+                Save(true);
+                var clerk = new Clerk { CarryingBox = true, CurrentBox = first };
+                if (gate == "delayed inventory") InventoryManager.Instance.Boxes.Add(first.Data);
+                else EmployeeManager.Instance.m_ActiveRestockers.Add(clerk);
+                if (manual)
+                {
+                    Tick(13000);
+                    Check(status == Review);
+                    Apply(SessionAction.ConfirmSupply, host.Roster.SupplyReview);
+                }
+                Tick(13800);
+                Check(status == "Запаса достаточно" && first.Data.ProductCount == 10 &&
+                    Orders.Count == 1 && Money.Charges == 1 && Money.Money == 98.5f, gate);
+                Save(false);
+                clerk.CarryingBox = false;
+                InventoryManager.Instance.Boxes.Clear();
+                first.Data.ProductCount = 0;
+                DisplayManager.Instance.Displayed[1] = 9;
+                Tick(17800);
+                Tick(18700);
+                Check(Orders.Count == 2 && Money.Charges == 2 && Money.Money == 97 &&
+                    host.Roster.Ledger.Spent == 300, gate);
+            }
+            finally
+            {
+                InventoryManager.HasInstance = true;
+                PhotonNetwork.InRoom = true;
+                PhotonAuthority.NativeGeneration = null;
+            }
+        }
+    }
+
+    public static void IdleObservation()
+    {
+        using var test = new ControllerTests();
+        RackManager.Instance.m_Racks.Clear();
+        Cart.m_computerRef.IsOccupied = true;
+        for (int ms = 0; ms < 500; ++ms) test.Tick(ms, "Ждёт свободный компьютер");
+        Check(StorageStreet.Instance.Reads == 1);
+        test.controller.Supply.Flush();
+        Check(test.roster.SupplyReview == 0 && StorageStreet.Instance.Reads == 2);
+        RackManager.Instance.m_Racks.Add(new());
+        Slots.RemoveAt(1);
+        var box = new BoxData(321, 1, 10);
+        Slots[0].Data.RackedBoxDatas.Add(box);
+        InventoryManager.Instance.Boxes.Add(box);
+        test.Tick(600, "Ждёт свободный компьютер");
+        InventoryManager.Instance.Boxes.Clear();
+        Slots[0].Data.RackedBoxDatas.Clear();
+        test.controller.Supply.Flush();
+        Check(test.roster.SupplyReview == 0);
+        Cart.m_computerRef.IsOccupied = false;
+        test.Tick(4000, "Проверяет запасы");
+        test.Tick(4900, "Заказ оплачен и доставлен");
+        Check(Orders.Count == 1 && Money.Charges == 1);
+    }
+
+    public static void TransitReviewIsolation()
+    {
+        foreach (bool payment in new[] { false, true })
+        {
+            using var test = new ControllerTests();
+            Slots.RemoveAt(1);
+            test.Tick(0, "Проверяет запасы");
+            test.Tick(900, "Заказ оплачен и доставлен");
+            InventoryManager.HasInstance = false;
+            try
+            {
+                test.controller.FlushSignals();
+                Check(test.roster.SupplyReview == 0);
+                test.controller.Supply.Flush();
+                long token = test.roster.SupplyReview;
+                Check(token > 0);
+                test.Tick(1000, "Сверьте ящики в пути");
+                test.controller.Supply.Flush();
+                Check(test.roster.SupplyReview == token);
+                if (payment)
+                {
+                    Pay(1.5f);
+                    Check(test.roster.SupplyReview > token && !test.roster.TryCompleteSupply(token));
+                }
+            }
+            finally { InventoryManager.HasInstance = true; }
+            test.Tick(4900, payment ? Review : "Запаса достаточно");
+            test.controller.Supply.Flush();
+            Check((test.roster.SupplyReview > 0) == payment && Orders.Count == 1 &&
+                Money.Charges == (payment ? 2 : 1) && test.roster.Ledger.Spent == 150);
+        }
+    }
+
+    private static void TransitCheckpoint(bool native, bool afterTick, bool reload, bool missing)
+    {
+        using var test = new ControllerTests();
+        test.controller.Dispose();
+        Slots.RemoveAt(1);
+        long generation = 1;
+        PhotonAuthority.NativeGeneration = native ? () => generation : null;
+        PhotonNetwork.InRoom = !native;
+        var host = SessionHost.Restore(new ShopState
+        {
+            DailyBudget = 300, MinimumBalance = 9700, Roster = new RosterSnapshot(true, false, null, null)
+        }, (_, _) => false);
+        string status = "";
+        BuyingController Start()
+        {
+            var buyer = new BuyingController(host.Roster, (_, _) => true, (_, _) => { }, _ => { }, _ => { },
+                activity: s => status = s);
+            DeliveryManager.Instance.Observer = buyer.Supply;
+            return buyer;
+        }
+        var controller = Start();
+        void Tick(long now) => controller.Tick(host.Snapshot(), now);
+        ShopState Save()
+        {
+            controller.Supply.Flush();
+            var saved = new ShopState();
+            host.Capture(saved);
+            Check(!saved.Uncertain && saved.Day == 1 && saved.Spent == 150 &&
+                saved.Placed.Count == 1 && saved.Invoices.Count == 1);
+            return saved;
+        }
+        void Restore(ShopState saved)
+        {
+            controller.Dispose();
+            ++generation;
+            if (!native) PhotonNetwork.CurrentRoom = new((IntPtr)generation);
+            host = SessionHost.Restore(saved, (_, _) => false);
+            controller = Start();
+        }
+        try
+        {
+            Tick(0);
+            Tick(900);
+            Check(Money.Charges == 1 && Money.Money == 98.5f);
+            var first = StorageStreet.Instance.Street.Single();
+            Check(first.Data.UID == 100 && first.Data.ProductCount == 10);
+            StorageStreet.Instance.Street.Clear();
+            if (missing) InventoryManager.Instance.Boxes.Clear();
+            if (afterTick)
+            {
+                Tick(4900);
+                Check(status == (missing ? "Сверьте ящики в пути" : "Запаса достаточно"));
+            }
+            var saved = Save();
+            Check(saved.SupplyPending == missing);
+            if (reload) Restore(saved);
+            Tick(8900);
+            Tick(9800);
+            Tick(3600000);
+            Check(status == (missing ? reload ? Review : "Сверьте ящики в пути" : "Запаса достаточно"));
+            Check(Money.Charges == 1 && Money.Money == 98.5f && Orders.Count == 1);
+            if (reload && missing)
+            {
+                var again = Save();
+                Check(again.SupplyPending && again.SupplyRevision == saved.SupplyRevision);
+                Restore(again);
+                Tick(3600900);
+                Check(status == Review);
+            }
+            var clerk = new Clerk { CarryingBox = true, CurrentBox = first };
+            EmployeeManager.Instance.m_ActiveRestockers.Add(clerk);
+            if (missing && reload)
+            {
+                Tick(3604000);
+                var snapshot = host.Snapshot();
+                Check(snapshot.SupplyReview > 0 && status == Review);
+                Check(host.Apply(1, new(snapshot.SessionId, snapshot.Version, Guid.NewGuid(),
+                    SessionAction.ConfirmSupply, snapshot.SupplyReview)) == CommandResult.Applied);
+            }
+            Tick(3608000);
+            Check(status == "Запаса достаточно" && !Save().SupplyPending);
+            Check(Orders.Count == 1 && Money.Charges == 1 && Money.Money == 98.5f);
+            clerk.CarryingBox = false;
+            first.Data.ProductCount = 0;
+            InventoryManager.Instance.Boxes.Clear();
+            DisplayManager.Instance.Displayed[1] = 9;
+            Tick(3612000);
+            Tick(3612900);
+            Tick(3616900);
+            Check(Orders.Count == 2 && Money.Charges == 2 && Money.Money == 97 &&
+                host.Roster.Ledger.Spent == 300 && StorageStreet.Instance.Street.Single().Data.ProductCount == 10);
+        }
+        finally
+        {
+            controller.Dispose();
+            PhotonNetwork.InRoom = true;
+            PhotonAuthority.NativeGeneration = null;
+        }
+    }
+
     private const string Review = "Сверьте оплаченную поставку";
     private const string Waiting = "Ждёт остальные ящики поставки";
 

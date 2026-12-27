@@ -5,7 +5,7 @@ using System.Security.Cryptography;
 
 namespace AllInOne.Setup
 {
-    // Change process/game pins and inject failures only in disposable copies of the RC4 scripts.
+    // Change process/game pins and inject failures only in disposable copies of the RC5 scripts.
     internal static class Payload
     {
         internal static string[] Archives;
@@ -174,7 +174,7 @@ namespace AllInOne.Setup
                 Directory.CreateDirectory(Path.Combine(Game, plugins));
                 foreach (string dll in Directory.GetFiles(Path.Combine(old, plugins), "*.dll"))
                     File.Copy(dll, Path.Combine(Game, plugins, Path.GetFileName(dll)));
-                Check(Installer.Inspect(Game) == "update", "RC3 recognized");
+                Check(Installer.Inspect(Game) == "update", "RC4 recognized");
                 IncompleteLoader("update");
                 string mod = Path.Combine(Game, plugins, "AllInOne.Mod.dll");
                 string core = Path.Combine(Game, plugins, "AllInOne.Core.dll");
@@ -196,13 +196,13 @@ namespace AllInOne.Setup
                     "pair changed after Inspect refused under lock");
                 File.Copy(oldMod, mod, true);
                 Console.WriteLine(session.Run("update", Console.WriteLine));
-                Check(Installer.Inspect(Game) == "installed", "RC4 after update");
+                Check(Installer.Inspect(Game) == "installed", "RC5 after update");
                 string previous = File.ReadAllText(receipt);
                 File.Copy(oldMod, mod, true);
                 Check(Installer.Inspect(Game) == "conflict" && session.CanRollback(), "interrupted rollback of one DLL");
                 Console.WriteLine(new Installer.Session(Game, root).Run("rollback", Console.WriteLine));
                 Check(Installer.Inspect(Game) == "update" && Hash(mod) == Hash(oldMod) && Hash(core) == Hash(oldCore),
-                    "RC3 after rollback");
+                    "RC4 after rollback");
 
                 // A previous receipt may survive if the original pair was restored outside this setup.
                 File.WriteAllText(receipt, previous);

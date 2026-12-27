@@ -88,6 +88,12 @@ internal class NetworkOnlineOrderInteraction : Native
 }
 
 internal class DayCycleManager : Singleton<DayCycleManager> { public bool EndOfDay => false; }
+internal class SaveInfo { public bool IsCorrupt { get; set; } public int SlotIndex { get; set; } }
+internal class SaveManager : Singleton<SaveManager>
+{
+    public bool IsSaveFileLoaded { get; set; } = true;
+    public SaveInfo m_SlotInfo { get; set; } = new();
+}
 internal record OrderData(int ProductID, int ProductCount);
 internal class OrderListData(int id, params OrderData[] lines)
 {
@@ -95,8 +101,8 @@ internal class OrderListData(int id, params OrderData[] lines)
     private static int nextPointer;
     public IntPtr Pointer { get; } = new(++nextPointer);
     public int ID => id;
-    public int OrderDay => 1;
-    public float OrderTime => 1;
+    public int OrderDay { get; init; } = 1;
+    public float OrderTime { get; init; } = 1;
     public bool IsRead { get; set; }
     public bool IsExpired { get; set; }
     public bool IsAttachedToBag { get; set; }
@@ -119,7 +125,7 @@ internal class OrderManager : Singleton<OrderManager>
 internal class View
 {
     public bool IsMine { get; set; } = true;
-    public int ViewID => 1;
+    public int ViewID { get; set; } = 1;
     public List<int> PublishedOrders { get; } = [];
     public int LastPublishedOrder => PublishedOrders.LastOrDefault(-1);
     public void RPC(string name, Photon.Pun.RpcTarget target, params object[] data) =>

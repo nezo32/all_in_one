@@ -144,6 +144,154 @@ static class HostTests
         controller.Observer = null;
         Console.WriteLine("PASS host-only checkout, returned UID independent of placement, mismatch and failed calls");
 
+        void Extend(int count)
+        {
+            street.Stock[0].Data.ProductCount = 3;
+            var saved = street.Stock.Select(b => (b.Bounds, b.Data.UID, b.Data.ProductCount)).ToArray();
+            Receive(count);
+            Check(saved.SequenceEqual(street.Stock.Take(saved.Length).Select(b =>
+                    (b.Bounds, b.Data.UID, b.Data.ProductCount))) &&
+                street.Stock.Select(b => b.Data.UID).Distinct().Count() == saved.Length + count,
+                "extension changed old stock or lost fresh boxes");
+        }
+        street.m_RestockableArea = (10, 6);
+        foreach (int first in new[] { 1, 2, 10, 49 })
+        {
+            EmptyStreet();
+            Receive(first);
+            Extend(52 - first);
+        }
+        Console.WriteLine("PASS 10x6 full rows after 1+51, 2+50, 10+42 and 49+3 with unchanged marker");
+
+        var marker = DeliveryManager.Instance.m_DeliveryPosition;
+        foreach (float z in new[] { .4f, .1f, .2f, .25f, .3f, .5f, .6f, .7f, .808f, -.808f, .9f, 1f })
+        foreach (int first in new[] { 1, 2, 10, 49, 50 })
+        {
+            EmptyStreet();
+            marker.position = new Vector3(0, 0, z);
+            Receive(first);
+            Extend(52 - first);
+        }
+        street.Center = new Vector3(12, 0, -7);
+        foreach (int first in new[] { 1, 2, 10, 49 })
+        {
+            EmptyStreet();
+            marker.position = street.Center + new Vector3(-.35f, 0, .808f);
+            Receive(first);
+            marker.position = street.Center;
+            Extend(52 - first);
+        }
+        street.Center = marker.position = default;
+        Console.WriteLine("PASS 10x6 partial loads retain all 52 places across marker shifts and a translated lot");
+
+        street.m_RestockableArea = (20, 20);
+        EmptyStreet();
+        // The stale mesh says both sides are reachable. Only a search
+        // shifted left keeps the entire batch on the side with the post.
+        var divider = new Bounds(new Vector3(2, 1, 0), new Vector3(.2f, 2, 100));
+        Physics.Blocked = b => divider.Intersects(b);
+        Receive(51);
+        Check(street.Stock.All(b => b.Bounds.max.x < divider.min.x) &&
+            street.Stock.Any(b => b.Bounds.min.x < -5), "failed to relocate an inaccessible empty-lot layout");
+        Physics.Blocked = _ => false;
+        Console.WriteLine("PASS empty-lot survey shifts 51 away from a physical divider");
+
+        foreach (var (first, next) in new[] { (49, 80), (50, 100) })
+        {
+            EmptyStreet();
+            Receive(first);
+            Extend(next);
+
+            // A saved centered grid from before the half-row adjustment.
+            EmptyStreet();
+            void Restore(int col, int row)
+            {
+                var point = new Vector3(col * .717f, .22f, row * 1.617f);
+                var saved = new BoxData { UID = uid++, Transform = new(point, Quaternion.identity) };
+                street.Stock.Add(new Box { Data = saved, Bounds = new(point, prefab.LocalBounds.size) });
+                InventoryManager.Instance.Boxes.Add(saved);
+            }
+            for (int col = -3; col <= 3; ++col)
+            for (int row = -3; row <= 3; ++row)
+                Restore(col, row);
+            if (first == 50) Restore(4, 0);
+            Extend(next);
+        }
+        Console.WriteLine("PASS 20x20 accessible extensions 49+80 and 50+100 with old stock intact");
+
+        EmptyStreet();
+        Receive(17);
+        bool interrupted = Open(51);
+        for (int i = 0; i < 20; ++i) Spawn(true);
+        Spawn(false, known: street.Stock.Last().Data.UID);
+        for (int i = 0; i < 30; ++i) Spawn(false);
+        end(interrupted);
+        Check(log.Single().Contains("Unrecognized") && street.Stock.Count == 37, "replayed partial order");
+        interrupted = Open(51);
+        for (int i = 0; i < 25; ++i) Spawn(true);
+        PhotonNetwork.MasterClient = new(2);
+        PhotonNetwork.IsMasterClient = false;
+        for (int i = 0; i < 26; ++i) Spawn(false);
+        end(interrupted);
+        Check(log.Single().Contains("authority") && street.Stock.Count == 62, "stale partial order");
+        controller.Update();
+        Check(!Open(51), "client started a plan");
+        ++PhotonNetwork.CurrentRoom!.Pointer;
+        PhotonNetwork.MasterClient = new(1);
+        PhotonNetwork.IsMasterClient = true;
+        Check(!Open(51), "stale session after reconnect");
+        controller.Update();
+        Extend(51);
+        Console.WriteLine("PASS 62+51 after replay, master change and rejoin");
+
+        EmptyStreet();
+        street.m_RestockableArea = (10, 6);
+        var gate = new Bounds(new Vector3(0, 1, 6), new Vector3(4, 2, .2f));
+        var surround = new[] {
+            new Bounds(new Vector3(0, 1, 10), new Vector3(4, 2, .2f)),
+            new Bounds(new Vector3(-2, 1, 8), new Vector3(.2f, 2, 4)),
+            new Bounds(new Vector3(2, 1, 8), new Vector3(.2f, 2, 4))
+        };
+        void RejectBlockedPost()
+        {
+            bool closed = Open(51);
+            for (int i = 0; i < 51; ++i) Spawn(false);
+            end(closed);
+            Check(log.Single().Contains("cutOff=") && !log.Single().Contains("cutOff=0") &&
+                street.Stock.Count == 0, "walked through a wall on a stale NavMesh");
+        }
+        var wall = new Bounds(gate.center, new Vector3(50, 2, .2f));
+        Physics.Blocked = b => wall.Intersects(b);
+        RejectBlockedPost();
+        Physics.Blocked = b => gate.Intersects(b) || surround.Any(w => w.Intersects(b));
+        RejectBlockedPost();
+        Physics.Blocked = b => surround.Any(w => w.Intersects(b));
+        NavMesh.Corners = (from, to) => from.z == 8 ? [from, new Vector3(0, 0, 5), to] : [from, to];
+        Receive(51);
+        Console.WriteLine("PASS physical walls block direct and alternate paths, open gate admits 51");
+
+        EmptyStreet();
+        street.m_RestockableArea = (.8f, .8f);
+        NavMesh.Route = (from, to) => from.z == 8 && to.z > 0;
+        // The last corner is within the tolerated 10 cm of the approach.
+        // Only the short remaining step brushes the edge of this post.
+        NavMesh.Corners = (from, to) => [from, to + new Vector3(.09f, 0, 0)];
+        var obstacle = new Bounds(new Vector3(-.42f, 1, .81f), new Vector3(.02f, 2, .05f));
+        Physics.Blocked = b => obstacle.Intersects(b);
+        Reject("cutOff=");
+        Physics.Blocked = _ => false;
+        Receive(1);
+        EmptyStreet();
+        // A diagonal route can pass a wall inside its bounding rectangle.
+        obstacle = new Bounds(new Vector3(.3f, 1, 5), new Vector3(.2f, 2, .2f));
+        Physics.Blocked = b => obstacle.Intersects(b);
+        NavMesh.Corners = (from, to) => [from, new Vector3(3, 0, 4), to];
+        Receive(1);
+        NavMesh.Route = (_, _) => true;
+        Physics.Blocked = _ => false;
+        NavMesh.Corners = (from, to) => [from, to];
+        Console.WriteLine("PASS final step checks body clearance and diagonal detour avoids an obstacle");
+
         street.m_RestockableArea = (10, 6);
         foreach (var z in new[] { 0, .4f, -.4f })
         foreach (int count in new[] { 49, 50, 51, 52 })

@@ -89,6 +89,32 @@ Check(DeliverySurvey.Plan(3, side, 3, 3, (x, z) => new Landing(x, 0, z), out pro
     "route rejection did not advance from prior to alternate grids");
 Console.WriteLine("PASS shifted layouts remain independent and share one probe budget");
 
+int checks = 0;
+var alternate = DeliverySurvey.Plan(3, side, 9, 9, (x, z) => new Landing(x, 0, z),
+    out probes, out best, cells => { ++checks; return cells[0].Z == -3 * stride; },
+    retryShifts: [(0, -3 * stride)]);
+Check(alternate is { Length: 3 } && checks == 2 && probes == 6 && best == 3,
+    "cut-off load did not retry the same grid from the far side");
+checks = 0;
+alternate = DeliverySurvey.Plan(3, side, 3, 3,
+    (x, z) => x >= 3 * side || (x == 2 * side && z < 0) ? null : new Landing(x, 0, z),
+    out probes, out best, cells => { ++checks; return cells.All(c => c.X < -2 * side); },
+    retryShifts: [(3 * side, 0), (-4 * side, 0)]);
+Check(alternate is { Length: 3 } && checks == 2 && probes == 15,
+    "incomplete retry hid a clear direction or leaked cells into the next layout");
+checks = 0;
+Check(DeliverySurvey.Plan(3, side, 3, 3, (x, z) => new Landing(x, 0, z), out probes, out best,
+    _ => { ++checks; return false; }, retryShifts: [(3 * side, 0), (-4 * side, 0)]) == null &&
+    checks == 10 && probes == 30, "repeated alternate centres on every phase or skipped route checks");
+checks = 0;
+int inspected = 0;
+Check(DeliverySurvey.Plan(2050, side, 100, 100, (x, z) =>
+    { ++inspected; return new Landing(x, 0, z); }, out probes, out best,
+    _ => { ++checks; return false; }, retryShifts: [(0, -3 * stride), (7 * side, 0)]) == null &&
+    checks == 1 && probes == DeliverySurvey.MaxCells && inspected == probes && best == 2050,
+    "retry reset the budget or checked an incomplete load");
+Console.WriteLine("PASS cut-off retry rechecks the whole layout and cannot exceed the original 4096 probes");
+
 var order = new DeliveryManifest();
 order.Existing(44);
 Check(order.Add(2, 1, 12, 1) && order.Add(2, 1, 12, 1) && order.Add(3, 1, 5, 2), "cart");
@@ -102,4 +128,5 @@ Check(order.Claim(45, 2, 12, 1, -1, -1) && !order.Claim(45, 2, 12, 1, -1, -1) &&
     order.Claim(46, 3, 5, 2, -1, -1) && order.Claim(47, 2, 12, 1, -1, -1) &&
     !order.Claim(48, 2, 12, 1, -1, -1) && order.Placed == order.Total, "batch accounting");
 Console.WriteLine("PASS current purchase only, repeated lines, UID, view, slot, product, pack and size");
+StreetRouteTests.Run();
 HostTests.Run();

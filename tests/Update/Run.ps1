@@ -169,7 +169,7 @@ try {
     Assert-True ((Get-GameFiles) -eq $initial) 'automatic rollback on second file failure'
 
     $update = & $script @params -WarningVariable notices
-    Assert-True ("$notices" -match 'AllInOne.*separately.*AIOS v2.*protocol 3') 'warn about separate save backup and protocol before playing'
+    Assert-True ("$notices" -match 'AllInOne.*separately.*AIOS v2.*All players need RC5.*protocol 3') 'warn about separate save backup and protocol before playing'
     $read = @{ GamePath = $game; ManifestHash = $update.ManifestHash }
     $backup = $update.Backup
     $entries = @(Get-ChildItem -LiteralPath $backup -Force -Recurse -Name)
@@ -221,7 +221,7 @@ try {
     finally { $lock.Dispose() }
     Assert-Rejected { & $script @read -Verify $backup } 'SHA-256 mismatch'
     $null = & $script @read -Rollback $backup -WarningVariable notices
-    Assert-True ("$notices" -match 'separate backup.*AllInOne.*pre-RC4') 'warn that rollback needs a separate pre-RC4 save backup'
+    Assert-True ("$notices" -match 'separate backup.*AllInOne.*pre-RC5') 'warn that rollback needs a separate pre-RC5 save backup'
     $null = & $script @read -Rollback $backup
     Assert-True ((Get-GameFiles -ExcludePair) -eq $edited) 'settings, save and sidecars edited after update survive rollback'
     foreach ($file in $edits) { [IO.File]::WriteAllText("$game/$file", "Fixture $file") }

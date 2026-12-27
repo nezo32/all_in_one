@@ -97,8 +97,9 @@ sealed class StorageStreet : Singleton<StorageStreet>
     public List<Box> Stock = [];
     public List<Box> GetAllBoxesFromStreet() => Stock;
     public (float width, float height) m_RestockableArea = (20, 20);
-    public bool IsWithinRestockableArea(Vector3 p) => MathF.Abs(p.x) <= m_RestockableArea.width / 2 &&
-        MathF.Abs(p.z) <= m_RestockableArea.height / 2;
+    public Vector3 Center;
+    public bool IsWithinRestockableArea(Vector3 p) => MathF.Abs(p.x - Center.x) <= m_RestockableArea.width / 2 &&
+        MathF.Abs(p.z - Center.z) <= m_RestockableArea.height / 2;
 }
 sealed class InventoryManager : Singleton<InventoryManager> { public List<BoxData> Boxes = []; }
 sealed class IDManager : Singleton<IDManager>

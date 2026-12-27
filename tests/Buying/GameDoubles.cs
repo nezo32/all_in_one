@@ -153,7 +153,13 @@ internal sealed class RackManager : Singleton<RackManager> { public List<Rack> m
 internal sealed class StorageStreet : Singleton<StorageStreet>
 {
     public List<Box> Street { get; } = new();
-    public List<Box> GetAllBoxesFromStreet() => Street;
+    public int Reads { get; private set; }
+    public bool Unreadable { get; set; }
+    public List<Box> GetAllBoxesFromStreet()
+    {
+        ++Reads;
+        return Unreadable ? throw new InvalidOperationException("Street unavailable") : Street;
+    }
 }
 internal sealed class InventoryManager : Singleton<InventoryManager>
 {

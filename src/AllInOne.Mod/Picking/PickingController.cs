@@ -110,7 +110,7 @@ internal sealed class PickingController : IDisposable
             if (!snapshot.Roster.PickerHired || !roster.IsHired(Role))
             {
                 if (active) Suspend();
-                if (OrderManager.HasInstance && now >= nextScan)
+                if (now >= nextScan && OrderManager.HasInstance && OrderManager.Instance.m_Initialized)
                 {
                     nextScan = now + 900;
                     RefreshReview(OrderManager.Instance);
@@ -121,6 +121,19 @@ internal sealed class PickingController : IDisposable
             active = true;
             if (now < nextScan) return;
             if (Time.timeScale <= 0) { Report("Игра на паузе"); return; }
+            // A load can expose a partial registry even without an interrupted
+            // network reservation. Do not finish a walk against that snapshot.
+            if (OrderManager.HasInstance && !OrderManager.Instance.m_Initialized)
+            {
+                if (walking != null)
+                {
+                    walking = null;
+                    walkingTo = null;
+                    Stop();
+                }
+                Report("Жду восстановления заказов");
+                return;
+            }
             if (walking != null && !EndWalk(walking, now)) return;
             nextScan = now + 900;
             if (!DayCycleManager.HasInstance) { Report("Жду начала дня"); return; }
@@ -251,7 +264,7 @@ internal sealed class PickingController : IDisposable
                 {
                     var saved = PickHistory.For(roster.Ledger).Pending(ticket);
                     if (saved == null) { assigned ??= "Проверьте статус заказа"; continue; }
-                    if (saved.Stage != PickStage.Sealed || !manager.m_Initialized)
+                    if (saved.Stage != PickStage.Sealed)
                     {
                         blocked ??= "Проверьте пакет заказа";
                         continue;
