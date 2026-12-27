@@ -1,0 +1,73 @@
+#Requires -Version 7.3
+param([string] $LegacyDirectory)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+if (!$IsWindows -or ![Environment]::Is64BitProcess) { throw 'Requires Windows x64.' }
+$repo = [IO.Path]::GetFullPath("$PSScriptRoot/../..")
+$exe = 'AllInOne-Setup-1.0.0-rc.2.exe'
+$candidate = "$repo/artifacts/$exe"
+$actual = (Get-FileHash -LiteralPath $candidate).Hash
+if ((Get-Content -LiteralPath "$candidate.sha256" -Raw).Trim() -cne "$actual  $exe") {
+    throw 'Incorrect setup checksum'
+}
+Write-Host "Testing $exe $actual"
+$rc1 = "$repo/artifacts/AllInOne-1.0.0-rc.1.zip"
+if ((Get-FileHash -LiteralPath $rc1).Hash -ne '56D95579702E13576C846AEF4EE2309F28B93929D93B256E637A6EFD1896543A') {
+    throw 'Unexpected RC1 archive'
+}
+$bin = [IO.Path]::GetFullPath("$PSScriptRoot/bin")
+$root = Join-Path $bin ([IO.Path]::GetRandomFileName())
+$null = New-Item -Type Directory -Path $root
+try {
+    foreach ($dir in 'scripts', 'setup', 'artifacts', 'cache') {
+        $null = [IO.Directory]::CreateDirectory("$root/$dir")
+    }
+    # The synthetic setup is built offline from the actual EXE's resources, never in artifacts/.
+    $assembly = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($candidate))
+    $resources = @{
+        'package.zip' = 'package.zip'
+        'loader.zip' = 'loader.zip'
+        'pwsh.zip' = 'PowerShell-7.6.4-win-x64.zip'
+        'BepInEx-LICENSE.txt' = 'BepInEx-LICENSE.txt'
+    }
+    foreach ($key in $resources.Keys) {
+        $inputStream = $assembly.GetManifestResourceStream($key)
+        $outputStream = [IO.File]::Create("$root/cache/" + $resources[$key])
+        try { $inputStream.CopyTo($outputStream) }
+        finally { $inputStream.Dispose(); $outputStream.Dispose() }
+    }
+    $pin = 'FBE0261EA0492768B7A981B11E5F22CA402FD613946BAA4574789F36EB5ABB11'
+    if ((Get-FileHash -LiteralPath "$root/cache/package.zip").Hash -ne $pin) { throw 'Unexpected RC2' }
+    [IO.Compression.ZipFile]::ExtractToDirectory("$root/cache/package.zip", "$root/fixture")
+    $dummyHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes('fixture')))
+    foreach ($name in 'install', 'update') {
+        $script = "$root/fixture/scripts/$name.ps1"
+        $source = [IO.File]::ReadAllText($script).
+            Replace('$processName = ''Supermarket Simulator''', '$processName = ''SetupQAFixture''').
+            Replace('10C762A3A9565D84698629CB00B172D285DF85A3FC1418285F50725525A7CB52', $dummyHash).
+            Replace('D021CCC7B5F0DE451C8C833DAA6448AA8B0877D2051ABACD8F2E87503161AEF6', $dummyHash)
+        [IO.File]::WriteAllText($script, $source)
+    }
+    $testZip = "$root/artifacts/AllInOne-1.0.0-rc.2.zip"
+    [IO.Compression.ZipFile]::CreateFromDirectory("$root/fixture", $testZip)
+    $builder = [IO.File]::ReadAllText("$repo/scripts/build-setup.ps1").Replace($pin, (Get-FileHash -LiteralPath $testZip).Hash)
+    [IO.File]::WriteAllText("$root/scripts/build-setup.ps1", $builder)
+    Copy-Item -Path "$repo/setup/*.cs" -Destination "$root/setup"
+    $engine = "$root/setup/Installer.cs"
+    $source = [IO.File]::ReadAllText($engine).Replace('Process.GetProcessesByName(Name)', 'Process.GetProcessesByName("SetupQAFixture")')
+    [IO.File]::WriteAllText($engine, $source)
+    $null = & "$root/scripts/build-setup.ps1" -CacheDirectory "$root/cache"
+    $compiler = "$env:windir/Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+    & $compiler /nologo /platform:x64 /target:exe /codepage:65001 /r:System.IO.Compression.FileSystem.dll "/out:$root\Checks.exe" "$PSScriptRoot\Checks.cs"
+    if ($LASTEXITCODE) { throw "C# compilation failed ($LASTEXITCODE)" }
+    $arguments = @($candidate, "$root/artifacts/$exe", $rc1)
+    if ($LegacyDirectory) { $arguments += (Resolve-Path -LiteralPath $LegacyDirectory).Path }
+    & "$root/Checks.exe" @arguments
+    if ($LASTEXITCODE) { throw "Setup checks failed ($LASTEXITCODE)" }
+}
+finally {
+    if ([IO.Path]::GetDirectoryName((Resolve-Path -LiteralPath $root).Path) -eq $bin) {
+        Remove-Item -LiteralPath $root -Recurse -Force
+    }
+}
