@@ -18,21 +18,25 @@ Run("Loaded shipment, transit, invoice history and daily spending", Loaded);
 Run("Save during partial delivery or pending payment blocks retries", Pending);
 Run("Closed PC and disabled manual cart, two products, one delivery and one debit", ControllerTests.Closed);
 Run("Native solo without network services, reload, limits, one debit, partial and manual receipts", ControllerTests.NativeSolo);
+Run("Native street receipt inside Delivery, proof, exact invoice, prior UID and ambiguity", ControllerTests.NativeReceipt);
+Run("Host registration retries after temporary read failure, superseding payments and save", ControllerTests.RegistrationRecovery);
 Run("Online and offline Photon rooms require both network services and accepted box count", ControllerTests.RoomServices);
-Run("Four stock sources and recheck after walking to PC", ControllerTests.Rescan);
+Run("Rack positions, partial boxes and recheck after walking to PC without display services", ControllerTests.Rescan);
+Run("Six positions, two racked, two paid, two missing, overlap and transfer to shop floor", ControllerTests.WarehouseOnly);
 Run("Unique physical rack slots, shared approach, duplicate references and removal en route", ControllerTests.RackCapacity);
 Run("Budget, reserve, limits, time, licenses and PC block and recover", ControllerTests.Gates);
 Run("Missing and invalid data, shipping tiers and changing network limit", ControllerTests.Data);
 Run("Host, route, conflicting stock, timeout, diagnostics and retry", ControllerTests.Route);
 Run("Automatic native payment, reentry and partial delivery", ControllerTests.Payment);
 Run("Alternate label, other product, unreachable shop, recovery and one-box cap", ControllerTests.Alternatives);
-Run("Paid UID missing, carried by a clerk, overlapping lists, then real sale", ControllerTests.Carried);
+Run("Missing or unreadable rack anchor before and during walk, full capacity and recovery", ControllerTests.InspectionPoints);
+Run("Paid UID missing, carried by a clerk, overlapping lists, then rack vacated", ControllerTests.Carried);
 Run("Native and Photon checkpoint before and after transit gap, repeat load, review and sale", ControllerTests.TransitCheckpoint);
 Run("Restored paid UID, active and idle partial scans, delayed registration, zero budget and save", ControllerTests.BeforeFirstScan);
 Run("Idle observation throttling, empty shop and overlapping rack inventory", ControllerTests.IdleObservation);
 Run("Unreadable inventory at save, recovery and newer manual payment keep separate reviews", ControllerTests.TransitReviewIsolation);
 Run("Split manual shipment, reversed order, coalesced payments, PC and budget pauses, real sale", ControllerTests.SplitSupply);
-Run("Linked returned UIDs, unrelated same-product box, 4900/8000/12900/3612900 ms and sale", ControllerTests.SupplyBoundary);
+Run("Linked UIDs, unrelated same-product box, 4900/8000/12900/3612900 ms and partial consumption", ControllerTests.SupplyBoundary);
 Run("Same 350-cent invoice for 1+2 and 3x1, unrelated UID 777 cannot unlock F2", ControllerTests.SamePrice);
 Run("Refusal without effects and complete checkout while buyer walks cancel stale quote", ControllerTests.CancelledCheckout);
 Run("Two independent checkouts, overlapping registrations and reused in-flight UID", ControllerTests.TwoReceipts);
@@ -41,7 +45,7 @@ Run("Manual debit before first scan, early or delayed arrival, PC and budget gat
 Run("Unlinked, partial, conflicting or stale delivery and ambiguous debit keep review", ControllerTests.ExistingSupply);
 Run("Save before Tick, dismissal, day change, budget zero and consumption keep review", ControllerTests.PausedSupply);
 Run("Manual receipt while PC is occupied cannot release the next payment", ControllerTests.OccupiedSupply);
-Run("Initial scan with loaded carrier, handoff gap, empty box and actual sale", ControllerTests.RestoredTransit);
+Run("Initial scan with loaded carrier, handoff gap and confirmed empty box", ControllerTests.RestoredTransit);
 Run("Tier boundary and fee on 50+1, single 51, precision checked before route", ControllerTests.Shipping);
 Run("Observed deferred supply request on game or other thread blocks extra debit", ControllerTests.PendingPayment);
 
@@ -79,9 +83,9 @@ static void Stock()
     boxes.Observe(1, 3, 10, Transit);
     boxes.Observe(2, 3, 7, Unloading);
     boxes.Observe(3, 3, 10, Transit);
-    var product = boxes.Product(3, 3, 10, 150, 3);
+    var product = boxes.Product(3, 3, 10, 150);
     Check(product[Warehouse] == 10 && product[Unloading] == 7 && product[Transit] == 10);
-    Check(product.Total == 30);
+    Check(product.Total == 27 && product.OccupiedBoxes == 3 && product.MissingBoxes == 0);
     var (roster, shop) = Shop();
     Check(!shop.TryOrder(State(roster), 1, 1000, 1, new[] { product }, Rates(), Unexpected));
     try { boxes.Observe(3, 9, 10, Warehouse); }
@@ -94,7 +98,7 @@ static void Delivery()
     var before = new BoxInventory();
     before.Observe(4, 3, 10, Warehouse);
     var (roster, shop) = Shop();
-    var orderStock = new[] { before.Product(3, 3, 10, 100, 0), before.Product(5, 1, 6, 200, 0) };
+    var orderStock = new[] { before.Product(3, 3, 10, 100), before.Product(5, 1, 6, 200) };
     var after = new BoxInventory();
     after.Observe(4, 3, 10, Warehouse);
     var state = State(roster);
@@ -127,7 +131,7 @@ static void Delivery()
     foreach (var area in new[] { Transit, Unloading, Warehouse })
     {
         after.Observe(7, 5, 6, area);
-        var current = new[] { after.Product(3, 3, 10, 100, 0), after.Product(5, 1, 6, 200, 0) };
+        var current = new[] { after.Product(3, 3, 10, 100), after.Product(5, 1, 6, 200) };
         Check(!shop.TryOrder(state, 1, 480, 2, current, Rates(), Unexpected));
     }
 }
@@ -191,7 +195,7 @@ static void Confirm()
 static void Rescan()
 {
     var (roster, shop) = Shop();
-    var shelf = new ProductStock(5, 2, 10, 100, transit: 10);
+    var shelf = new ProductStock(5, 2, 10, 100, shelf: 200, transit: 10);
     var observed = new[] { shelf };
     var state = State(roster, 150);
     Check(!shop.TryOrder(state, 1, 900, 0, new[] { shelf, shelf }, Rates(), Unexpected));
@@ -322,7 +326,7 @@ static void Loaded()
     foreach (var area in new[] { Transit, Unloading, Warehouse })
     {
         boxes.Observe(123, 8, 10, area);
-        var observed = new[] { boxes.Product(8, 1, 10, 100, 0) };
+        var observed = new[] { boxes.Product(8, 1, 10, 100) };
         Check(!shop.TryOrder(loaded.Snapshot(), 7, 850, 0, observed, Rates(), Unexpected));
     }
     Check(!shop.TryOrder(State(loaded.Roster, 149), 7, 850, 0, missing, Rates(), Unexpected));

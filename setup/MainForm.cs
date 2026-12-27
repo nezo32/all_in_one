@@ -64,7 +64,7 @@ namespace AllInOne.Setup
                 b.BackColor = Color.White;
             }
 
-            Place(new Label { Text = "All In One 1.0.0-rc.5", Font = Typeface(17, FontStyle.Bold) },
+            Place(new Label { Text = "All In One 1.0.0-rc.6", Font = Typeface(17, FontStyle.Bold) },
                 21, 19, 575, 34, Across);
             Place(new Label { Text = "Supermarket Simulator · Steam", ForeColor = Color.FromArgb(74, 91, 99) },
                 22, 55, 456, 26, Across);
@@ -230,7 +230,7 @@ namespace AllInOne.Setup
                     break;
                 case "update":
                     message = "До обновления сделайте копию магазина и папки AllInOne из сохранений.\r\n"
-                        + "Всем игрокам нужна RC5.";
+                        + "Всем игрокам нужна RC6.";
                     button = "Обновить";
                     break;
                 case "installed":
@@ -287,7 +287,7 @@ namespace AllInOne.Setup
             ShowStatus((recovery ? "Восстановить файлы мода из резервной копии?\r\n"
                 : "Отменить последнее изменение мода в этой папке?\r\n")
                 + "Откат меняет только файлы мода. Для старой версии нужна копия магазина "
-                + "и папки AllInOne из сохранений до RC5.\r\n" + folder.Text.Trim());
+                + "и папки AllInOne из сохранений до RC6.\r\n" + folder.Text.Trim());
             SetPrimary(recovery ? "Восстановить" : "Откатить", true);
             CancelButton = rollback;
             rollback.Focus();

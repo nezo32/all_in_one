@@ -2,12 +2,13 @@ using System;
 
 namespace UnityEngine
 {
-    public static class Time { public static float time; }
+    public static class Time { public static float time, deltaTime = .1f; }
     public static class Mathf
     {
         public const float PI = MathF.PI;
         public static float Cos(float a) => MathF.Cos(a);
         public static float Sin(float a) => MathF.Sin(a);
+        public static float Exp(float a) => MathF.Exp(a);
     }
 
     public readonly record struct Vector2(float x, float y)
@@ -18,19 +19,11 @@ namespace UnityEngine
     {
         public static Vector3 operator +(Vector3 a, Vector3 b) => new(a.x+b.x, a.y+b.y, a.z+b.z);
         public static Vector3 operator *(Vector3 a, float n) => new(a.x*n, a.y*n, a.z*n);
+        public static Vector3 up => new(0, 1, 0);
+        public static Vector3 one => new(1, 1, 1);
+        public static Vector3 Lerp(Vector3 a, Vector3 b, float t) => a * (1-t) + b*t;
         public float magnitude => MathF.Sqrt(x*x + y*y + z*z);
         public static float Distance(Vector3 a, Vector3 b) => (a + b * -1).magnitude;
-    }
-    public class Object
-    {
-        public static implicit operator bool(Object? obj) => obj != null;
-    }
-    public class Transform : Object { public Vector3 position; }
-    public class GameObject
-    {
-        public readonly AI.NavMeshAgent Agent = new();
-        public T AddComponent<T>() => (T)(object)Agent;
-        public T GetComponentInChildren<T>(bool inactive) => (T)(object)Agent;
     }
 }
 
@@ -71,11 +64,11 @@ namespace UnityEngine.AI
     public sealed class NavMeshAgent : Object
     {
         public int areaMask = -1, attempts;
-        public bool hasPath, pathPending, partial, reject;
+        public bool hasPath, pathPending, partial, reject, updateRotation = true;
         public bool isOnNavMesh = true;
         public float speed, stoppingDistance, radius, acceleration;
         public Vector3 velocity, target;
-        public readonly Transform transform = new();
+        public Transform transform = new();
         public float remainingDistance => Vector3.Distance(transform.position, target);
         public NavMeshPathStatus pathStatus;
         public void ResetPath() => hasPath = false;

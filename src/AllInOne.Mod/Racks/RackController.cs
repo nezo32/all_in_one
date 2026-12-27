@@ -21,6 +21,7 @@ internal sealed class RackController : IDisposable
 {
     private const byte EventCode = 174;
     private readonly Action<string> log;
+    private readonly Func<bool> hostReady;
     private readonly Dictionary<RackPair, RackFrame> frames = new();
     private RackLayout layout = new();
     private RackPairs pairs => layout.Pairs;
@@ -34,7 +35,11 @@ internal sealed class RackController : IDisposable
     private bool disposed, failed, offline, owner;
     public int Count => frames.Count;
 
-    public RackController(Action<string> log) => this.log = log;
+    public RackController(Action<string> log, Func<bool> hostReady)
+    {
+        this.log = log;
+        this.hostReady = hostReady;
+    }
 
     public void Restore(ShopState state)
     {
@@ -45,12 +50,13 @@ internal sealed class RackController : IDisposable
         owner = true;
         // Bind immediately. The first Update may follow a save request.
         var current = PhotonAuthority.Current;
-        Attach(current, current.Offline ? PhotonAuthority.OfflineActor : PhotonNetwork.MasterClient.ActorNumber);
+        Attach(current, current.Offline ? PhotonAuthority.OfflineActor :
+            PhotonNetwork.MasterClient?.ActorNumber ?? throw new InvalidOperationException("XL rack owner missing."));
     }
 
     public void Capture(ShopState state)
     {
-        if (disposed || !owner || !session.Active || !PhotonAuthority.IsLocalMaster ||
+        if (disposed || !owner || !hostReady() || !session.Active || !PhotonAuthority.IsLocalMaster ||
             session != PhotonAuthority.Current ||
             (!offline && (master != PhotonNetwork.MasterClient?.ActorNumber ||
                           client?.Pointer != PhotonNetwork.NetworkingClient?.Pointer)))
@@ -165,6 +171,9 @@ internal sealed class RackController : IDisposable
 
     private void Apply(ReadOnlySpan<byte> request)
     {
+        // Photon can deliver an edit between frames, including while the
+        // same owner is waiting to confirm the selected native save.
+        if (!hostReady()) return;
         if (!layout.Apply(request, RackSection.Scan, p => RackSection.Inspect(p, out _, out _) == true)) return;
         nextScan = nextSync = 0;
     }

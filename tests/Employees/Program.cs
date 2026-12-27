@@ -7,6 +7,7 @@ using static AllInOne.Core.Employees.StockArea;
 
 Run("roster and payroll", Roster);
 Run("combined purchase and stock movement", Restock);
+Run("F2 replenishes rack positions independently of F3 retail stock", WarehouseOnly);
 Run("budget, reserve and delivery", Funding);
 Run("shelf first, pack, hand off", Picking);
 Run("waiting, resumption and turnover", Waiting);
@@ -139,6 +140,36 @@ static void Funding()
     Check(!buyer.TryPurchase("fired", 2, 500, 350, 0, Unexpected));
 }
 
+static void WarehouseOnly()
+{
+    foreach (int shelf in new[] { 0, 200 })
+    {
+        var roster = new EmployeeRoster();
+        var stock = new EmployeeStock();
+        var buyer = new Buyer(roster, stock);
+        Check(roster.TryHire(EmployeeRole.Buyer, "hire"));
+        stock.Set(new ProductStock(1, 6, 10, 100, shelf, warehouse: 20, unloading: 10, transit: 10));
+        Check(buyer.TryPurchase("first", 1, 1000, 1000, 0, order => order.Boxes == 2));
+        Check(stock[1].MissingBoxes == 0 && stock[1][Transit] == 30 && stock[1][Shelf] == shelf);
+        Check(stock.TryMove("arrived", 1, Transit, Unloading, 30));
+        Check(stock.TryMove("stored", 1, Unloading, Warehouse, 40));
+        Check(!buyer.TryPurchase("full", 1, 800, 1000, 0, Unexpected));
+        Check(stock.TryMove("displayed", 1, Warehouse, Shelf, 10));
+        Check(buyer.TryPurchase("top-up", 1, 800, 1000, 0, order => order.Boxes == 1));
+        Check(roster.TryHire(Picker, "picker"));
+        var picker = new OnlinePicker(roster, stock);
+        Check(picker.TryAccept("online", new Dictionary<int, int> { [1] = 1 }, _ => true));
+        Check(picker.TryAdvance(step => step.Action == PickerAction.TakeFromShelf));
+        Check(stock[1][Shelf] == shelf + 9 && stock[1][Warehouse] == 50);
+        Check(!buyer.TryPurchase("sale", 1, 700, 1000, 0, Unexpected));
+        Check(buyer.SpentToday == 300);
+    }
+    var partial = new EmployeeStock();
+    partial.Set(new ProductStock(1, 3, 10, 100, warehouse: 2, transit: 1, occupiedBoxes: 3));
+    Check(partial.TryMove("carried", 1, Transit, Warehouse, 1));
+    Check(partial[1].MissingBoxes == 0 && partial[1][Warehouse] == 3);
+}
+
 static void Picking()
 {
     var roster = new EmployeeRoster();
@@ -268,6 +299,8 @@ static void Boundaries()
     var buyer = new Buyer(roster, stock);
     Check(roster.TryHire(EmployeeRole.Buyer, "hire"));
     Reject<ArgumentOutOfRangeException>(() => new ProductStock(1, 1, 0, 1));
+    Reject<ArgumentOutOfRangeException>(() => new ProductStock(1, 1, 5, 1, occupiedBoxes: 1));
+    Reject<ArgumentOutOfRangeException>(() => new ProductStock(1, 1, 5, 1, transit: 2, occupiedBoxes: 0));
     Reject<OverflowException>(() => new ProductStock(1, 1, 1, 1, shelf: long.MaxValue, warehouse: 1));
     Reject<ArgumentOutOfRangeException>(() => buyer.TryPurchase("bad", 1, 1, -1, 0, Unexpected));
     Reject<ArgumentOutOfRangeException>(() => roster.TryPay(Picker, 0, -1, Unexpected));

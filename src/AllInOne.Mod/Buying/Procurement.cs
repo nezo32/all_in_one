@@ -49,8 +49,8 @@ internal sealed class Procurement
             {
                 if (!seen.Add(product.ProductId)) return Block("Ошибка учёта товаров");
                 stock.Set(new ProductStock(product.ProductId, product.RackSlots, product.UnitsPerBox, product.BoxPrice,
-                    product[StockArea.Shelf], product[StockArea.Warehouse], product[StockArea.Unloading],
-                    product[StockArea.Transit]));
+                    warehouse: product[StockArea.Warehouse], unloading: product[StockArea.Unloading],
+                    transit: product[StockArea.Transit], occupiedBoxes: product.OccupiedBoxes));
             }
             var buyer = new Buyer(roster, stock);
             if (day < buyer.Day) return Block("Сверьте день закупок");

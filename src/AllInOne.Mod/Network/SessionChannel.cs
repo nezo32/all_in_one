@@ -30,7 +30,7 @@ internal abstract class SessionChannel
     }
 
     public SessionSnapshot? Current => replica.Current;
-    public bool HasFreshSnapshot => Connected && Current.HasValue &&
+    public bool HasFreshSnapshot => Connected && !HostPaused && Current.HasValue &&
         (IsHost || (!revoked && !Refreshing && clock() < validUntil && (!pending.HasValue || clock() < deadline)));
     public SessionHost? Host { get; private set; }
     public bool IsHost => Host != null;
@@ -45,6 +45,7 @@ internal abstract class SessionChannel
     protected abstract bool Send(int target, byte[] data);
     protected abstract bool IsMember(int actor);
     protected virtual bool Connected => true;
+    protected virtual bool HostPaused => false;
     protected long Now => clock();
 
     protected void Enter(int self, int authority)
@@ -108,7 +109,7 @@ internal abstract class SessionChannel
 
     public void Publish()
     {
-        if (Host != null) Publish(Host.Snapshot());
+        if (Host != null && !HostPaused) Publish(Host.Snapshot());
     }
 
     private void Publish(SessionSnapshot snapshot)
@@ -181,7 +182,7 @@ internal abstract class SessionChannel
             Uncertain?.Invoke(command.CommandId);
         }
         // Keep reentrant callbacks and newly submitted UI actions for the next frame.
-        for (int n = inbox.Count; n > 0 && inbox.TryDequeue(out var item); n--)
+        for (int n = inbox.Count; n > 0 && !HostPaused && inbox.TryDequeue(out var item); n--)
         {
             if (!Connected) return;
             if (item.Sender != local && !IsMember(item.Sender)) continue;

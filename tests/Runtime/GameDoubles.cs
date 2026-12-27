@@ -102,13 +102,13 @@ namespace AllInOne.Mod.Delivery
 
 namespace AllInOne.Mod.Racks
 {
-    internal class RackController(Action<string> log) : IDisposable
+    internal class RackController(Action<string> log, Func<bool> hostReady) : IDisposable
     {
         public static RackLayout? Layout;
         public void Restore(ShopState state) => Layout = new RackLayout(state);
         public void Capture(ShopState state)
         {
-            if (Trace.FailCapture) throw new InvalidOperationException("private");
+            if (!hostReady() || Trace.FailCapture) throw new InvalidOperationException("private");
             Layout!.Capture(state);
         }
         public void Reset() => Layout = null;

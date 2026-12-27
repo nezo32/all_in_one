@@ -3,7 +3,6 @@ extern alias unity;
 using System;
 using System.Collections.Generic;
 using System.Reflection;
-using AllInOne.Core.Employees;
 using HarmonyLib;
 using SupermarketSimulator.Clerk;
 using unity::UnityEngine;
@@ -89,29 +88,4 @@ internal sealed class MoneyManager : unity::UnityEngine.Object
         else Money += delta;
     }
     public void Finish() { Money += Pending; Pending = 0; }
-}
-
-namespace AllInOne.Mod.Staff
-{
-    internal sealed record StaffAvatar(Vector3 Home, Vector3 Position) : IDisposable
-    {
-        public static Action? OnSpawn;
-        public static int Live;
-        public StaffAvatar(EmployeeRole role, Clerk prefab, Vector3 start, bool host, Action<string> log)
-            : this(start, start)
-        {
-            Live++;
-            OnSpawn?.Invoke();
-        }
-        public bool Alive { get; private set; } = true;
-        public Vector3 CarryPoint => Position;
-        public string? Obstacle => null;
-        public bool IsBlocked => false;
-        public bool MoveTo(Vector3 point) => true;
-        public void Work(bool carrying) { }
-        public void Stop() { }
-        public void Dispose() { if (Alive) Live--; Alive = false; }
-        public void Update(StaffPose? pose, string? activity) { }
-        public StaffPose Read(long serial, string? status) => default;
-    }
 }

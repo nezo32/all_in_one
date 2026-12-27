@@ -113,11 +113,6 @@ internal sealed class ProductSO : Native
 }
 internal sealed class IDManager : Singleton<IDManager> { public ProductSO ProductSO(int id) => new(); }
 internal sealed class PriceManager : Singleton<PriceManager> { public float TotalBoxPrice(int id) => id; }
-internal sealed class DisplayManager : Singleton<DisplayManager>
-{
-    public Dictionary<int, int> Displayed { get; } = new();
-    public int GetDisplayedProductCount(int id) => Displayed.GetValueOrDefault(id);
-}
 internal sealed class BoxData(int uid, int product, int count)
 {
     public int Size { get; set; } = 1;
@@ -146,7 +141,11 @@ internal sealed class RackSlot(int id, int capacity, int? point = null) : Native
     public RackSlotData Data { get; } = new(id);
     public bool HasLabel { get; set; } = true;
     public int Capacity => capacity;
-    public Vector3 InteractionPosition => new(point ?? id);
+    public bool UnreadableAnchor { get; set; }
+    public Transform? Anchor { get; set; } = new(new Vector3(point ?? id));
+    public Transform m_InteractionPosition => UnreadableAnchor
+        ? throw new InvalidOperationException("Rack anchor unavailable") : Anchor!;
+    public Vector3 InteractionPosition => throw new InvalidOperationException("Use the fixed rack anchor");
 }
 internal sealed class Rack { public List<RackSlot> RackSlots { get; } = [new(1, 1), new(2, 1)]; }
 internal sealed class RackManager : Singleton<RackManager> { public List<Rack> m_Racks { get; } = [new()]; }

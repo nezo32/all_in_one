@@ -43,14 +43,15 @@ internal sealed class GameRuntime : IDisposable
         {
             binding = new SaveBinding(log, LoadShop, Capture, SaveShop, plugin.ReportSession);
             staff = new StaffController(log, IsHost);
-            bridge = new PhotonBridge(CreateHost, Defaults, log);
+            bridge = new PhotonBridge(CreateHost, Defaults, log,
+                hostPaused: () => binding.Paused || (binding.Ready && !binding.MatchesCurrentShop()));
             prepareHost = PrepareHost;
             publish = bridge.Publish;
             bridge.Changed += Apply;
             bridge.Reset += Reset;
             bridge.RoomLeft += LeaveRoom;
             delivery = new DeliveryController(IsHost, log);
-            racks = new RackController(log);
+            racks = new RackController(log, IsHost);
             panel = new ShopPanel(bridge, log, Notice, ReviewOrder);
             plugin.SetPurchaseGuard(CanPurchase);
         }
@@ -67,6 +68,9 @@ internal sealed class GameRuntime : IDisposable
     private bool PrepareHost()
     {
         if (!binding.Update(true)) return false;
+        // A debit observed while paused can invalidate a queued confirmation.
+        // Flush only after revalidating the store, before the queue runs.
+        if (!restorePending) buying?.FlushSignals();
         // Leave the old channel (including queued UI and network commands)
         // before entering a new one, even on a reload of the exact same bytes.
         return !restorePending || !bridge.IsHost;
@@ -139,13 +143,13 @@ internal sealed class GameRuntime : IDisposable
     {
         if (bridge.Suspended) return "Управление остановлено. Заново войдите в магазин с его владельцем.";
         if (!PhotonAuthority.IsLocalMaster) return null;
-        if (binding.CheckpointFailed) return "Прогресс мода не записан. Проверьте доступ и сохраните игру ещё раз.";
         if (binding.LoadFailed) return lastRead switch
         {
             SaveRead.Unsupported => "Нужна совместимая версия мода. Управление остановлено.",
             SaveRead.Invalid => "Данные мода повреждены. Восстановите резервную копию.",
             _ => "Сохранение недоступно. Проверьте доступ и загрузите магазин заново."
         };
+        if (binding.CheckpointFailed) return "Прогресс мода не записан. Проверьте доступ и сохраните игру ещё раз.";
         if (!IsHost()) return "Загрузка магазина. Управление временно недоступно.";
         if (staff.Roster?.Ledger.Uncertain == true) return "Платёж не подтверждён. Сверьте баланс и закупки.";
         if (staff.Roster?.Ledger.HistoryFull == true) return "Журнал закупок заполнен. Автозакупки остановлены.";
@@ -212,15 +216,14 @@ internal sealed class GameRuntime : IDisposable
         try
         {
             if (!PhotonAuthority.IsLocalMaster) binding.Update(false);
-            buying?.FlushSignals();
             bridge.Update(prepareHost);
-            if (bridge.Suspended) binding.Reset();
+            if (bridge.Suspended) binding.Revoke();
             PublishChanges();
-            staff.Update(bridge.Host, publish);
+            if (!binding.Paused) staff.Update(bridge.Host, publish);
             delivery.Update();
             if (bridge.Current.HasValue && (!bridge.IsHost || IsHost())) racks.Update();
             panel.Update();
-            if (bridge.Current is not SessionSnapshot snapshot) return;
+            if (binding.Paused || bridge.Current is not SessionSnapshot snapshot) return;
             ReportReady();
             if (!IsHost() || staff.Roster == null) return;
             if (roster != staff.Roster)
@@ -259,7 +262,7 @@ internal sealed class GameRuntime : IDisposable
 
     private void LeaveRoom()
     {
-        binding.Reset();
+        binding.Revoke();
         restorePending = false;
         loaded = null;
         lastRead = null;

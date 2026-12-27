@@ -50,11 +50,12 @@ namespace Photon.Pun
         public static bool InRoom { get; set; } = true;
         public static bool OfflineMode { get; set; }
         public static GameObject InstantiateRoomObject(string name, Vector3 point, Quaternion rotation,
-            int group, object? data) => InRoom ? new() { Child = new OrderPaperBag() }
+            int group, object? data) => InRoom ? new() { Child = new OrderPaperBag { transform = { position = point } } }
                 : throw new InvalidOperationException("Photon spawn without room");
         public static void Destroy(GameObject instance)
         {
             if (!InRoom) throw new InvalidOperationException("Photon destroy without room");
+            OnlineOrderPaperBagContainer.m_PaperBags.RemoveAll(b => b.gameObject == instance);
         }
     }
 }
@@ -185,7 +186,11 @@ internal class OrderPaperBag : Native
     public int ProductCount => contents.Count;
     public bool HasProduct => ProductCount != 0;
     public BagProducts CreateInstanceDataCopy() => contents;
-    public void AddProduct(int id) => contents.Add(new(id, 1));
+    public bool RefuseAppend { get; set; }
+    public void AddProduct(int id)
+    {
+        if (!RefuseAppend) contents.Add(new(id, 1));
+    }
     public void RemoveProductById(int id) => contents.Remove(new(id, 1));
     public void OnHeld() { }
     public void OnDropped() { }
@@ -207,11 +212,13 @@ internal static class OnlineOrderService
 {
     public static int LocalLabels { get; set; }
     public static void RefreshLabelIconForLocalPlayer(OrderListData order) => ++LocalLabels;
-    public enum TakeProductStatus { Success }
+    public enum TakeProductStatus { Success, NoProduct, BagFull, ItemNull }
     public static bool FailAfterTake { get; set; }
     public static TakeProductStatus TryTakeProductIntoBag(DisplaySlot slot, OrderPaperBag bag,
         int capacity, Vector3 position, Action<int,int> broadcast)
     {
+        ++slot.Attempts;
+        if (slot.OnTake != null) return slot.OnTake(bag, broadcast);
         slot.ProductCount--;
         bag.AddProduct(slot.ProductID);
         if (FailAfterTake) throw new TimeoutException();
@@ -240,23 +247,36 @@ internal class DisplayManager : Singleton<DisplayManager>
 }
 internal class DisplaySlot : Native
 {
-    public int ProductID => 7;
+    public IntPtr Pointer => new(GetHashCode());
+    public int Attempts { get; set; }
+    public Func<OrderPaperBag, Action<int, int>, OnlineOrderService.TakeProductStatus>? OnTake { get; set; }
+    public int GetIndexFromDisplay() => 1;
+    public int ProductID { get; set; } = 7;
     public int ProductCount { get; set; } = 2;
     public bool HasProduct => ProductCount > 0;
     public bool m_OccupiedRestocker { get; set; }
     public bool OccupiedBaker => false;
     public Fixture Display { get; } = new();
-    public Vector3 InteractionPosition { get; set; } = new(1);
+    public Transform m_InteractionPosition { get; } = new() { position = new(1) };
+    public bool Jitter { get; set; }
+    private int reads;
+    public Vector3 InteractionPosition
+    {
+        get => Jitter ? new Vector3(100 + ++reads) : m_InteractionPosition.position;
+        set => m_InteractionPosition.position = value;
+    }
     public Transform transform { get; } = new();
 }
 internal class Fixture : Native
 {
+    public int ViewId => 1;
+    public int RackUpdates { get; private set; }
     public bool IsPlacingMode => false;
     public bool m_IsOccupied => false;
     public bool IsNetworkOccupied => false;
     public Fixture OwnNetworkDisplay => this;
     public Fixture OwnNetworkRack => this;
-    public void RackDataUpdate_Broadcast() { }
+    public void RackDataUpdate_Broadcast() => RackUpdates++;
 }
 internal class RackManager : Singleton<RackManager>
 {
@@ -266,15 +286,25 @@ internal class RackManager : Singleton<RackManager>
 }
 internal class RackSlot : Native
 {
+    public IntPtr Pointer => new(GetHashCode());
+    public bool Decline { get; set; }
+    public int Attempts { get; private set; }
     public Fixture OwnRack { get; } = new();
     public bool HasProduct => TotalProductCount > 0;
     public RackSlot Data => this;
     public int ProductID => 7;
     public int TotalProductCount => Boxes[0].ProductCount;
     public List<Box> Boxes { get; } = [new()];
-    public Vector3 InteractionPosition { get; set; } = new(2);
+    public Transform m_InteractionPosition { get; } = new() { position = new(2) };
+    public Vector3 InteractionPosition { get => m_InteractionPosition.position; set => m_InteractionPosition.position = value; }
     public void UpdateRackedBoxDatas() { }
-    public void WholesaleOrderRemoveProductFromBox(int units) => Boxes[0].ProductCount -= units;
+    public int WholesaleOrderRemoveProductFromBox(int units)
+    {
+        Attempts++;
+        if (Decline) return 0;
+        Boxes[0].ProductCount -= units;
+        return units;
+    }
 }
 internal class Box : Native
 {

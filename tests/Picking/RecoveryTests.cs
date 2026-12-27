@@ -12,6 +12,7 @@ using AllInOne.Mod.Staff;
 using Photon.Pun;
 using SupermarketSimulator.Courier;
 using unity::UnityEngine;
+using TakeStatus = OnlineOrderService.TakeProductStatus;
 
 internal static class RecoveryTests
 {
@@ -30,6 +31,9 @@ internal static class RecoveryTests
         ReplacedShop();
         RecoveryRetry();
         LocalTools();
+        WithdrawalRefusals();
+        WithdrawalRecovery();
+        WithdrawalUncertainty();
         Handover();
         CourierRoutes();
         PhysicalBag();
@@ -428,6 +432,207 @@ internal static class RecoveryTests
         Console.WriteLine("PASS invalid cached capacity, multiple components, only local player and network interaction");
     }
 
+    private static void WithdrawalRefusals()
+    {
+        using (var w = new World(3))
+        {
+            // The approach getter samples a new offset each time. Rechecking
+            // it for exact equality used to prevent even the first take.
+            w.Shelf.Jitter = true;
+            w.Reachable = _ => false;
+            w.Run(2);
+            w.Reachable = _ => true;
+            w.Run(12);
+            Check(w.Shelf.ProductCount == 0 && w.Rack.TotalProductCount == 0 &&
+                w.Link.Takes == 2 && w.Rack.OwnRack.RackUpdates == 1 &&
+                w.Targets.SequenceEqual([1, 1, 1, 1, 2, 3]), "Unstable approach broke shelf priority");
+            w.Delivered(3);
+        }
+        foreach (var status in new[] { TakeStatus.NoProduct, TakeStatus.ItemNull })
+        {
+            using var w = new World(2);
+            // An inaccessible slot and a valid one share the same approach.
+            var other = new DisplaySlot { ProductCount = 1 };
+            DisplayManager.Instance.Others.Add(other);
+            w.Shelf.OnTake = (_, send) => { send(1, 1); return status; };
+            w.Run(2);
+            Check(w.Status == (status == TakeStatus.NoProduct ? "На полке нет №7" : "Не найден товар №7") &&
+                w.Diagnostics.Single().Contains(status.ToString()) && w.Bags.Count == 0 && w.Review == null &&
+                w.Network.m_WorkInfo[101].Count == 0 && w.Link.Takes == 0, "Refused take produced side effects");
+            w.Run(16);
+            Check(w.Shelf.ProductCount == 2 && w.Shelf.Attempts == 1 && other.ProductCount == 0 &&
+                w.Rack.TotalProductCount == 0 && w.Link.Takes == 1 &&
+                w.Targets.SequenceEqual([1, 1, 2, 3]), "Failed slot hid another shelf or rack");
+            w.Delivered(2);
+        }
+        using (var w = new World())
+        {
+            w.Shelf.OnTake = (_, _) => TakeStatus.ItemNull;
+            w.Run(14);
+            Check(w.Shelf.Attempts == 1 && w.Shelf.ProductCount == 2 && w.Link.Takes == 0 &&
+                w.Rack.TotalProductCount == 0 && w.Rack.OwnRack.RackUpdates == 1,
+                "New bag was pinned to the failed shelf");
+            w.Delivered(1);
+        }
+        using (var w = new World())
+        {
+            w.Shelf.ProductCount = 0;
+            w.Rack.Decline = true;
+            var other = new RackSlot { InteractionPosition = new(98) };
+            RackManager.Instance.Others.Add(other);
+            w.Run(2);
+            Check(w.Status == "Ящик не выдал №7" && w.Bags.Count == 0 && w.Review == null,
+                "Failed rack retained a staged piece");
+            w.Run(14);
+            Check(w.Rack.Attempts == 1 && w.Rack.TotalProductCount == 1 &&
+                w.Rack.OwnRack.RackUpdates == 0 && other.TotalProductCount == 0 &&
+                other.OwnRack.RackUpdates == 1, "Expected one confirmed rack removal");
+            w.Delivered(1);
+        }
+        Console.WriteLine("PASS changing approach, NoProduct/ItemNull, shared position, other shelf and alternate rack");
+    }
+
+    private static void WithdrawalRecovery()
+    {
+        using (var w = new World(2))
+        {
+            w.Shelf.ProductCount = 1;
+            w.Run(2);
+            var bag = w.Bag;
+            bag.RefuseAppend = true;
+            w.Tick();
+            Check(w.Status == "Пакет не принял товар" && w.Review == null && w.Rack.Attempts == 0 &&
+                w.Rack.TotalProductCount == 1 && bag.ProductCount == 1, "Took from rack without a staged piece");
+            bag.RefuseAppend = false;
+            w.Run(12);
+            Check(w.Bag == bag && w.Shelf.ProductCount == 0 && w.Rack.Attempts == 1 &&
+                w.Rack.TotalProductCount == 0, "Failed to resume after an unchanged rack append");
+            w.Delivered(2);
+        }
+        using (var w = new World(2))
+        {
+            w.Run(2);
+            var bag = w.Bag;
+            w.Shelf.OnTake = (_, _) => TakeStatus.BagFull;
+            w.Tick();
+            Check(w.Status == "Пакет заполнен" && w.Link.Takes == 1 && w.Rack.TotalProductCount == 1 &&
+                bag.ProductCount == 1 && bag.Interactable && !bag.NetworkOrderPaperBag.HasHolder,
+                "Bypassed a bag refusal");
+            w.Shelf.OnTake = null;
+            w.Run(12);
+            Check(w.Bag == bag && w.Shelf.ProductCount == 0 && w.Link.Takes == 2 &&
+                w.Rack.TotalProductCount == 1, "Full bag retried with duplicate or wrong source");
+            w.Delivered(2);
+        }
+        using (var w = new World(2))
+        {
+            w.Rack.Boxes[0].ProductCount = 0;
+            w.Run(2);
+            w.Shelf.OnTake = (_, _) => TakeStatus.NoProduct;
+            w.Run(6);
+            Check(w.Shelf.Attempts == 2 && w.Shelf.ProductCount == 1 &&
+                w.Bag.ProductCount == 1 && w.Link.Takes == 1 && !w.Bag.NetworkOrderPaperBag.HasHolder &&
+                w.Status == "На полке нет №7", "Failed shelf spun or lost a partial bag");
+            w.Shelf.OnTake = null;
+            w.Run(12);
+            Check(w.Link.Takes == 2 && w.Shelf.ProductCount == 0, "Repaired shelf permanently excluded");
+            w.Delivered(2);
+        }
+        using (var w = new World(2))
+        {
+            var player = PlayerManager.Instance.LocalPlayer;
+            w.Tick();
+            player.NetworkObjectsContainer.Child = null;
+            w.Run(3);
+            Check(w.Network.m_WorkInfo[101].Count == 0 && w.Bags.Count == 0 && w.Shelf.Attempts == 0 &&
+                w.Status == "Нет связи с упаковкой", "Lost network link left an empty order locked");
+            player.Child = new OnlineOrderInteraction { PlayerInstance = player, m_NetworkOrderInteraction = w.Link };
+            w.Run(2);
+            var bag = w.Bag;
+            w.Link.m_PlayerInstance = new();
+            w.Run(3);
+            Check(w.Status == "Нет связи с упаковкой" && w.Link.Takes == 1 &&
+                w.Bag == bag && w.Bag.ProductCount == 1 && w.Shelf.ProductCount == 1, "Used a foreign link");
+            w.Link.m_PlayerInstance = player;
+            w.Run(10);
+            Check(w.Shelf.ProductCount == 0 && w.Bag == bag && w.Link.Takes == 2,
+                "Connection recovery replayed the first piece");
+            w.Delivered(2);
+        }
+        using (var w = new World())
+        {
+            w.Shelf.OnTake = (_, _) => TakeStatus.ItemNull;
+            w.Rack.Boxes[0].ProductCount = 0;
+            var available = new DisplaySlot { ProductID = 8, ProductCount = 1 };
+            DisplayManager.Instance.Others.Add(available);
+            var second = new OrderListData(102, new OrderData(8, 1));
+            OrderManager.Instance.GeneratedOrderLists.Add(second);
+            w.Run(12);
+            Check(w.Courier.m_Parcels.Single().Order == second && w.Courier.IsDispatched &&
+                available.ProductCount == 0 && w.Shelf.ProductCount == 2 && w.Link.Takes == 1,
+                "A refused source blocked another order");
+            w.Shelf.OnTake = null;
+            var courier = new Courier();
+            EmployeeManager.Instance.ActiveCouriers.Add(courier);
+            w.Run(18);
+            Check(courier.m_Parcels.Single().Order == w.Order && courier.IsDispatched &&
+                courier.ReceiveCalls == 1 && w.Courier.ReceiveCalls == 1 && w.Shelf.ProductCount == 1 &&
+                w.Link.Takes == 2 && w.Link.Labels == 2 && w.Bags.Count == 2 && w.Review == null,
+                "Delayed order failed to resume or duplicated the other order");
+        }
+        Console.WriteLine("PASS BagFull, restored shelf, lost or reassigned network component, same bag and one handoff");
+    }
+
+    private static void WithdrawalUncertainty()
+    {
+        using (var w = new World())
+        {
+            w.Shelf.OnTake = (bag, send) =>
+            {
+                w.Shelf.ProductCount--;
+                bag.AddProduct(7);
+                send(1, 1);
+                throw new TimeoutException();
+            };
+            w.Run(12);
+            Check(w.Shelf.Attempts == 1 && w.Shelf.ProductCount == 1 && w.Bag.ProductCount == 1 &&
+                w.Review == 101 && w.Link.Takes == 1 && w.Courier.ReceiveCalls == 0,
+                "Lost or repeated a confirmed withdrawal during a native exception");
+        }
+        foreach (int callbacks in new[] { 0, 2 })
+        {
+            using var w = new World();
+            w.Shelf.OnTake = (bag, send) =>
+            {
+                w.Shelf.ProductCount--;
+                bag.AddProduct(7);
+                for (int i = 0; i < callbacks; ++i) send(1, 1);
+                return TakeStatus.ItemNull;
+            };
+            w.Run(12);
+            Check(w.Shelf.Attempts == 1 && w.Shelf.ProductCount == 1 && w.Link.Takes == 1 &&
+                w.Rack.TotalProductCount == 1, "Replayed a confirmed piece after unexpected native status");
+            w.Delivered(1);
+        }
+        foreach (string scenario in new[] { "shelf only", "bag only", "success without delta", "wrong item" })
+        {
+            using var w = new World();
+            w.Shelf.OnTake = (bag, send) =>
+            {
+                if (scenario is "shelf only" or "wrong item") w.Shelf.ProductCount--;
+                if (scenario == "bag only") bag.AddProduct(7);
+                if (scenario == "wrong item") bag.AddProduct(8);
+                send(1, 1);
+                return scenario == "success without delta" ? TakeStatus.Success : TakeStatus.ItemNull;
+            };
+            w.Run(14);
+            Check(w.Review == 101 && w.Shelf.Attempts == 1 && w.Link.Takes == 0 &&
+                w.Rack.TotalProductCount == 1 && w.Courier.ReceiveCalls == 0,
+                $"Replayed or dispatched uncertain transfer ({scenario})");
+        }
+        Console.WriteLine("PASS conflicting native status, zero or duplicate callbacks, ambiguous deltas never replayed");
+    }
+
     private static void Handover()
     {
         foreach (var mode in new[] { "refuse", "player", "accepted", "revoke" })
@@ -743,6 +948,7 @@ internal static class RecoveryTests
         public readonly Courier Courier = new();
         public readonly NetworkOnlineOrderInteraction Link = new();
         public readonly List<int> Targets = [];
+        public readonly List<string> Diagnostics = [];
         public Func<int, bool> Reachable = _ => true;
         public bool Allowed = true;
         public string Status = "";
@@ -776,7 +982,7 @@ internal static class RecoveryTests
         {
             roster.TryHire(EmployeeRole.Picker, "hire");
             return new PickingController(roster, (_, point) => { Targets.Add(point.Id); return Reachable(point.Id); },
-                (_, _) => { }, _ => { }, _ => { }, canAct: () => Allowed, activity: value => Status = value);
+                (_, _) => { }, _ => { }, Diagnostics.Add, canAct: () => Allowed, activity: value => Status = value);
         }
 
         public void Tick(int delta = 900) => controller.Tick(new SessionSnapshot(roster.Snapshot()), clock += delta);

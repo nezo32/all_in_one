@@ -10,10 +10,13 @@ namespace AllInOne.Mod.Persistence;
 // identifies the version. Neither the original path nor any save data is logged.
 internal readonly record struct NativeSnapshot(SaveKey Key, DateTime Written)
 {
-    public static NativeSnapshot? Read(SaveManager manager, int slot, string selected)
+    public static NativeSnapshot? Read(SaveManager manager, int slot, string selected) =>
+        Read(slot, manager.GetSlotPath(slot), selected);
+
+    internal static NativeSnapshot? Read(int slot, string slotFile, string selected)
     {
         var root = GameSaveRoot.Path;
-        string slotPath = Resolve(root, manager.GetSlotPath(slot));
+        string slotPath = Resolve(root, slotFile);
         string file = Resolve(root, selected);
         try
         {

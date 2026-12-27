@@ -32,7 +32,8 @@ internal sealed class PanelInput
 
     public bool RestoreSupplyFocus(PanelFocus previous, bool wasReviewing, bool reviewing, bool refreshing)
     {
-        bool restore = !previous.Foreign && (previous.Index.HasValue ? wasReviewing != reviewing : deferredSupplyFocus);
+        bool restore = !previous.Foreign && (wasReviewing != reviewing ||
+            (!previous.Index.HasValue && deferredSupplyFocus));
         deferredSupplyFocus = restore && !reviewing && refreshing;
         // Claim the redraw even while disabled so ordinary Tab fallback
         // cannot advance to an unrelated control.
@@ -63,18 +64,16 @@ internal sealed class PanelInput
     }
 }
 
-// An empty selection may enter our rows with Tab. A native control always
-// retains its own keys, including Escape in an unrelated text field.
+// Clicking empty space clears Unity's selection, without dismissing a review.
 internal readonly record struct PanelFocus(int? Index, bool Foreign = false)
 {
     public bool CanTab(bool open, bool embedded) => !Foreign && (open || embedded);
-    public bool CanCancel(bool open, bool confirming) => !Foreign && (open || (confirming && Index.HasValue));
+    public bool CanCancel(bool open, bool confirming) => !Foreign && (open || confirming);
 
     public int? AfterRedraw(bool wasConfirming, bool confirming, int row)
     {
         if (Foreign) return null;
         if (confirming && !wasConfirming) return 0; // Cancel is always first.
-        if (Index == null) return null;
         return wasConfirming && !confirming ? row : Index;
     }
 
@@ -99,17 +98,16 @@ internal readonly record struct PanelNotices(bool HasSnapshot, string? Notice, i
     public int Height => ShopHeight + (Order.HasValue ? 48 : 0);
 }
 
-// Keep the second click outside the entire original hit area, including when
-// the inline status footer appears while waiting for the host.
-internal readonly record struct SupplyLayout(float Width, float Height, bool Compact)
+// Keep confirmation outside the first click's entire hit area.
+internal readonly record struct SupplyLayout(float Width, float Height)
 {
-    public float Inset => Compact ? 4 : 8;
-    public float FirstWidth => Compact ? 166 : 180;
-    public float ConfirmWidth => Compact ? 124 : 152;
+    public float Inset => 8;
+    public float FirstWidth => 200;
+    public float ConfirmWidth => 164;
     public float ConfirmX => Width - Inset - ConfirmWidth;
     public float FirstX => ConfirmX - 8 - FirstWidth;
     public float TextWidth => FirstX - Inset - 8;
-    public float ButtonHeight => Compact ? Height - 2 : 46;
+    public float ButtonHeight => 48;
     public float ButtonTop => (Height - ButtonHeight) / 2;
 }
 
@@ -128,6 +126,6 @@ internal static class PanelLayout
             height = ExpandedHeight;
         }
         float first = top - 12, last = top + height + 12;
-        return Math.Clamp(Math.Clamp(offset, last - viewport, first), 0, Math.Max(0, extent - viewport));
+        return Math.Clamp(Math.Clamp(offset, Math.Min(first, last - viewport), first), 0, Math.Max(0, extent - viewport));
     }
 }

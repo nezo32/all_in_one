@@ -14,6 +14,7 @@ internal sealed class SupplyWatch : IDisposable
     private readonly Func<bool> host;
     private long seen = StaffFunds.SupplyRevision;
     public long Version { get; private set; }
+    public string Reason { get; set; } = "existing supply review";
     public long Review => roster.SupplyReview;
     public bool Current => seen == StaffFunds.SupplyRevision;
     public event Action<float, bool>? Payment;
@@ -25,15 +26,20 @@ internal sealed class SupplyWatch : IDisposable
         StaffFunds.SupplyPayment += Observe;
     }
 
-    public void Change()
+    public void Change(string reason)
     {
+        Reason = reason;
         ++Version;
         roster.RequireSupplyReview();
     }
 
-    public void Complete(long token)
+    public void Complete(long token, string reason)
     {
-        if (Current && roster.TryCompleteSupply(token)) ++Version;
+        if (Current && roster.TryCompleteSupply(token))
+        {
+            Reason = reason;
+            ++Version;
+        }
     }
 
     private void Observe(long revision, float amount, bool request)
@@ -44,14 +50,14 @@ internal sealed class SupplyWatch : IDisposable
             if (!host()) return;
             bool continuous = revision == seen + 1;
             seen = revision;
-            Change();
+            Change(!continuous ? "gap in payment signals" : request ? "unlinked payment request" : "unlinked debit");
             if (continuous) Payment?.Invoke(amount, request);
         }
         catch (Exception)
         {
             // Never interrupt a native payment. A failed observation cannot
             // count towards completion of the current checkout.
-            Change();
+            Change("payment observation failed");
         }
     }
 
@@ -60,7 +66,7 @@ internal sealed class SupplyWatch : IDisposable
         long revision = StaffFunds.SupplyRevision;
         if (revision == seen || !host()) return;
         seen = revision;
-        Change();
+        Change("payment outside main thread");
     }
 
     public void Dispose() => StaffFunds.SupplyPayment -= Observe;

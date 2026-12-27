@@ -24,7 +24,7 @@ public sealed class GameObject : Object
     public string name => "bag";
     public T GetComponent<T>() => (T)Child!;
 }
-public sealed class Transform { public Vector3 position { get; set; } }
+public sealed class Transform : Object { public Vector3 position { get; set; } }
 public sealed class Rigidbody : Object
 {
     public bool isKinematic { get; set; }

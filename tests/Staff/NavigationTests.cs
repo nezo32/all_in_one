@@ -10,12 +10,12 @@ using unity::UnityEngine.AI;
 
 namespace SupermarketSimulator.Clerk
 {
-    internal class Clerk : unity::UnityEngine.Object
+    internal partial class Clerk : unity::UnityEngine.Object
     {
         public readonly GameObject gameObject = new();
         public NavMeshAgent m_NavmeshAgent = new() { areaMask = 11, radius = .4f, acceleration = 6 };
         public readonly List<float> m_RestockerWalkingSpeeds = [2.5f];
-        public readonly Transform transform = new();
+        public Transform transform => gameObject.transform;
     }
 }
 
@@ -51,7 +51,8 @@ namespace AllInOne.Mod.Staff
             Check(StaffNavigation.TryHome(EmployeeRole.Buyer, template, null, out var buyer));
             Check(Vector3.Distance(buyer, native.transform.position) >= .95f);
             Check(Vector3.Distance(buyer, default) >= .95f);
-            var other = new StaffAvatar(buyer, new Vector3(-1.2f, 0, 0));
+            using var other = new StaffAvatar(EmployeeRole.Buyer, template, buyer, true, _ => { });
+            GameObject.Roots[^1].transform.position = new Vector3(-1.2f, 0, 0);
             Check(StaffNavigation.TryHome(EmployeeRole.Picker, template, other, out var picker));
             Check(Vector3.Distance(picker, other.Home) >= .95f && Vector3.Distance(picker, other.Position) >= .95f);
             NavMesh.Available = false;
@@ -59,7 +60,7 @@ namespace AllInOne.Mod.Staff
             NavMesh.Available = true;
             var root = new GameObject();
             var agent = root.Agent;
-            var route = new StaffNavigation(root, template, picker);
+            var route = new StaffNavigation(root, template, picker, EmployeeRole.Picker);
             Check(agent.speed == 2.5f && agent.radius == .4f && agent.acceleration == 6);
             Check(template.m_NavmeshAgent.speed == 0);
             var point = new Vector3(8, 0, 0);
@@ -99,12 +100,12 @@ namespace AllInOne.Mod.Staff
             Console.WriteLine("PASS centre obstructed after detour, repeated approach denied, reopened route");
             route.ReturnHome();
             Time.time = 10;
-            route.Update();
+            route.Update(null);
             Check(agent.hasPath && agent.target == picker);
             route.ReturnHome();
             Check(agent.hasPath);
             agent.transform.position = picker;
-            route.Update();
+            route.Update(null);
             Check(!agent.hasPath);
             agent.isOnNavMesh = false;
             Check(!route.Ready && !route.MoveTo(point));
@@ -114,7 +115,7 @@ namespace AllInOne.Mod.Staff
             var near = new GameObject();
             near.Agent.transform.position = new Vector3(8.21f, 0, 0);
             near.Agent.areaMask = 11;
-            var aroundDoor = new StaffNavigation(near, template, picker);
+            var aroundDoor = new StaffNavigation(near, template, picker, EmployeeRole.Picker);
             NavMesh.Detour = true;
             Check(!aroundDoor.MoveTo(point) && near.Agent.hasPath);
             NavMesh.Detour = false;

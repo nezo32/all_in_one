@@ -11,16 +11,19 @@ namespace AllInOne.Mod.Staff;
 internal sealed class StaffNavigation
 {
     private readonly NavMeshAgent agent;
+    private readonly EmployeeRole role;
     private readonly int areaMask;
     private readonly NavMeshPath path = new();
     private readonly RouteWatch watch = new();
     private Vector3? requested;
     private Vector3 target;
-    private float retry, returnAt;
-    private bool idle = true;
+    private float retry, returnAt, checkStationAt;
+    private StaffStation? station;
+    private Quaternion? facing;
+    public bool Idle { get; private set; }
     public string? Obstacle { get; private set; }
     public bool IsBlocked => retry > 0;
-    public Vector3 Home { get; }
+    public Vector3 Home { get; private set; }
     public bool Ready => agent && agent.isOnNavMesh;
     public float Speed => agent.velocity.magnitude;
 
@@ -29,54 +32,76 @@ internal sealed class StaffNavigation
     private static NavMeshAgent Source(Clerk prefab) => prefab.m_NavmeshAgent
         ? prefab.m_NavmeshAgent : prefab.gameObject.GetComponentInChildren<NavMeshAgent>(true);
 
-    // Reserve neither the actual vanilla post nor the other role's home while
-    // that role is away on a job. A single native post can serve as both anchors.
     public static bool TryHome(EmployeeRole role, Clerk prefab, StaffAvatar? other, out Vector3 home)
     {
         home = default;
         if (!prefab || !EmployeeManager.HasInstance) return false;
-        var manager = EmployeeManager.Instance;
-        var posts = manager.m_RestockerSpawnPositions;
         var agent = Source(prefab);
-        if (!agent || posts == null || posts.Length == 0) return false;
-        // The Steam IL2CPP build retains the int overloads. The filter overload
-        // and agentTypeID getter are reconstructed bindings in its interop DLL.
-        int areaMask = agent.areaMask;
-        if (areaMask == 0) return false;
-        var path = new NavMeshPath();
-        var clerks = manager.m_ActiveRestockers;
-        float radius = agent.radius;
-        bool Free(Vector3 point)
-        {
-            bool Near(Vector3 p) => !RouteWatch.Separated(point.x - p.x, point.z - p.z, radius);
-            if (other is { Alive: true } && (Near(other.Position) || Near(other.Home))) return false;
-            foreach (var post in posts) if (post && Near(post.position)) return false;
-            if (clerks != null)
-                for (int i = 0; i < clerks.Count; i++)
-                    if (clerks[i] && Near(clerks[i].transform.position)) return false;
+        if (!agent || agent.areaMask == 0) return false;
+        var station = StaffStation.Find(role);
+        if (station is { } site && TryNearby(site.Point, site.Yaw, site, agent.radius, agent.areaMask, other, out home))
             return true;
-        }
-
-        for (int i = 0; i < posts.Length; ++i)
+        // A PC can still be in placement mode when the shop is loaded.
+        // Use a free spot off the vanilla posts and walk over when ready.
+        var posts = EmployeeManager.Instance.m_RestockerSpawnPositions;
+        for (int i = 0; posts != null && i < posts.Length; ++i)
         {
             var post = posts[(i + (int)role) % posts.Length];
-            if (!post || !NavMesh.SamplePosition(post.position, out var anchor, 3, areaMask)) continue;
-            for (int j = 0; j < 24; ++j)
-            {
-                float angle = (j + (int)role * 4) * Mathf.PI / 4;
-                var offset = new Vector3(Mathf.Cos(angle), 0, Mathf.Sin(angle)) * (1.2f + j / 8);
-                if (!NavMesh.SamplePosition(anchor.position + offset, out var hit, .65f, areaMask) ||
-                    !Free(hit.position) || !NavMesh.CalculatePath(anchor.position, hit.position, areaMask, path) ||
-                    path.status != NavMeshPathStatus.PathComplete) continue;
-                home = hit.position;
+            if (post && TryNearby(post.position, (int)role * 180, station, agent.radius, agent.areaMask, other, out home))
                 return true;
-            }
         }
         return false;
     }
 
-    public StaffNavigation(GameObject root, Clerk prefab, Vector3 start)
+    private static bool TryNearby(Vector3 centre, float yaw, StaffStation? station,
+        float radius, int areaMask, StaffAvatar? other, out Vector3 home)
     {
+        home = default;
+        // The Steam IL2CPP build retains the int overloads. The filter overload
+        // and agentTypeID getter are reconstructed bindings in its interop DLL.
+        if (!NavMesh.SamplePosition(centre, out var anchor, 2, areaMask) ||
+            Math.Abs(anchor.position.y - centre.y) > 1.9f) return false;
+        var manager = EmployeeManager.Instance;
+        var posts = manager.m_RestockerSpawnPositions;
+        var path = new NavMeshPath();
+        var clerks = manager.m_ActiveRestockers;
+        var players = PlayerManager.HasInstance ? PlayerManager.Instance.PlayerInstances : null;
+        bool Free(Vector3 point)
+        {
+            bool Near(Vector3 p) => !RouteWatch.Separated(point.x - p.x, point.z - p.z, radius);
+            if (Near(centre) || station?.Reserved(point, radius) == true) return false;
+            if (other is { Alive: true } && (Near(other.Position) || Near(other.Home))) return false;
+            if (posts != null)
+                foreach (var post in posts) if (post && Near(post.position)) return false;
+            if (clerks != null)
+                for (int i = 0; i < clerks.Count; i++)
+                    if (clerks[i] && Near(clerks[i].transform.position)) return false;
+            if (players != null)
+                for (int i = 0; i < players.Count; i++)
+                    if (players[i] && Near(players[i].transform.position)) return false;
+            return true;
+        }
+
+        // Prefer either side over standing between the player and their work.
+        ReadOnlySpan<int> directions = stackalloc int[] { 0, 4, -1, 5, -2, 1, 3, 2 };
+        for (int j = 0; j < 24; ++j)
+        {
+            float angle = (directions[j % 8] * 45 - yaw) * Mathf.PI / 180;
+            var offset = new Vector3(Mathf.Cos(angle), 0, Mathf.Sin(angle)) * (1.2f + j / 8);
+            if (!NavMesh.SamplePosition(anchor.position + offset, out var hit, .65f, areaMask) ||
+                !Free(hit.position) || !NavMesh.CalculatePath(anchor.position, hit.position, areaMask, path) ||
+                path.status != NavMeshPathStatus.PathComplete ||
+                (station?.Point == centre && path.corners is not { Length: 2 })) continue;
+            home = hit.position;
+            return true;
+        }
+        return false;
+    }
+
+    public StaffNavigation(GameObject root, Clerk prefab, Vector3 start, EmployeeRole role, bool idle = true)
+    {
+        this.role = role;
+        Idle = idle;
         Home = start;
         var original = Source(prefab);
         areaMask = original.areaMask;
@@ -93,21 +118,57 @@ internal sealed class StaffNavigation
 
     public void ReturnHome()
     {
-        if (idle) return;
+        if (Idle) return;
         Clear();
-        idle = true;
+        Idle = true;
         returnAt = Time.time + 1;
     }
 
-    public void Update()
+    public void Update(StaffAvatar? other)
     {
-        if (idle && Time.time >= returnAt && Navigate(Home)) returnAt = Time.time + 2;
+        if (Idle && Time.time >= returnAt)
+        {
+            if (Time.time >= checkStationAt && EmployeeManager.HasInstance)
+            {
+                checkStationAt = Time.time + 2;
+                var current = StaffStation.Find(role);
+                if (current == null) station = null;
+                else if ((current != station || IsBlocked) &&
+                    TryNearby(current.Value.Point, current.Value.Yaw, current, agent.radius, areaMask, other, out var home)
+                    && (Vector3.Distance(agent.transform.position, home) < .05f || Calculate(home)))
+                {
+                    station = current;
+                    Home = home;
+                }
+            }
+            if (Navigate(Home))
+            {
+                returnAt = Time.time + 2;
+                if (station is { } site)
+                {
+                    var here = agent.transform.position;
+                    var look = new Vector3(site.Point.x - here.x, 0, site.Point.z - here.z);
+                    if (look.magnitude > .1f) Face(Quaternion.LookRotation(look));
+                }
+            }
+        }
+        if (facing is { } direction)
+            agent.transform.rotation = Quaternion.RotateTowards(agent.transform.rotation, direction, 360 * Time.deltaTime);
     }
 
     public bool MoveTo(Vector3 point)
     {
-        idle = false;
-        return Navigate(point);
+        Idle = false;
+        if (!Navigate(point)) return false;
+        if (facing == null && StaffStation.Facing(role, point) is float yaw)
+            Face(Quaternion.Euler(0, yaw, 0));
+        return true;
+    }
+
+    private void Face(Quaternion direction)
+    {
+        agent.updateRotation = false;
+        facing = direction;
     }
 
     private void Clear()
@@ -126,6 +187,8 @@ internal sealed class StaffNavigation
         if (changed)
         {
             Clear();
+            facing = null;
+            agent.updateRotation = true;
             requested = point;
         }
         if (now < retry) return false;

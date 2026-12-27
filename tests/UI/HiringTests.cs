@@ -36,6 +36,9 @@ internal static class HiringTests
                 Read().Terms.Contains("$123.45") && Read().Terms.Contains("$6.78 в день"),
                 "Visible hiring terms");
             Check(!HiringRow.For(role, host.Current, null, false).Enabled, "No blind hire");
+            Check(HiringRow.For(role, host.Current, quote, false, fresh: false) is
+                { Enabled: false, Known: false, Status: "Проверяем штат…", Action: "Ожидание", Price: null },
+                "A cached vacancy is never offered while ownership is uncertain");
             editor.Confirm(role);
             Check(charges == 0 && editor.Offer == quote, "The row opens a review only");
             editor.Cancel();
@@ -46,7 +49,7 @@ internal static class HiringTests
             Check(charges == 1 && Read() is { Enabled: true, Status: "В штате", Action: "Уволить" } &&
                 Read().Paused == (role == EmployeeRole.Buyer), "Zero budget pauses only hired buyer");
             Check(Read().Activity("Ждёт заказ") == (role == EmployeeRole.Buyer
-                ? "Пауза · бюджет $0\nЗакупки → Бюджет на день" : "Ждёт заказ"),
+                ? "Пауза · бюджет $0" : "Ждёт заказ"),
                 "Budget pause takes precedence over a previous status");
             var status = new StaffStatus { Failed = true };
             Check(Read().Activity(status.Description(null)) == "Не удалось показать сотрудника",
@@ -75,38 +78,35 @@ internal static class HiringTests
                 "Vacancy restored without stale spawn errors");
         }
 
-        foreach (float width in new[] { 640, 1000, 1280, 1920 })
-        foreach (float height in new[] { 360, 600, 720, 1080 })
-        foreach (float pivot in new[] { 0f, .25f, .5f, .75f, 1f })
+        foreach (float width in new[] { 640, 995, 1000, 1280, 1920 })
+        foreach (float height in new[] { 33, 44, 54 })
+        foreach (float gap in new[] { 0, 6, 10 })
         {
-            var layout = HiringLayout.Fit(width, height, pivot);
-            float lower = -height * pivot, upper = height * (1 - pivot);
-            float half = HiringLayout.Height * layout.Scale / 2;
-            Check(layout.Fraction is >= .72999f and < 1 && layout.Scale > 0 &&
-                layout.Scale * HiringLayout.Width <= width + .001f &&
-                layout.CentreY - half >= lower - .001f && layout.CentreY + half <= upper + .001f &&
-                (layout.CentreY + half <= lower * layout.Fraction + .001f ||
-                 layout.CentreY - half >= upper * layout.Fraction - .001f),
-                "Both rows fit in the margin without covering the native tab");
+            var layout = new HiringLayout(width, height, gap, 8);
+            Check(layout.Columns == 5 && layout.ExtraHeight == height + gap &&
+                layout.CellWidth > (width - gap * 7) / 8, "Two rows with wider labels");
+            for (int i = 0; i < 10; i++)
+            {
+                Check(layout.Left(i) >= 0 && layout.Left(i) + layout.CellWidth <= width + .001f &&
+                    layout.Top(i) == (i < 5 ? 0 : height + gap), "Each tab fits in the header");
+                if (i % 5 != 0)
+                    Check(layout.Left(i - 1) + layout.CellWidth + gap <= layout.Left(i) + .001f,
+                        "Adjacent tabs never overlap");
+            }
         }
-        float small = HiringLayout.Fit(640, 360, .5f).Scale;
-        Check(!HiringLayout.Readable(small, 1) && HiringLayout.Readable(small, 2) &&
-            HiringLayout.Readable(small, null) && HiringLayout.Readable(small, 0),
-            "Tiny rows use fallback only with a reliable screen projection");
-        Check(HiringLayout.Readable(HiringLayout.Fit(1280, 720, .5f).Scale, 1) &&
-            HiringLayout.Readable(HiringLayout.Fit(1920, 1080, .5f).Scale, 1) &&
-            !HiringLayout.Readable(.8f, .6f), "Both reference sizes fit, tiny free band does not");
-        Console.WriteLine("PASS hiring rows, sync, review, one payment, budget pause, native layout margins");
+        Check(HiringLayout.Extent(975, 424) == 424 && HiringLayout.Extent(975, 190) > 340,
+            "The reference card has no empty scroll tail, short viewports can scroll");
+        Check(PanelLayout.Scroll(0, 40, 420, 327, 50, null) == 315, "Very short masks stay valid");
+        Console.WriteLine("PASS two-row strip, synchronized vacancies, one payment, budget and masked card");
     }
-
     private static void Keyboard()
     {
         PanelFocus empty = default;
         var native = new PanelFocus(null, Foreign: true);
         Check(empty.CanTab(false, true) && !empty.CanTab(false, false) &&
-            !empty.CanCancel(false, true) && !empty.CanCancel(false, false) &&
+            empty.CanCancel(false, true) && !empty.CanCancel(false, false) && empty.AfterRedraw(true, false, 2) == 2 &&
             empty.AfterRedraw(false, false, 0) == null,
-            "Rows never take focus on arrival or consume Escape without focus");
+            "Empty focus dismisses an active review and otherwise leaves Escape to the computer");
         Check(!native.CanTab(false, true) && !native.CanCancel(false, true) &&
             native.Next(4, false, _ => true) == null && native.AfterRedraw(true, false, 1) == null &&
             native.AfterRedraw(false, true, 1) == null, "Native controls keep keys and focus");

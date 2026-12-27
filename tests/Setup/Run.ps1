@@ -5,13 +5,13 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows -or ![Environment]::Is64BitProcess) { throw 'Requires Windows x64.' }
 $repo = [IO.Path]::GetFullPath("$PSScriptRoot/../..")
-$exe = 'AllInOne-Setup-1.0.0-rc.5.exe'
+$exe = 'AllInOne-Setup-1.0.0-rc.6.exe'
 $candidate = "$repo/artifacts/$exe"
 $actual = (Get-FileHash -LiteralPath $candidate).Hash
 if ((Get-Content -LiteralPath "$candidate.sha256" -Raw).Trim() -cne "$actual  $exe") {
     throw 'Incorrect setup checksum'
 }
-if ([Diagnostics.FileVersionInfo]::GetVersionInfo($candidate).ProductVersion -cne '1.0.0-rc.5') {
+if ([Diagnostics.FileVersionInfo]::GetVersionInfo($candidate).ProductVersion -cne '1.0.0-rc.6') {
     throw 'Incorrect setup version'
 }
 Write-Host "Testing $exe $actual"
@@ -30,6 +30,10 @@ if ((Get-FileHash -LiteralPath $rc3).Hash -ne 'B1A3147B6831D9AB2CAD5E76F05F4E780
 $rc4 = "$repo/artifacts/AllInOne-1.0.0-rc.4.zip"
 if ((Get-FileHash -LiteralPath $rc4).Hash -ne 'F0C37847D13930C38C073016F7E5E6CA0B414F454B9F047A5599CF242B62B8F9') {
     throw 'Unexpected RC4 archive'
+}
+$rc5 = "$repo/artifacts/AllInOne-1.0.0-rc.5.zip"
+if ((Get-FileHash -LiteralPath $rc5).Hash -ne 'D4AF7057EC7C5F1B95241663F88F01A38531E477B7046676939C9FC06A9E4514') {
+    throw 'Unexpected RC5 archive'
 }
 $bin = [IO.Path]::GetFullPath("$PSScriptRoot/bin")
 $root = Join-Path $bin ([IO.Path]::GetRandomFileName())
@@ -52,8 +56,8 @@ try {
         try { $inputStream.CopyTo($outputStream) }
         finally { $inputStream.Dispose(); $outputStream.Dispose() }
     }
-    $pin = 'D4AF7057EC7C5F1B95241663F88F01A38531E477B7046676939C9FC06A9E4514'
-    if ((Get-FileHash -LiteralPath "$root/cache/package.zip").Hash -ne $pin) { throw 'Unexpected RC5' }
+    $pin = 'D7213F11633F447F35C03E36F22537DE1C81FCEB37DAC57EFE30686F799A17A3'
+    if ((Get-FileHash -LiteralPath "$root/cache/package.zip").Hash -ne $pin) { throw 'Unexpected RC6' }
     [IO.Compression.ZipFile]::ExtractToDirectory("$root/cache/package.zip", "$root/fixture")
     $dummyHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes('fixture')))
     foreach ($name in 'install', 'update') {
@@ -64,7 +68,7 @@ try {
             Replace('D021CCC7B5F0DE451C8C833DAA6448AA8B0877D2051ABACD8F2E87503161AEF6', $dummyHash)
         [IO.File]::WriteAllText($script, $source)
     }
-    $testZip = "$root/artifacts/AllInOne-1.0.0-rc.5.zip"
+    $testZip = "$root/artifacts/AllInOne-1.0.0-rc.6.zip"
     [IO.Compression.ZipFile]::CreateFromDirectory("$root/fixture", $testZip)
     $builder = [IO.File]::ReadAllText("$repo/scripts/build-setup.ps1").Replace($pin, (Get-FileHash -LiteralPath $testZip).Hash)
     [IO.File]::WriteAllText("$root/scripts/build-setup.ps1", $builder)
@@ -76,7 +80,7 @@ try {
     $compiler = "$env:windir/Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     & $compiler /nologo /platform:x64 /target:exe /codepage:65001 /r:System.IO.Compression.FileSystem.dll "/out:$root\Checks.exe" "$PSScriptRoot\Checks.cs"
     if ($LASTEXITCODE) { throw "C# compilation failed ($LASTEXITCODE)" }
-    $arguments = @($candidate, "$root/artifacts/$exe", $rc1, $rc2, $rc3, $rc4)
+    $arguments = @($candidate, "$root/artifacts/$exe", $rc1, $rc2, $rc3, $rc4, $rc5)
     if ($LegacyDirectory) { $arguments += (Resolve-Path -LiteralPath $LegacyDirectory).Path }
     & "$root/Checks.exe" @arguments
     if ($LASTEXITCODE) { throw "Setup checks failed ($LASTEXITCODE)" }

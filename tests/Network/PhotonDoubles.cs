@@ -53,7 +53,7 @@ namespace Photon.Realtime
         public void remove_EventReceived(Il2CppSystem.Action<EventData> handler) => Handlers.Remove(handler);
     }
 
-    internal enum ReceiverGroup { Others }
+    internal enum ReceiverGroup { Others, MasterClient }
     internal sealed class RaiseEventOptions
     {
         public ReceiverGroup Receivers { get; set; }

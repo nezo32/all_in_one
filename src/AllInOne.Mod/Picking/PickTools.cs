@@ -34,14 +34,24 @@ internal readonly record struct PickTools(int Capacity, NetworkOnlineOrderIntera
             if (player.NetworkObjectsContainer)
                 foreach (var child in player.NetworkObjectsContainer.GetComponentsInChildren<NetworkOnlineOrderInteraction>(true))
                     if (LocalLink(child)) { link = child; break; }
+            if (!link)
+                foreach (var child in player.GetComponentsInChildren<OnlineOrderInteraction>(true))
+                    if (Local(child) && LocalLink(child.m_NetworkOrderInteraction))
+                    {
+                        link = child.m_NetworkOrderInteraction;
+                        break;
+                    }
         }
         var prefab = manager.m_OrderPaperBagPrefab;
         if (!prefab && source) prefab = source!.m_OrderPaperBagPrefab;
-        if (!prefab) prefab = NetworkOrderManager.Instance.m_OrderPaperBagPrefab;
+        if (!prefab && NetworkOrderManager.HasInstance) prefab = NetworkOrderManager.Instance.m_OrderPaperBagPrefab;
         return new PickTools(source ? source!.m_MaxBagItemCount : 0, link, prefab);
     }
 
-    public bool CanBroadcast => Network || PhotonAuthority.IsOfflineRoom;
+    public bool CanBroadcast => PhotonAuthority.IsOfflineRoom ||
+        (Network && NetworkOrderManager.HasInstance && PlayerManager.HasInstance &&
+         PlayerManager.Instance.LocalPlayer &&
+         (!Network!.m_PlayerInstance || Network.m_PlayerInstance == PlayerManager.Instance.LocalPlayer));
 
     public void BroadcastTake(int display, int slot)
     {

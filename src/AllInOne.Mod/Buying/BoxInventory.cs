@@ -8,8 +8,14 @@ namespace AllInOne.Mod.Buying;
 // the street. Count one UID in one place, preferring the more specific source.
 internal sealed class BoxInventory
 {
+    internal sealed class UnavailableException : InvalidOperationException
+    {
+        public UnavailableException(Exception cause) : base("Incomplete box inventory.", cause) { }
+    }
+
+    public bool Conflicting { get; private set; }
     private readonly Dictionary<int, (int Product, int Units, StockArea Area, BoxData? Source, int Origins)> boxes = new();
-    private readonly Dictionary<int, (long Rack, long Street, long Loose)> totals = new();
+    private readonly Dictionary<int, (long Rack, long Street, long Loose, int Occupied)> totals = new();
     private Dictionary<int, Dictionary<int, (int Origins, BoxData? Source)>>? conflicts;
 
     public void Observe(BoxData data, StockArea area, bool carried = false) =>
@@ -17,7 +23,8 @@ internal sealed class BoxInventory
 
     public void Observe(int uid, int product, int units, StockArea area, BoxData? source = null, bool carried = false)
     {
-        if (units < 0 || area == StockArea.Shelf) throw new ArgumentOutOfRangeException();
+        if (units < 0 || area is not (StockArea.Warehouse or StockArea.Unloading or StockArea.Transit))
+            throw new ArgumentOutOfRangeException();
         // Inventory and a carrier are independent sources of the same transit stock.
         int origins = 1 << (carried ? 4 : (int)area);
         if (conflicts?.TryGetValue(uid, out var claims) == true)
@@ -31,6 +38,7 @@ internal sealed class BoxInventory
         {
             if (previous.Product != product || previous.Units != units)
             {
+                Conflicting = true;
                 // A partial read may still record other boxes in transit. Two
                 // products under one UID identify neither, even across sources
                 // or if one of them is repeated later in the same scan.
@@ -69,6 +77,7 @@ internal sealed class BoxInventory
     private void Adjust(int product, StockArea area, int units)
     {
         totals.TryGetValue(product, out var count);
+        count.Occupied += Math.Sign(units);
         switch (area)
         {
             case StockArea.Warehouse: count.Rack += units; break;
@@ -79,10 +88,11 @@ internal sealed class BoxInventory
         totals[product] = count;
     }
 
-    public ProductStock Product(int id, int capacity, int pack, long price, int displayed)
+    public ProductStock Product(int id, int capacity, int pack, long price)
     {
         totals.TryGetValue(id, out var count);
-        return new ProductStock(id, capacity, pack, price, displayed, count.Rack, count.Street, count.Loose);
+        return new ProductStock(id, capacity, pack, price, warehouse: count.Rack, unloading: count.Street,
+            transit: count.Loose, occupiedBoxes: count.Occupied);
     }
 
     public bool Empty => boxes.Count == 0;
@@ -91,6 +101,26 @@ internal sealed class BoxInventory
     public bool Filled(int uid, int product, int units, int size) =>
         boxes.TryGetValue(uid, out var box) && box.Product == product && box.Units == units &&
         box.Source != null && (int)box.Source.Size == size;
+
+    // Solo has no network spawn result. Only accept the exact change inside
+    // one synchronous Delivery, with all new boxes on the unloading pad.
+    public List<BoxData>? FreshStreetBoxes(BoxInventory before, int expected)
+    {
+        if (boxes.Count - before.boxes.Count != expected) return null;
+        var fresh = new List<BoxData>(expected);
+        foreach (var (uid, box) in boxes)
+        {
+            if (before.boxes.TryGetValue(uid, out var old))
+            {
+                if (old.Product != box.Product || old.Units != box.Units || old.Area != box.Area) return null;
+                continue;
+            }
+            if (box.Area != StockArea.Unloading || box.Source is not { } data || data.UID != uid ||
+                data.ProductID != box.Product || data.ProductCount != box.Units) return null;
+            fresh.Add(data);
+        }
+        return fresh.Count == expected ? fresh : null;
+    }
 
     // A box can disappear from the street before the restocker or rack takes
     // ownership. Keep its live data until it is racked or emptied. A

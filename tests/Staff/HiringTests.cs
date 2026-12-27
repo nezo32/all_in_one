@@ -63,7 +63,7 @@ internal static class HiringTests
         }
         void Unchanged()
         {
-            Check(money.Transitions == 0 && StaffAvatar.Live == 0 && !host.State.Roster.BuyerHired &&
+            Check(money.Transitions == 0 && AvatarFixture.Live == 0 && !host.State.Roster.BuyerHired &&
                 host.State.Equals(peer.State) && !host.State.PaymentBlocked && host.State.Version == 0);
         }
 
@@ -86,10 +86,10 @@ internal static class HiringTests
         Check(client.HiringStatus.Contains("Цена"));
         Unchanged();
         template.HiringCost = 100;
-        StaffAvatar.OnSpawn = () => template.DailyWage = 90;
+        AvatarFixture.OnSpawn = () => template.DailyWage = 90;
         Submit(client, buyer);
         Deliver();
-        StaffAvatar.OnSpawn = null;
+        AvatarFixture.OnSpawn = null;
         Check(client.HiringStatus.Contains("ставка"));
         Unchanged();
         template.DailyWage = 25;
@@ -99,22 +99,30 @@ internal static class HiringTests
         NavMesh.Available = true;
         Check(client.HiringStatus.Contains("разместить"));
         Unchanged();
+        var skin = template.RestockerPrefab.gameObject
+            .GetComponentInChildren<unity::UnityEngine.SkinnedMeshRenderer>(true);
+        var mesh = skin.sharedMesh;
+        skin.sharedMesh = null!;
+        Submit(client, buyer);
+        Deliver();
+        skin.sharedMesh = mesh;
+        Unchanged();
         money.Money = 99.99f;
         Submit(client, buyer);
         Deliver();
         Check(client.HiringStatus.Contains("недостаточно"));
         Unchanged();
-        Console.WriteLine("PASS owner and peer price/wage mismatch, change during spawn, placement and funds reasons");
+        Console.WriteLine("PASS owner and peer price/wage mismatch, change during spawn, placement, missing mesh and funds");
 
         money.Money = 1000;
         Submit(client, picker);
         Deliver();
-        Check(money.Money == 900 && money.Transitions == 1 && StaffAvatar.Live == 1);
+        Check(money.Money == 900 && money.Transitions == 1 && AvatarFixture.Live == 1);
         money.Deferred = true;
         Submit(client, buyer);
         Deliver();
         Check(host.State.Equals(peer.State) && peer.State.PaymentBlocked && peer.State.Version == 2 &&
-            !peer.State.Roster.BuyerHired && peer.State.Roster.PickerHired && StaffAvatar.Live == 1);
+            !peer.State.Roster.BuyerHired && peer.State.Roster.PickerHired && AvatarFixture.Live == 1);
         Check(money.Money == 900 && money.Pending == -100 && money.Transitions == 2 &&
             money.NetworkMoneyManager.Requests == 1);
         money.Finish();
@@ -132,7 +140,7 @@ internal static class HiringTests
         Check(client.HiringStatus.Contains("не подтверждён"));
         Submit(client, picker);
         Deliver();
-        Check(!peer.State.Roster.PickerHired && StaffAvatar.Live == 0 && client.HiringStatus.Contains("не подтверждён"));
+        Check(!peer.State.Roster.PickerHired && AvatarFixture.Live == 0 && client.HiringStatus.Contains("не подтверждён"));
         var saved = new ShopState();
         staff.Capture(saved);
         var restored = staff.CreateHost(saved);
@@ -181,12 +189,65 @@ internal static class HiringTests
         Check(local.Apply(1, hire) == CommandResult.Applied && local.Apply(1, hire) == CommandResult.Duplicate);
         staff.Apply(local.Snapshot());
         staff.Update(local, () => { });
-        Check(money.Transitions == 4 && money.Money == 675 && StaffAvatar.Live == 1 &&
+        Check(money.Transitions == 4 && money.Money == 675 && AvatarFixture.Live == 1 &&
             PhotonNetwork.Sent.Count == 0 && PhotonNetwork.NetworkingClient.Handlers.Count == 0);
         ++generation;
         EmployeeManager.Instance.ChargeDailyWages();
         Check(money.Transitions == 4 && money.Money == 675 && money.NetworkMoneyManager.Requests == 2);
-        PhotonAuthority.NativeGeneration = null;
         Console.WriteLine("PASS native hiring once without poses, payroll cannot cross local loads");
+        PayrollWithoutPrefab(staff);
+        PhotonAuthority.NativeGeneration = null;
+    }
+
+    private static void PayrollWithoutPrefab(StaffController staff)
+    {
+        var host = staff.CreateHost();
+        var money = MoneyManager.Instance;
+        int before = money.Transitions;
+        float balance = money.Money;
+        CommandResult Hire(EmployeeRole role)
+        {
+            var state = host.Snapshot();
+            return host.Apply(1, new SessionCommand(state.SessionId, state.Version, Guid.NewGuid(),
+                SessionAction.Hire, (long)role, 10000, 2500));
+        }
+        var buyer = IDManager.Instance.m_Restockers[(int)EmployeeRole.Buyer];
+        var picker = IDManager.Instance.m_Restockers[(int)EmployeeRole.Picker];
+        buyer.RestockerPrefab.Destroyed = true;
+        Check(!StaffController.TryQuote(EmployeeRole.Buyer, out _, out _) &&
+            Hire(EmployeeRole.Buyer) == CommandResult.TermsChanged && money.Transitions == before);
+        buyer.RestockerPrefab.Destroyed = false;
+        Check(Hire(EmployeeRole.Buyer) == CommandResult.Applied && Hire(EmployeeRole.Picker) == CommandResult.Applied);
+        Check(money.Transitions == before + 2 && money.Money == balance - 200);
+
+        buyer.RestockerPrefab.Destroyed = picker.RestockerPrefab.Destroyed = true;
+        buyer.Destroyed = true;
+        picker.DailyWage = float.NaN;
+        EmployeeManager.Instance.ChargeDailyWages();
+        var roster = host.Snapshot().Roster;
+        Check(money.Transitions == before + 2 && money.Money == balance - 200 &&
+            roster.BuyerHired && roster.PickerHired && roster.BuyerPaidPeriod == null && roster.PickerPaidPeriod == null);
+
+        buyer.Destroyed = false;
+        EmployeeManager.Instance.ChargeDailyWages();
+        roster = host.Snapshot().Roster;
+        Check(money.Transitions == before + 3 && money.Money == balance - 225 &&
+            roster.BuyerPaidPeriod == 7 && roster.PickerPaidPeriod == null);
+        picker.HiringCost = float.NaN;
+        picker.DailyWage = 31;
+        EmployeeManager.Instance.ChargeDailyWages();
+        roster = host.Snapshot().Roster;
+        Check(money.Transitions == before + 4 && money.Money == balance - 256 &&
+            roster.BuyerPaidPeriod == 7 && roster.PickerPaidPeriod == 7);
+
+        var saved = new ShopState();
+        staff.Capture(saved);
+        buyer.RestockerPrefab.Destroyed = picker.RestockerPrefab.Destroyed = false;
+        picker.HiringCost = 100;
+        picker.DailyWage = 25;
+        var restored = staff.CreateHost(saved);
+        EmployeeManager.Instance.ChargeDailyWages();
+        Check(restored.Snapshot().Roster.Equals(roster) && money.Transitions == before + 4 && money.Money == balance - 256);
+        Console.WriteLine("PASS payroll without prefabs, missing template, invalid wage, repeat event and reload");
     }
 }

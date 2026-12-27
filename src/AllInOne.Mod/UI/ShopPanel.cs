@@ -31,14 +31,17 @@ internal sealed partial class ShopPanel : IDisposable
     private RectTransform? host;
     private PanelView? view;
     private TMP_FontAsset? font;
-    private bool open, staff, dirty, hiringActive, hiringFallback;
-    private bool HandlingCancel => view is { Alive: true } &&
-        view.Selection.CanCancel(open, view.HiringEmbedded && (editor.Confirming.HasValue || editor.ReviewingSupply));
-    private long retryAt, nextDiagnostic;
+    private bool open, dirty, hiringActive, focusCard;
+    private HiringTabs? professions;
+    private bool Modal => editor.Confirming.HasValue || editor.ReviewingSupply ||
+        (editor.Editing.HasValue && !bridge.Pending.HasValue);
+    private bool HandlingCancel => Time.timeScale > 0 && view is { Alive: true } &&
+        view.Selection.CanCancel(open, view.HiringEmbedded && Modal);
+    private long retryAt, nextDiagnostic, retryHiring;
     private int focusRow;
     private Rect geometry;
     private string status = "";
-    private Quote? buyer, picker;
+    private Quote? terms;
 
     public ShopPanel(PhotonBridge bridge, Action<string> log, Func<string?> notice, Func<int?> reviewOrder)
     {
@@ -136,7 +139,7 @@ internal sealed partial class ShopPanel : IDisposable
             computer = current;
         }
         cart.Update(current!, bridge.HasFreshSnapshot ? bridge.Current : null, log);
-        if (open && !dirty && editor.Editing.HasValue && view?.Field is { } field && field && !editor.Busy)
+        if (!dirty && editor.Editing.HasValue && view?.Field is { } field && field && !editor.Busy)
             editor.Text = field.text;
         var target = surface.Resolve(current!, f8, out var activeHiring);
         bool switched = host != target || hiring != activeHiring || (!open && surface.SelectionChanged);
@@ -147,7 +150,7 @@ internal sealed partial class ShopPanel : IDisposable
         }
         if (switched)
         {
-            if (!open && editor.Confirming.HasValue) editor.Cancel();
+            DetachHiring();
             host = target;
             hiring = activeHiring;
             var sample = host.GetComponentInChildren<TMP_Text>(true);
@@ -157,12 +160,22 @@ internal sealed partial class ShopPanel : IDisposable
         }
 
         bool inHiring = hiring;
+        if (inHiring && !surface.IsFallback && !open)
+        {
+            if (professions != null && !professions.Current) DetachHiring();
+            if (professions?.ResizeCard() == true) dirty = true;
+            if (professions == null && Environment.TickCount64 >= retryHiring)
+            {
+                retryHiring = Environment.TickCount64 + 400;
+                professions = HiringTabs.Attach(hiring!, SelectProfession);
+                if (professions == null) Diagnostic("Waiting for the native hiring strip and scroll view.");
+            }
+        }
         if (f8)
         {
             if (!open && input.TryUse(Time.frameCount))
             {
-                if (editor.Confirming.HasValue) editor.Cancel();
-                Open(inHiring && view?.HiringEmbedded != true);
+                Open();
             }
             Diagnostic($"F8 local PC, hiring={inHiring}, overlay={surface.IsFallback}, snapshot={bridge.Current.HasValue}.");
         }
@@ -176,18 +189,16 @@ internal sealed partial class ShopPanel : IDisposable
             return;
         }
 
-        bool showStaff = open ? staff : inHiring;
-        var newBuyer = showStaff ? editor.Price(EmployeeRole.Buyer) : null;
-        var newPicker = showStaff ? editor.Price(EmployeeRole.Picker) : null;
+        var selected = open ? null : professions?.Role;
+        var newTerms = selected is { } role ? editor.Price(role) : null;
         editor.CheckOffer();
-        string currentStatus = showStaff ? editor.HiringStatus : editor.Status;
+        string currentStatus = selected.HasValue ? editor.HiringStatus : editor.Status;
         if (dirty || view == null || !view.Alive || geometry != host.rect || inHiring != hiringActive ||
-            (showStaff && !editor.Confirming.HasValue && ActivityChanged()) ||
+            (selected.HasValue && !Modal && ActivityChanged()) ||
             !input.Current(bridge.Current) || ((open || inHiring) && (status != currentStatus ||
-                      newBuyer != buyer || newPicker != picker)))
+                      newTerms != terms)))
         {
-            buyer = newBuyer;
-            picker = newPicker;
+            terms = newTerms;
             geometry = host.rect;
             hiringActive = inHiring;
             input.Bind(bridge.Current, Time.frameCount);
@@ -197,7 +208,8 @@ internal sealed partial class ShopPanel : IDisposable
                 ? view.Selection : null;
             input.ObserveFocus(previous);
             view?.Dispose();
-            view = new PanelView(host, font, open, TryActivate);
+            view = selected.HasValue ? new PanelView(professions!, TryActivate)
+                : new PanelView(host, font, open, TryActivate);
             Draw(view, previous.GetValueOrDefault());
             return;
         }
@@ -205,8 +217,8 @@ internal sealed partial class ShopPanel : IDisposable
         if (open)
         {
             view.ShowNotices(ReadNotices());
-            updateValidation?.Invoke();
         }
+        updateValidation?.Invoke();
         var focus = view.UpdateFocus();
         input.ObserveFocus(focus);
         if (keys == null || !focus.CanTab(open, view.HiringEmbedded)) return;
@@ -215,18 +227,39 @@ internal sealed partial class ShopPanel : IDisposable
             keys.spaceKey.wasPressedThisFrame) view.Activate();
     }
 
-    private void Open(bool personnel)
+    private void SelectProfession(EmployeeRole? role)
     {
-        if (editor.ReviewingSupply) editor.Cancel();
-        if (!open) hiringFallback = personnel || (hiring && view?.HiringEmbedded != true);
-        staff = personnel && !editor.Editing.HasValue;
+        // This discards the local draft only. An in-flight command remains with its session.
+        editor.Cancel();
+        inlineConfirmation = inlineSupply = false;
+        input.ObserveFocus(null);
+        focusCard = role.HasValue;
+        dirty = true;
+        focusRow = 0;
+    }
+
+    private void DetachHiring()
+    {
+        if (professions != null)
+        {
+            if (!open) SelectProfession(null);
+            professions.Dispose();
+            professions = null;
+        }
+        retryHiring = 0;
+    }
+
+    private void Open()
+    {
+        if (editor.ReviewingSupply || editor.Confirming.HasValue) editor.Cancel();
+        DetachHiring();
         open = dirty = true;
         focusRow = 0;
     }
 
     private void Back()
     {
-        if (editor.ReviewingSupply || editor.Confirming.HasValue || (editor.Editing.HasValue && !editor.Busy))
+        if (Modal)
         {
             editor.Cancel();
             dirty = true;
@@ -246,6 +279,7 @@ internal sealed partial class ShopPanel : IDisposable
     private void Detach()
     {
         Close();
+        DetachHiring();
         cart.Dispose();
         computer = null;
         host = null;

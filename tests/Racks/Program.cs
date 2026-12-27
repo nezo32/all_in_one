@@ -254,3 +254,5 @@ var delayedFull = new RackLayout(full);
 Check(!delayedFull.Apply(delayedFull.Pairs.Edit(first, true), () => originalIndex, _ => true) &&
     SaveAndLoad(delayedFull).Racks.Count == 512, "pending choices count against the save limit");
 Console.WriteLine("PASS 512 pending XL choices retain a serializable host snapshot");
+SurveyTests.Run();
+ControllerTests.Run();

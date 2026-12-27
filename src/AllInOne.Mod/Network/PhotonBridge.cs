@@ -12,6 +12,7 @@ internal sealed class PhotonBridge : SessionChannel, IDisposable
 {
     private const byte EventCode = 175;
     private readonly Action<string> log;
+    private readonly Func<bool>? hostPaused;
     private LoadBalancingClient? client;
     private Il2CppSystem.Action<EventData>? handler;
     private Room? room;
@@ -24,13 +25,15 @@ internal sealed class PhotonBridge : SessionChannel, IDisposable
 
     public PhotonBridge(Func<SessionHost> createHost,
         Func<(int Order, int Unloading, long Budget, long Minimum)> defaults, Action<string> log,
-        Func<long>? clock = null)
+        Func<long>? clock = null, Func<bool>? hostPaused = null)
         : base(createHost, defaults, clock ?? (() => Environment.TickCount64))
     {
         this.log = log;
+        this.hostPaused = hostPaused;
     }
 
-    public bool ActiveHost => IsHost && Connected;
+    protected override bool HostPaused => IsHost && hostPaused?.Invoke() == true;
+    public bool ActiveHost => IsHost && !HostPaused && Connected;
     public bool Suspended => suspended;
     public event Action? RoomLeft;
 
@@ -120,13 +123,15 @@ internal sealed class PhotonBridge : SessionChannel, IDisposable
                 }
                 if (!prepared)
                 {
-                    if (!offline && Current is { } previous)
+                    if (!offline && Current is { } previous && pausedSession != previous.SessionId)
                     {
                         pausedSession = previous.SessionId;
                         nextPause = Now;
                         pauseAttempts = 3;
                     }
-                    Leave();
+                    // A readiness gap freezes the live host, its command queue and
+                    // replay guards. A load or a different shop still drops them.
+                    if (!HostPaused) Leave();
                     // Bound retries even when Photon cannot queue the event.
                     // Clients also expire their copy independently of this notification.
                     if (pauseAttempts > 0 && Now >= nextPause)
@@ -137,6 +142,7 @@ internal sealed class PhotonBridge : SessionChannel, IDisposable
                     return;
                 }
                 pauseAttempts = 0;
+                pausedSession = default;
                 if (Host == null)
                 {
                     Enter(local, master);
@@ -198,6 +204,7 @@ internal sealed class PhotonBridge : SessionChannel, IDisposable
     private void Detach()
     {
         pauseAttempts = 0;
+        pausedSession = default;
         if (client != null && handler != null) client.remove_EventReceived(handler);
         handler = null;
         client = null;

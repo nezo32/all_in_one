@@ -26,6 +26,7 @@ internal sealed class BuyingController : IDisposable
     private enum Stage { Idle, Inspect, Order }
     private Stage stage;
     private readonly List<(int Product, RackSlot Slot)> targets = new();
+    private readonly HashSet<Vector3> blockedPoints = new();
     private readonly BoxInventory.Deliveries deliveries = new();
     private readonly SupplyWatch watch;
     public ManualSupply Supply { get; }
@@ -54,6 +55,7 @@ internal sealed class BuyingController : IDisposable
         this.canAct = canAct;
         this.activity = activity;
         watch = new SupplyWatch(roster, () => !disposed && Host);
+        if (watch.Review != 0) observedSupply = -1; // Distinguish an inherited pause from a new payment.
         Supply = new ManualSupply(watch, deliveries, () => ReadBoxes(null, out _, out _));
     }
 
@@ -85,7 +87,7 @@ internal sealed class BuyingController : IDisposable
             {
                 observedSupply = watch.Version;
                 if (stage != Stage.Idle) Finish(now, "");
-                log("Buyer: external supply payment signal or delivery change.");
+                log($"Buyer: external supply payment signal or delivery change ({watch.Reason}).");
             }
             if (!snapshot.Roster.BuyerHired) { Finish(now, ""); return; }
             if (purchases.Uncertain) { Finish(now, Unconfirmed); return; }
@@ -118,11 +120,16 @@ internal sealed class BuyingController : IDisposable
             {
                 failure = "Ошибка пути к стеллажу";
                 var (product, slot) = targets[target];
-                bool available = now < timeout && slot && slot.HasLabel && slot.Data.ProductID == product;
-                if (!available || !moveTo(Role, slot.InteractionPosition))
+                bool available = TryInspectionPoint(slot, product, out var point) && !blockedPoints.Contains(point);
+                if (!available || now >= timeout || !moveTo(Role, point))
                 {
-                    // A false MoveTo also means the agent is walking normally.
-                    if (available && !StaffController.IsBlocked(Role)) return;
+                    if (available)
+                    {
+                        // A missing anchor only invalidates its slot. A failed path
+                        // rules out all slots sharing the same approach this trip.
+                        if (now < timeout && !StaffController.IsBlocked(Role)) return;
+                        blockedPoints.Add(point);
+                    }
                     if (++target >= targets.Count) Finish(now, "Нет пути к стеллажу");
                     else
                     {
@@ -164,6 +171,25 @@ internal sealed class BuyingController : IDisposable
             }
             if (stockRead) nextObservation = now + 500;
             updating = false;
+        }
+    }
+
+    private static bool TryInspectionPoint(RackSlot slot, int product, out Vector3 point)
+    {
+        point = default;
+        try
+        {
+            if (!slot || !slot.HasLabel || slot.Data.ProductID != product) return false;
+            var anchor = slot.m_InteractionPosition;
+            if (!anchor) return false;
+            point = anchor.position;
+            return true;
+        }
+        catch (Exception)
+        {
+            // A scene reference can disappear between scan and arrival.
+            // Keep the independent, complete inventory read mandatory at the PC.
+            return false;
         }
     }
 
@@ -221,7 +247,6 @@ internal sealed class BuyingController : IDisposable
         bool Fresh() => watch.Current && watch.Review == 0 && !Supply.Busy && revision == watch.Version;
         if (!Fresh()) return AwaitDelivery;
         if (StockBlocked() is string reason) return reason;
-        if (!DisplayManager.HasInstance) return "Ждёт данных о полках";
         if (!PriceManager.HasInstance) return "Ждёт цен";
         if (!IDManager.HasInstance) return "Ждёт каталога товаров";
         if (!ProductLicenseManager.HasInstance) return "Ждёт данных о лицензиях";
@@ -267,9 +292,8 @@ internal sealed class BuyingController : IDisposable
             int pack = product.ProductAmountOnPurchase;
             long price = Procurement.Cents(PriceManager.Instance.TotalBoxPrice(id));
             if (pack <= 0 || price <= 0) { result = "Проверьте цену и упаковку"; continue; }
-            var stock = boxes.Product(id, entry.Value.Count, pack, price,
-                DisplayManager.Instance.GetDisplayedProductCount(id));
-            if (stock.Total >= stock.Target) continue;
+            var stock = boxes.Product(id, entry.Value.Count, pack, price);
+            if (stock.MissingBoxes == 0) continue;
             if (deliveries.Missing(id)) { result = CheckTransit; continue; }
             products.Add(stock);
         }
@@ -295,11 +319,12 @@ internal sealed class BuyingController : IDisposable
             }
             if (preview)
             {
-                var positions = new HashSet<Vector3>();
+                var included = new HashSet<int>();
                 void Include(int id)
                 {
+                    if (!included.Add(id)) return;
                     foreach (var slot in slots[id].Points)
-                        if (positions.Add(slot.InteractionPosition)) targets.Add((id, slot));
+                        if (TryInspectionPoint(slot, id, out _)) targets.Add((id, slot));
                 }
                 foreach (var line in order.Lines) Include(line.ProductId);
                 // Even a one-box budget can require inspecting a different
@@ -334,7 +359,7 @@ internal sealed class BuyingController : IDisposable
             {
                 long needed = 0;
                 foreach (var product in products)
-                    needed += 1 + (product.Target - product.Total - 1) / product.UnitsPerBox;
+                    needed += product.MissingBoxes;
                 split = needed > order.Boxes;
             }
             result = "Сверьте баланс и цену заказа";
@@ -458,9 +483,13 @@ internal sealed class BuyingController : IDisposable
         invalidCapacity = invalid;
         if (failure != null)
         {
-            if (!deliveries.Remember(result) && (watch.Review == 0 || Supply.CheckingTransit))
-                watch.Change(); // No unique product for a new UID across independent sources.
-            if (!observeOnly) throw new InvalidOperationException("Incomplete box inventory.", failure);
+            if (!deliveries.Remember(result) && (watch.Review == 0 || Supply.CheckingTransit || Supply.Registering))
+                watch.Change("conflicting delivery UID");
+            if (!observeOnly)
+            {
+                if (result.Conflicting) throw new InvalidOperationException("Conflicting box inventory.", failure);
+                throw new BoxInventory.UnavailableException(failure);
+            }
         }
         else if (observeOnly) deliveries.Confirm(result);
         return result;
@@ -478,6 +507,7 @@ internal sealed class BuyingController : IDisposable
         bool moving = stage != Stage.Idle;
         stage = Stage.Idle;
         targets.Clear();
+        blockedPoints.Clear();
         target = 0;
         nextAction = now + 4000;
         if (moving) stop(Role);

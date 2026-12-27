@@ -40,7 +40,8 @@ internal sealed partial class PanelView : IDisposable
     public float Width { get; }
     public float Height { get; }
     public TMP_InputField? Field { get; private set; }
-    public bool Alive => root && root.gameObject.activeInHierarchy && HiringCurrent();
+    public bool Alive => root && root.gameObject.activeInHierarchy;
+    public bool HiringEmbedded { get; }
 
     public PanelView(RectTransform host, TMP_FontAsset? font, bool open, Func<bool> tryActivate)
     {
@@ -60,7 +61,22 @@ internal sealed partial class PanelView : IDisposable
         if (open) Box(0, 0, Width, Height, Paper);
     }
 
-    private static RectTransform Node(RectTransform owner, string name, float x, float y, float w, float h)
+    public PanelView(HiringTabs tabs, Func<bool> tryActivate)
+    {
+        HiringEmbedded = true;
+        font = tabs.Font;
+        this.tryActivate = tryActivate;
+        scroll = tabs.Scroll;
+        var owner = tabs.Cards!;
+        Width = HiringLayout.CardWidth;
+        Height = HiringLayout.CardHeight;
+        float scale = HiringLayout.CardScale(owner.rect.width);
+        root = Node(owner, "AllInOne employee", (owner.rect.width - Width * scale) / 2, 10 * scale, Width, Height);
+        root.localScale = new Vector3(scale, scale, 1);
+        parent = root;
+    }
+
+    internal static RectTransform Node(RectTransform owner, string name, float x, float y, float w, float h)
     {
         var go = new GameObject(name, Il2CppType.Of<RectTransform>());
         go.layer = owner.gameObject.layer;
@@ -199,11 +215,14 @@ internal sealed partial class PanelView : IDisposable
         click();
     }
 
-    public void RestoreFocus(int? index)
+    public void RestoreFocus(int? index, bool keepScroll = false)
     {
         if (index is not int i || i < 0 || i >= controls.Count) return;
+        var list = keepScroll && HiringEmbedded ? scroll!.content : null;
+        var offset = list ? list!.anchoredPosition : Vector2.zero;
         if (controls[i].Control.IsInteractable()) Focus(controls[i].Control);
         else Tab(new PanelFocus(i), false);
+        if (list) list!.anchoredPosition = offset;
     }
 
     public void Focus(Selectable? target)
@@ -228,6 +247,7 @@ internal sealed partial class PanelView : IDisposable
                 if (control && control.gameObject == focused)
                     return control.IsInteractable() ? new(i) : default;
             }
+            if (HiringEmbedded && scroll && focused.transform.IsChildOf(scroll!.transform)) return default;
             return new(null, Foreign: true);
         }
     }
@@ -251,6 +271,17 @@ internal sealed partial class PanelView : IDisposable
     {
         if (selected < 0) return;
         var item = controls[selected];
+        if (HiringEmbedded)
+        {
+            var rt = item.Control.GetComponent<RectTransform>();
+            var list = scroll!.content;
+            var offset = list.anchoredPosition;
+            float y = -list.InverseTransformPoint(rt.TransformPoint(new Vector3(0, rt.rect.yMax, 0))).y;
+            float visible = scroll.viewport ? scroll.viewport.rect.height : scroll.GetComponent<RectTransform>().rect.height;
+            offset.y = PanelLayout.Scroll(offset.y, visible, list.rect.height, y, rt.rect.height * root.localScale.y, null);
+            list.anchoredPosition = offset;
+            return;
+        }
         if (!content || item.Control.transform.parent != content) return;
         var row = item.Control.GetComponent<RectTransform>();
         var pos = content!.anchoredPosition;
@@ -277,9 +308,11 @@ internal sealed partial class PanelView : IDisposable
     public void Dispose()
     {
         disposed = true;
-        RestoreHiring();
         if (root)
         {
+            if (EventSystem.current && EventSystem.current.currentSelectedGameObject &&
+                EventSystem.current.currentSelectedGameObject.transform.IsChildOf(root))
+                EventSystem.current.SetSelectedGameObject(null);
             root.gameObject.SetActive(false);
             Object.Destroy(root.gameObject);
         }

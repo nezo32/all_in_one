@@ -96,7 +96,7 @@ internal sealed class StaffController : IDisposable
 
     // The two mod positions reference catalog models and prices, never the
     // corresponding vanilla hire slots, progress, employee IDs or payroll rows.
-    private static RestockerSO? Template(EmployeeRole role)
+    internal static RestockerSO? Template(EmployeeRole role)
     {
         if (role is not (EmployeeRole.Buyer or EmployeeRole.Picker) || !IDManager.HasInstance) return null;
         var templates = IDManager.Instance.m_Restockers;
@@ -121,17 +121,19 @@ internal sealed class StaffController : IDisposable
     {
         int index = (int)role;
         if (avatars[index] is { Alive: true }) return true;
+        var previous = avatars[index]?.Current;
         DropAvatar(index);
         var item = Template(role);
         if (!item || !item!.RestockerPrefab) return false;
         Vector3 start;
-        if (authority != null)
+        if (previous.HasValue) start = previous.Value.Position;
+        else if (authority != null)
         {
             if (!StaffNavigation.TryHome(role, item.RestockerPrefab, avatars[1 - index], out start)) return false;
         }
         else if (statuses[index].Latest is { Visible: true } pose) start = new Vector3(pose.X, pose.Y, pose.Z);
         else return false;
-        avatars[index] = new StaffAvatar(role, item.RestockerPrefab, start, authority != null, log);
+        avatars[index] = new StaffAvatar(role, item.RestockerPrefab, start, authority != null, log, previous);
         statuses[index].Failed = false;
         nextSpawn[index] = 0;
         return true;
@@ -216,6 +218,18 @@ internal sealed class StaffController : IDisposable
         }
     }
 
+    // A hired employee still earns wages while the model is unavailable.
+    private static bool TryDailyWage(EmployeeRole role, out long wage)
+    {
+        wage = 0;
+        try
+        {
+            var item = Template(role);
+            return item && StaffFunds.TryPrice(item!.DailyWage, out wage);
+        }
+        catch (Exception) { return false; } // A missing catalog entry must not skip the other role.
+    }
+
     private static void OnPayroll(EmployeeManager __instance)
     {
         var controller = active;
@@ -228,7 +242,7 @@ internal sealed class StaffController : IDisposable
             if (period < 0) return;
             foreach (var role in Roles)
             {
-                if (!controller.Roster!.IsHired(role) || !TryQuote(role, out _, out long wage)) continue;
+                if (!controller.Roster!.IsHired(role) || !TryDailyWage(role, out long wage)) continue;
                 if (controller.authority.TryPay(role, period, wage, controller.Debit))
                     controller.publishPayroll = true;
             }
@@ -298,7 +312,7 @@ internal sealed class StaffController : IDisposable
                 if (now >= nextSpawn[index])
                 {
                     if (!EnsureAvatar(role)) Unavailable(role, now, "model or spawn point");
-                    else avatars[index]!.Update(status.Latest, Activity(role));
+                    else avatars[index]!.Update(status.Latest, Activity(role), avatars[1 - index]);
                 }
             }
             catch (Exception error)

@@ -21,15 +21,20 @@ internal sealed class SaveBinding : IDisposable
     private readonly NativeSolo solo;
     private SaveManager? manager;
     private Il2CppSystem.Action? onLoad, onRequest, onFinish;
-    private IntPtr freshManager, loadingManager;
+    private IntPtr freshManager;
+    private bool awaitingLoad;
     private ShopSession session;
-    private bool failed;
+    private bool failed, reloadRequired;
     private long retryAt;
     private int? freshSlot;
 
     private sealed class Capture
     {
+        public int Revision;
+        public string SlotFile = "";
         public NativeSnapshot? Before;
+        public bool CheckedSlot;
+        public NativeSnapshot? BeforeSlot;
         public bool CheckPredecessor;
         public NativeSnapshot? Predecessor;
         public ShopState? State;
@@ -52,14 +57,17 @@ internal sealed class SaveBinding : IDisposable
     private int unansweredFrames;
     private SaveCall? call;
     private Capture? pending;
+    private (Capture Request, NativeSnapshot After)? deferred;
     private int revision;
     private SaveKey? boundKey;
     private (int Slot, string File) bound;
+    private (int Slot, string File)? disputed;
     private string? lastFile, lastRoot;
     private string resolved = "";
 
     public bool Ready { get; private set; }
-    public bool LoadFailed => failed;
+    public bool Paused { get; private set; }
+    public bool LoadFailed => failed || reloadRequired || disputed.HasValue;
     public bool CheckpointFailed { get; private set; }
 
     // Payroll and delivery hooks may run between two frames. Don't wait for
@@ -70,7 +78,7 @@ internal sealed class SaveBinding : IDisposable
         try
         {
             return session == PhotonAuthority.Current && manager != null &&
-                SaveManager.HasInstance && SaveManager.Instance.Pointer == manager.Pointer &&
+                SaveManager.HasInstance && SaveManager.Instance?.Pointer == manager.Pointer &&
                 manager.IsSaveFileLoaded && Selection(manager) == bound;
         }
         catch (Exception) { return false; }
@@ -211,27 +219,34 @@ internal sealed class SaveBinding : IDisposable
         lock (binding.outstanding)
         {
             if (binding.call != null) binding.call.Failed = true;
-            if (binding.pending == null) return;
+            if (binding.pending == null && binding.deferred == null) return;
             // The error dialog doesn't consume a later OnSaveFinished.
             binding.pending = null;
+            binding.deferred = null;
             binding.CheckpointFailed = true;
         }
     }
 
     private void Invalidate(SaveManager source, bool fresh)
     {
+        // A load on a replacement singleton can finish before the next frame.
+        // Subscribe in the prefix so the new manager's completion is observed.
+        if (SaveManager.HasInstance && SaveManager.Instance is { } current && current.Pointer != source.Pointer)
+            return;
+        Attach(source);
         Reset();
+        if (fresh) reloadRequired = false;
         freshManager = fresh ? source.Pointer : IntPtr.Zero;
         // During an asynchronous Load the old IsSaveFileLoaded can stay true.
         // Do not reattach the old store while waiting for this manager's event.
-        loadingManager = !fresh && manager?.Pointer == source.Pointer ? source.Pointer : IntPtr.Zero;
+        awaitingLoad = !fresh;
         freshSlot = null;
     }
 
     private void Attach(SaveManager? next)
     {
         if (manager?.Pointer == next?.Pointer) return;
-        Reset();
+        Revoke();
         if (manager != null)
         {
             manager.OnSaveLoaded -= onLoad;
@@ -243,13 +258,14 @@ internal sealed class SaveBinding : IDisposable
         unansweredFrames = 0;
         if (next == null) return;
         if (freshManager != next.Pointer) freshManager = IntPtr.Zero;
-        if (loadingManager != next.Pointer) loadingManager = IntPtr.Zero;
         // Some loads announce completion after CreateLoadNewSave returns.
         // A later explicit Load/LoadLast/Clear invalidates the new-shop marker.
         onLoad = new Action(() =>
         {
             if (active != this || !ReferenceEquals(manager, next)) return;
-            loadingManager = IntPtr.Zero;
+            if (SaveManager.HasInstance && SaveManager.Instance?.Pointer != next.Pointer) return;
+            awaitingLoad = false;
+            reloadRequired = false;
             Reset();
             solo.Loaded(next);
         });
@@ -291,22 +307,77 @@ internal sealed class SaveBinding : IDisposable
         bool restoring = false;
         try
         {
-            Attach(SaveManager.HasInstance ? SaveManager.Instance : null);
-            if (!isHost || !PhotonAuthority.IsLocalMaster || manager == null ||
-                loadingManager == manager.Pointer || !manager.IsSaveFileLoaded)
+            var next = SaveManager.HasInstance ? SaveManager.Instance : null;
+            if (!isHost || !PhotonAuthority.IsLocalMaster)
             {
-                Reset();
+                Revoke();
+                Attach(next);
                 return false;
             }
             var current = PhotonAuthority.Current;
+            if (session.Active && current != session) Revoke();
+            if (next == null)
+            {
+                // Keep the subscription and in-flight capture until the source is
+                // known. An absent singleton alone cannot authorize a fresh host.
+                Pause();
+                return false;
+            }
+            Attach(next);
+            if (manager == null || reloadRequired || awaitingLoad) return false;
             if (current != session)
             {
-                Reset();
                 session = current;
                 if (session.Native) solo.Binding("restoring");
             }
+            if (!manager.IsSaveFileLoaded)
+            {
+                // Only a real load boundary invalidates the selected shop. Never
+                // re-read an old sidecar on the strength of a rising ready flag.
+                Pause();
+                return false;
+            }
             if (failed && Environment.TickCount64 < retryAt) return false;
-            var selection = Selection(manager);
+            (int Slot, string File) selection;
+            try { selection = Selection(manager); }
+            catch (Exception error) when (InvalidFile(error))
+            {
+                // Slot metadata and paths can disappear independently of the
+                // loaded flag. Revalidate the original file when they return.
+                Pause();
+                return false;
+            }
+            NativeSnapshot? switched = null;
+            if ((Ready || Paused) && selection != bound)
+            {
+                // Never read a stale sidecar while the slot and path are being
+                // updated independently. A backup alias is safe only when its
+                // profile and bytes match the live native key.
+                Pause();
+                if (disputed == selection) return false;
+                disputed = selection;
+                try
+                {
+                    if (selection.Slot == bound.Slot)
+                    {
+                        if (boundKey == null || pending != null || deferred != null ||
+                            NativeSnapshot.Read(manager, selection.Slot, selection.File)?.Key != boundKey)
+                            return false;
+                        bound = selection;
+                    }
+                    else
+                    {
+                        if (selection.File == bound.File ||
+                            selection.File != CanonicalFile(GameSaveRoot.Path, manager.GetSlotPath(selection.Slot)))
+                            return false;
+                        switched = NativeSnapshot.Read(manager, selection.Slot, selection.File);
+                        if (switched == null) return false;
+                    }
+                }
+                catch (Exception error) when (InvalidFile(error)) { return false; }
+            }
+            disputed = null;
+            if (Paused && selection == bound) return Resume(manager);
             if (Ready && selection == bound)
             {
                 lock (outstanding)
@@ -316,15 +387,19 @@ internal sealed class SaveBinding : IDisposable
                 }
                 return true;
             }
-            Ready = false;
-            lock (outstanding) pending = null;
+            Ready = Paused = false;
+            lock (outstanding)
+            {
+                pending = null;
+                deferred = null;
+            }
             SaveKey? key = null;
             if (freshManager == manager.Pointer && (freshSlot == null || freshSlot == selection.Slot))
                 freshSlot = selection.Slot;
             else
             {
                 freshManager = IntPtr.Zero;
-                var snapshot = NativeSnapshot.Read(manager, selection.Slot, selection.File);
+                var snapshot = switched ?? NativeSnapshot.Read(manager, selection.Slot, selection.File);
                 key = snapshot?.Key ?? throw new FileNotFoundException();
             }
             bound = selection;
@@ -343,9 +418,56 @@ internal sealed class SaveBinding : IDisposable
             // A file can still be locked during native initialization. Never
             // repeat a failed consumer restore without a new load signal.
             retryAt = !restoring && error is IOException ? Environment.TickCount64 + 1000 : long.MaxValue;
-            lock (outstanding) pending = null;
+            lock (outstanding)
+                if (!Paused) pending = null;
             return Ready = false;
         }
+    }
+
+    private void Pause()
+    {
+        if (!Ready) return;
+        Ready = false;
+        Paused = true;
+    }
+
+    private static bool InvalidFile(Exception error) => error is InvalidDataException or IOException or
+        UnauthorizedAccessException or ArgumentException or NotSupportedException;
+
+    private bool Resume(SaveManager game)
+    {
+        (Capture Request, NativeSnapshot After)? finish;
+        int token;
+        // A native writer may already have replaced the file while its Finish
+        // is still pending. Wait for that event instead of adopting its bytes.
+        lock (outstanding)
+        {
+            if (pending?.State != null && outstanding.ContainsKey(game.Pointer))
+            {
+                if (++unansweredFrames < WarningFrames) return false;
+                CheckpointFailed = true;
+            }
+            finish = deferred;
+            token = revision;
+        }
+        // Before the first save of a confirmed new game the old slot file,
+        // if present, belongs to its predecessor. Never adopt it as a key.
+        if (boundKey != null || finish.HasValue)
+        {
+            var current = NativeSnapshot.Read(game, bound.Slot, bound.File);
+            if (finish is { } write ? write.After != current : current?.Key != boundKey)
+                throw new InvalidDataException();
+        }
+        lock (outstanding)
+        {
+            // A new request or a late error invalidates the observed finish.
+            if (!Paused || token != revision || finish.HasValue != deferred.HasValue) return false;
+            Paused = failed = false;
+            Ready = true;
+            deferred = null;
+        }
+        if (finish is { } completed) Commit(completed.Request, completed.After);
+        return Ready;
     }
 
     private Capture? Track(SaveManager game, IntPtr source, bool finished, SaveCall? completed)
@@ -388,6 +510,13 @@ internal sealed class SaveBinding : IDisposable
             // Otherwise an intervening Finish could release the next writer.
             outstanding[source] = checkPredecessor ? 2 : count + 1;
             pending = null;
+            if (Paused)
+            {
+                // No live capture is authorized while the selection is unconfirmed.
+                deferred = null;
+                CheckpointFailed = true;
+                return null;
+            }
             if (!Ready) return null;
             if (count != 0 || !main)
             {
@@ -396,6 +525,7 @@ internal sealed class SaveBinding : IDisposable
             }
             return pending = new Capture
             {
+                Revision = revision,
                 Owner = call,
                 CheckPredecessor = checkPredecessor,
                 Predecessor = predecessor
@@ -414,21 +544,42 @@ internal sealed class SaveBinding : IDisposable
         }
         try
         {
-            if (!Ready || !PhotonAuthority.IsLocalMaster || session != PhotonAuthority.Current ||
-                !SaveManager.HasInstance ||
-                SaveManager.Instance.Pointer != game.Pointer || manager?.Pointer != game.Pointer ||
-                !game.IsSaveFileLoaded) return;
-            var selection = Selection(game);
+            if ((!Ready && !Paused) || !PhotonAuthority.IsLocalMaster || session != PhotonAuthority.Current) return;
+            var current = SaveManager.HasInstance ? SaveManager.Instance : null;
+            if (current != null && current.Pointer != source)
+            {
+                Revoke();
+                return;
+            }
+            // A missing singleton cannot be queried. For a pre-gap request,
+            // observe only the original file and verify again on reattachment.
+            if (current == null || !game.IsSaveFileLoaded) Pause();
+            var selection = current == null ? bound : Selection(game);
             // The selection can change between Unity frames, before Update has
             // invalidated the previous host. Never export it to the other slot.
-            if (selection != bound)
+            bool slotWrite = finished && request.CheckedSlot && selection.Slot == bound.Slot &&
+                selection.File == request.SlotFile;
+            if (selection != bound && !slotWrite)
             {
-                Reset();
+                Pause();
                 throw new InvalidDataException();
             }
             if (!finished)
             {
-                request.Before = NativeSnapshot.Read(game, selection.Slot, selection.File);
+                if (Paused) throw new InvalidOperationException();
+                request.SlotFile = CanonicalFile(GameSaveRoot.Path, game.GetSlotPath(selection.Slot));
+                request.Before = NativeSnapshot.Read(selection.Slot, request.SlotFile, selection.File);
+                // The game can load a backup and then save to the primary slot.
+                // Record the primary file as well to distinguish a real write.
+                if (request.SlotFile != selection.File)
+                {
+                    try
+                    {
+                        request.BeforeSlot = NativeSnapshot.Read(selection.Slot, request.SlotFile, request.SlotFile);
+                        request.CheckedSlot = true;
+                    }
+                    catch (Exception error) when (InvalidFile(error)) { /* Only the selected file is eligible. */ }
+                }
                 // If even the previous native write hasn't been observed,
                 // its late write could be mistaken for this one. Skip this
                 // ambiguous pair and wait for the next isolated request.
@@ -446,24 +597,50 @@ internal sealed class SaveBinding : IDisposable
                 request.State = capture() ?? throw new InvalidOperationException();
                 return;
             }
-            var after = NativeSnapshot.Read(game, selection.Slot, selection.File);
+            var after = NativeSnapshot.Read(selection.Slot, request.SlotFile, selection.File);
+            if (selection != bound)
+            {
+                if (after == null || after == request.BeforeSlot ||
+                    CanonicalFile(GameSaveRoot.Path, game.GetSlotPath(selection.Slot)) != request.SlotFile)
+                    throw new InvalidDataException();
+                bound = selection;
+            }
             // A bare Finish with neither a write nor a completed Save call
             // might belong to the previous checkpoint. Keep the capture for
             // the real finish without modifying the old ledger.
-            if (!after.HasValue || (request.Before == after &&
+            if (!after.HasValue || (!slotWrite && request.Before == after &&
                 (completed is not { SameTarget: true } || after.Value.Key != boundKey)))
             {
                 lock (outstanding)
-                    if (completed == null && Ready && !outstanding.ContainsKey(source)) pending = request;
+                    if (completed == null && (Ready || Paused) && !outstanding.ContainsKey(source)) pending = request;
                 CheckpointFailed = true;
                 return;
             }
+            // Do not capture, publish or mutate the store while paused. Pair this
+            // finish only with its request and the exact observed native write.
+            if (Paused)
+            {
+                lock (outstanding)
+                    if (request.Revision == revision) deferred = (request, after.Value);
+            }
+            else Commit(request, after.Value);
+        }
+        catch (Exception error)
+        {
+            CheckpointFailed = true;
+            log($"Shop checkpoint skipped ({error.GetType().Name}).");
+        }
+    }
+
+    private void Commit(Capture request, NativeSnapshot after)
+    {
+        try
+        {
             // The native file can be serialized on either side of a debit.
             // Keep request-time settings, never infer which balance was
             // serialized from the live balance or a changed file digest.
-            int token = revision;
             var latest = capture() ?? throw new InvalidOperationException();
-            if (token != revision || !MatchesCurrentShop()) throw new InvalidDataException();
+            if (request.Revision != revision || !MatchesCurrentShop()) throw new InvalidDataException();
             var state = request.State!;
             GuardPicker(state, latest);
             // Manual checkout may start and finish during a single native save.
@@ -478,9 +655,9 @@ internal sealed class SaveBinding : IDisposable
                 state.Uncertain = true;
                 log("Payment during checkpoint. Save again after settlement or reconcile on reload.");
             }
-            boundKey = after.Value.Key;
+            boundKey = after.Key;
             freshManager = IntPtr.Zero;
-            saved(after.Value.Key, state);
+            saved(after.Key, state);
             CheckpointFailed = false;
         }
         catch (Exception error)
@@ -540,15 +717,29 @@ internal sealed class SaveBinding : IDisposable
         (after.Spent > 0 && (before.Day != after.Day || after.Spent > before.Spent)) ||
         !before.Invoices.SetEquals(after.Invoices) || !before.Placed.SetEquals(after.Placed);
 
+    // Re-entry, even under the old room pointer, proves neither ownership of
+    // the previous live state nor a rollback to the last native checkpoint.
+    public void Revoke()
+    {
+        if (Ready || Paused)
+        {
+            reloadRequired = true;
+            freshManager = IntPtr.Zero;
+        }
+        Reset();
+    }
+
     public void Reset()
     {
-        Ready = failed = CheckpointFailed = false;
+        Ready = Paused = failed = CheckpointFailed = false;
         lock (outstanding)
         {
             revision++;
             pending = null;
+            deferred = null;
         }
         boundKey = null;
+        disputed = null;
         session = default;
         bound = default;
     }

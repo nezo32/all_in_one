@@ -10,8 +10,8 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("All In One Setup")]
 [assembly: AssemblyProduct("All In One")]
-[assembly: AssemblyVersion("1.0.0.5")]
-[assembly: AssemblyInformationalVersion("1.0.0-rc.5")]
+[assembly: AssemblyVersion("1.0.0.6")]
+[assembly: AssemblyInformationalVersion("1.0.0-rc.6")]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 
 namespace AllInOne.Setup

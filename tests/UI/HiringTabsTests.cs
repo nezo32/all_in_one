@@ -1,0 +1,138 @@
+using System;
+using System.Linq;
+using AllInOne.Core.Employees;
+using AllInOne.Mod.UI;
+using TMPro;
+using UnityEngine;
+using UnityEngine.UI;
+using __Project__.Scripts.Computer.Management.Hiring_Tab;
+
+namespace AllInOne.Mod.UI
+{
+    internal static class PanelView
+    {
+        public static RectTransform Node(RectTransform parent, string name, float x, float y, float w, float h)
+        {
+            var rt = new GameObject(name).transform;
+            rt.parent = parent;
+            parent.Children.Add(rt);
+            rt.anchoredPosition = new(x, -y);
+            rt.sizeDelta = new(w, h);
+            return rt;
+        }
+    }
+}
+
+internal static class HiringTabsTests
+{
+    private static void Check(bool value, string message)
+    {
+        if (!value) throw new InvalidOperationException(message);
+    }
+
+    public static void Run()
+    {
+        var pc = new GameObject("Hiring");
+        var tab = pc.AddComponent<HiringTab>();
+        var strip = PanelView.Node(pc.transform, "Header", 190, 106, 995, 44);
+        var layout = strip.gameObject.AddComponent<LayoutGroup>();
+        strip.gameObject.AddComponent<RectMask2D>();
+        int nativeClicks = 0;
+        for (int i = 0; i < 8; i++)
+        {
+            var button = PanelView.Node(strip, "Tab" + i, 125 * i, 0, 120, 44).gameObject;
+            var control = button.AddComponent<Button>();
+            control.onClick.AddListener(new Action(() => nativeClicks++));
+            tab.m_TabButtons.Add(control);
+            tab.m_TabBackgrounds[i] = button.AddComponent<Image>();
+            tab.m_TabLabels[i] = button.AddComponent<TextMeshProUGUI>();
+        }
+        tab.PaintTabStrip();
+        tab.m_TabButtons[6].interactable = false;
+        var area = PanelView.Node(pc.transform, "Scroll", 185, 155, 1006, 477);
+        var scroll = area.gameObject.AddComponent<ScrollRect>();
+        var viewport = scroll.viewport = PanelView.Node(area, "Mask", 0, 0, 975, 424);
+        var original = scroll.content = PanelView.Node(viewport, "Guards", 0, -600, 975, 1024);
+        tab.m_Lists[6] = new ListPanel { m_Content = original };
+        var saved = original.anchoredPosition;
+        EmployeeRole? selected = null;
+        int changes = 0;
+        void Select(EmployeeRole? role) { selected = role; changes++; }
+        RectTransform[] Visible() => strip.Children.Where(x => x.gameObject.activeInHierarchy).ToArray();
+
+        tab.m_Opening = true;
+        Check(HiringTabs.Attach(tab, Select) == null && layout.enabled && area.offsetMax == Vector2.zero,
+            "Never displace a partially initialized native panel");
+        tab.m_Opening = false;
+        var ancestor = pc.AddComponent<Mask>();
+        pc.transform.sizeDelta = new(995, 44);
+        Check(HiringTabs.Attach(tab, Select) == null && strip.rect.height == 44 && layout.enabled &&
+            Visible().Length == 8, "A clipping ancestor rejects the entire change and leaves no hidden hit areas");
+        ancestor.enabled = false;
+        for (int pass = 0; pass < 3; pass++)
+        {
+            var tabs = HiringTabs.Attach(tab, Select)!;
+            var cells = Visible();
+            Check(tabs.Current && !layout.enabled && cells.Length == 10 && strip.rect.height == 93 &&
+                cells[5].anchoredPosition == new Vector2(0, -49) && area.offsetMax.y == -49 &&
+                scroll.content == original && original.gameObject.activeSelf && tab.m_TabButtons.Count == 8,
+                "Two more tabs with the original native selected, no duplicate after reopening");
+            Check(cells[8].GetComponentInChildren<TMP_Text>().text == "Закупщик" &&
+                cells[9].GetComponentInChildren<TMP_Text>().text == "Сборщик" &&
+                tab.m_TabLabels.All(x => x.textWrappingMode == TextWrappingModes.NoWrap && x.enableAutoSizing),
+                "Full labels and role order");
+            var buyer = cells[8].GetComponent<Button>().onClick;
+            var picker = cells[9].GetComponent<Button>().onClick;
+            buyer.Click();
+            var first = tabs.Cards!;
+            Check(tabs.Current && selected == EmployeeRole.Buyer && scroll.content == first &&
+                first.parent == viewport && first.rect.height == 424 && first.anchoredPosition == Vector2.zero &&
+                !original.gameObject.activeSelf && cells[6].GetComponent<Image>().color == tab.m_NormalTabColor &&
+                cells[8].GetComponent<Image>().color == tab.m_SelectedTabColor,
+                "Use the actual mask and return to the top, native active paint removed");
+            viewport.sizeDelta = new(975, 175);
+            Check(tabs.ResizeCard() && !tabs.ResizeCard() && first.rect.height > 340,
+                "Resize the content only when the viewport changes");
+            first.anchoredPosition = new(0, 104);
+            buyer.Click();
+            Check(first.anchoredPosition.y == 104, "Current selection preserves manual scrolling");
+            picker.Click();
+            Check(selected == EmployeeRole.Picker && first.anchoredPosition == Vector2.zero &&
+                cells[9].GetComponent<Image>().color == tab.m_SelectedTabColor && scroll.content == first,
+                "Single active profession, same mask and a fresh scroll origin");
+            Check(tab.m_TabButtons[6].interactable, "A disabled selected native tab can be revisited");
+            tab.m_TabButtons[6].onClick.Click();
+            Check(selected == null && original.gameObject.activeSelf && scroll.content == original &&
+                scroll.movementType == ScrollRect.MovementType.Elastic && saved == original.anchoredPosition &&
+                cells[6].GetComponent<Image>().color == tab.m_SelectedTabColor && nativeClicks == pass + 1 &&
+                !tab.m_TabButtons[6].interactable,
+                "Same-index guard button restores the original list and preserves its callback");
+            buyer.Click();
+            tabs.Dispose();
+            tabs.Dispose();
+            int prior = changes;
+            buyer.Click();
+            Check(changes == prior && layout.enabled && strip.rect.height == 44 && scroll.content == original &&
+                area.offsetMax == Vector2.zero && Visible().Length == 8 && original.gameObject.activeSelf &&
+                tab.m_TabButtons.All(button => button.onClick.Count == 1) &&
+                tab.m_TabLabels.All(x => x.textWrappingMode == TextWrappingModes.Normal && !x.enableAutoSizing) &&
+                cells[6].anchoredPosition == new Vector2(750, 0) && cells[6].sizeDelta == new Vector2(120, 44),
+                "Dispose restores native geometry, content, listeners and revokes stale buttons");
+            viewport.sizeDelta = new(975, 424);
+        }
+        tab.m_CurrentIndex = 7;
+        tab.OpenPanel = area.gameObject;
+        tab.PaintTabStrip();
+        using (var last = HiringTabs.Attach(tab, Select)!)
+        {
+            Visible()[9].GetComponent<Button>().onClick.Click();
+            tab.m_TabButtons[7].onClick.Click();
+            Check(last.Current && last.Role == null && original.gameObject.activeSelf && scroll.content == original &&
+                tab.m_TabBackgrounds[7].color == tab.m_SelectedTabColor, "Revisit the last native profession via OpenPanel");
+        }
+        scroll.content = null!;
+        Check(HiringTabs.Attach(tab, Select) == null && Visible().Length == 8 && layout.enabled,
+            "Missing roster leaves stock hiring intact");
+        Console.WriteLine("PASS native tab switching, actual scroll replacement, resize, no duplicates and cleanup");
+    }
+}

@@ -303,12 +303,18 @@ internal sealed class PickingController : IDisposable
                 {
                     tools ??= PickTools.Read(manager);
                     var access = tools.Value;
-                    if (access.Capacity <= 0) { blocked ??= "Неизвестна вместимость пакета"; continue; }
-                    if (size > access.Capacity) { blocked ??= "Заказ не помещается в пакет"; continue; }
-                    if (!access.CanBroadcast) { blocked ??= "Нет связи с упаковкой"; continue; }
-                    if (!access.Prefab && job.Progress.Count == 0) { blocked ??= "Нет модели пакета"; continue; }
-                    if (!DisplayManager.HasInstance) { blocked ??= "Полки недоступны"; continue; }
-                    if (!RackManager.HasInstance) { blocked ??= "Склад недоступен"; continue; }
+                    string? missing = access.Capacity <= 0 ? "Неизвестна вместимость пакета" :
+                        size > access.Capacity ? "Заказ не помещается в пакет" :
+                        !access.CanBroadcast ? "Нет связи с упаковкой" :
+                        !access.Prefab && job.Progress.Count == 0 ? "Нет модели пакета" :
+                        !DisplayManager.HasInstance ? "Полки недоступны" :
+                        !RackManager.HasInstance ? "Склад недоступен" : null;
+                    if (missing != null)
+                    {
+                        if (job.Progress.Count == 0) job.ReleaseReservation();
+                        blocked ??= missing;
+                        continue;
+                    }
                 }
                 if (Advance(job, tools.GetValueOrDefault(), now)) return;
             }
@@ -338,7 +344,7 @@ internal sealed class PickingController : IDisposable
 
     private bool Advance(PickerBag job, PickTools tools, long now)
     {
-        var sources = new PickSources(job.FailedRoutes, job.CanAct);
+        var sources = new PickSources(job);
         bool occupied = false, readingStock = false;
         PickerAction? action = null;
         string phase = "Ошибка проверки заказа";
@@ -423,8 +429,17 @@ internal sealed class PickingController : IDisposable
             if (!Host || (job.Blocked = job.Obstacle()) != null) return false;
             if (carrying == job) job.Carry(StaffController.PickerHands ?? point + Vector3.up, true);
             phase = courier ? "Ошибка передачи курьеру" : "Ошибка сбора в пакет";
-            job.Blocked = courier ? "Курьер недоступен" : "Товар не удалось взять";
-            return courier ? job.GiveTo(courier!, point) : job.Take(sources, step, point, tools);
+            if (courier)
+            {
+                job.Blocked = "Курьер недоступен";
+                return job.GiveTo(courier!, point);
+            }
+            bool taken = job.Take(sources, step, point, tools);
+            if (!taken || sources.NativeStatus is not (null or OnlineOrderService.TakeProductStatus.Success))
+                Diagnostic($"Picker order {job.Ticket.Id}, {action}, product {step.ProductId}, " +
+                    $"bag {job.Progress.Count}/{tools.Capacity}, status {sources.NativeStatus?.ToString() ?? "none"}: " +
+                    (taken ? "confirmed by stock and bag" : job.Blocked));
+            return taken;
         }
 
         try
@@ -470,7 +485,16 @@ internal sealed class PickingController : IDisposable
             {
                 if (job.Progress.Shortage is { } need)
                 {
-                    if (sources.Unreachable.Contains(need.Product))
+                    if (sources.Skipped.TryGetValue(need.Product, out var reason))
+                    {
+                        // All alternatives together fall short. A new pass
+                        // must be able to use a repaired or refilled slot.
+                        job.FailedSources.Clear();
+                        if (sources.Unreachable.Contains(need.Product)) job.FailedRoutes.Clear();
+                        job.RetryAfter = now + 3000;
+                        job.Blocked = reason;
+                    }
+                    else if (sources.Unreachable.Contains(need.Product))
                     {
                         // Every accessible combination was exhausted. Back off
                         // for this order only, then try the live layout again.
@@ -501,7 +525,8 @@ internal sealed class PickingController : IDisposable
                 if (job.Progress.Count == 0 && !job.Ticket.Touched(roster.Ledger))
                     jobs.Remove(job.Ticket.Id);
             }
-            Diagnostic($"Picker order {job.Ticket.Id}: {phase} ({error.GetType().Name}).");
+            Diagnostic($"Picker order {job.Ticket.Id}: {phase} ({error.GetType().Name}), " +
+                $"action {action}, status {sources.NativeStatus?.ToString() ?? "none"}.");
             return false;
         }
     }

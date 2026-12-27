@@ -89,7 +89,7 @@ internal static class Checks
             File.Copy(Path.Combine(Root, "fixture", Plugins, Path.GetFileName(Mod)), Mod, true);
         }
         else Run("update", null);
-        Check(State() == "installed" && CanRollback(), label + " updated to RC5 with persisted receipt");
+        Check(State() == "installed" && CanRollback(), label + " updated to RC6 with persisted receipt");
         Run("rollback", null);
         Check(State() == "update" && !CanRollback() && before == Hash(Mod) + Hash(core), label + " restored byte-for-byte");
     }
@@ -137,7 +137,7 @@ internal static class Checks
             Check(!CanRollback() && !File.Exists(foreign), "wrong metadata refused before mutation");
             File.WriteAllText(metadata, "fixture");
             Run("install", null);
-            Check(State() == "installed" && CanRollback(), "RC5 installed");
+            Check(State() == "installed" && CanRollback(), "RC6 installed");
             Run("install", "Состояние игры изменилось");
             Run("rollback", null);
             Check(State() == "install" && !CanRollback(), "clean after rollback");
@@ -146,12 +146,14 @@ internal static class Checks
             ZipFile.ExtractToDirectory(args[3], Path.Combine(Root, "rc2"));
             ZipFile.ExtractToDirectory(args[4], Path.Combine(Root, "rc3"));
             ZipFile.ExtractToDirectory(args[5], Path.Combine(Root, "rc4"));
+            ZipFile.ExtractToDirectory(args[6], Path.Combine(Root, "rc5"));
             string other = Path.Combine(Game, @"BepInEx\plugins\other.dll");
             File.WriteAllText(other, "foreign plugin");
             string rc1 = Path.Combine(Root, "rc1", Plugins);
             string rc2 = Path.Combine(Root, "rc2", Plugins);
             string rc3 = Path.Combine(Root, "rc3", Plugins);
             string rc4 = Path.Combine(Root, "rc4", Plugins);
+            string rc5 = Path.Combine(Root, "rc5", Plugins);
             TestUpdate(rc1, "RC1", false);
             File.Copy(Path.Combine(rc2, Path.GetFileName(Mod)), Mod, true);
             Check(State() == "conflict", "mixed RC1 and RC2 refused");
@@ -165,8 +167,12 @@ internal static class Checks
             Check(State() == "conflict", "mixed RC3 and RC4 refused");
             Run("update", "Состояние игры изменилось");
             TestUpdate(rc4, "RC4", false);
-            if (args.Length > 6) TestUpdate(args[6], "0.1.0", false);
-            TestUpdate(rc4, "RC4", true);
+            File.Copy(Path.Combine(rc5, Path.GetFileName(Mod)), Mod, true);
+            Check(State() == "conflict", "mixed RC4 and RC5 refused");
+            Run("update", "Состояние игры изменилось");
+            TestUpdate(rc5, "RC5", false);
+            if (args.Length > 7) TestUpdate(args[7], "0.1.0", false);
+            TestUpdate(rc5, "RC5", true);
             Check(File.ReadAllText(Path.Combine(Game, "slot.sav")) == "fixture" &&
                 File.ReadAllText(other) == "foreign plugin", "foreign plugin and save preserved");
             Check(!Directory.EnumerateFiles(Profile, "pwsh.exe", SearchOption.AllDirectories).Any(), "temporary runtime cleaned");

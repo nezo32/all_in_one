@@ -6,6 +6,7 @@ using AllInOne.Core.Employees;
 using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using SupermarketSimulator.Clerk;
 using unity::UnityEngine;
+using unity::UnityEngine.Rendering;
 using Object = unity::UnityEngine.Object;
 
 namespace AllInOne.Mod.Staff;
@@ -16,6 +17,7 @@ internal sealed class StaffAvatar : IDisposable
 {
     private readonly GameObject root;
     private readonly Animator animator;
+    private readonly List<SkinnedMeshRenderer> body = new();
     private readonly StaffNavigation? navigation;
     private readonly EmployeeRole role;
     private readonly Action<string> log;
@@ -25,8 +27,21 @@ internal sealed class StaffAvatar : IDisposable
     private bool carrying;
     private uint gesture, played;
 
-    public bool Alive => root && animator && animator.isActiveAndEnabled &&
-        (navigation == null || navigation.Ready);
+    public bool Alive
+    {
+        get
+        {
+            if (!root || !animator || !animator.isActiveAndEnabled || !animator.runtimeAnimatorController ||
+                navigation is { Ready: false }) return false;
+            // Renderer.isVisible also depends on the camera. A worker behind
+            // the player or a wall is still present and must retain the job.
+            foreach (var skin in body)
+                if (!skin || !skin.sharedMesh || !skin.enabled || skin.forceRenderingOff ||
+                    !skin.gameObject.activeInHierarchy || skin.shadowCastingMode == ShadowCastingMode.ShadowsOnly)
+                    return false;
+            return body.Count != 0;
+        }
+    }
     public Vector3 Position => root.transform.position;
     public Vector3 CarryPoint => boxHolder ? boxHolder!.position :
         Position + Vector3.up + root.transform.forward * .4f;
@@ -34,7 +49,13 @@ internal sealed class StaffAvatar : IDisposable
     public string? Obstacle => navigation?.Obstacle;
     public bool IsBlocked => navigation?.IsBlocked == true;
 
-    public StaffAvatar(EmployeeRole role, Clerk prefab, Vector3 start, bool authoritative, Action<string> log)
+    public readonly record struct Placement(Vector3 Position, Vector3 Home, Quaternion Rotation,
+        bool Idle, bool Carrying, uint Gesture);
+    public Placement? Current => root && navigation is { Ready: true }
+        ? new(Position, Home, root.transform.rotation, navigation.Idle, carrying, gesture) : null;
+
+    public StaffAvatar(EmployeeRole role, Clerk prefab, Vector3 start, bool authoritative, Action<string> log,
+        Placement? previous = null)
     {
         this.role = role;
         this.log = log;
@@ -43,8 +64,15 @@ internal sealed class StaffAvatar : IDisposable
         {
             root.SetActive(false);
             root.transform.position = start;
+            if (previous is { } state)
+            {
+                root.transform.rotation = state.Rotation;
+                carrying = state.Carrying;
+                played = gesture = state.Gesture;
+            }
             animator = CopyRig(prefab);
-            if (authoritative) navigation = new StaffNavigation(root, prefab, start);
+            if (authoritative)
+                navigation = new StaffNavigation(root, prefab, previous?.Home ?? start, role, previous?.Idle ?? true);
             root.SetActive(true);
             if (!Alive) throw new InvalidOperationException("Staff model or navigation unavailable.");
             try
@@ -94,14 +122,26 @@ internal sealed class StaffAvatar : IDisposable
         }
         var rigNode = bones[rig.transform.Pointer];
         EnableBranch(rigNode);
-        bool visible = false;
+        static void CopySurface(Renderer source, Renderer target)
+        {
+            target.sharedMaterials = source.sharedMaterials;
+            target.shadowCastingMode = source.shadowCastingMode;
+            target.receiveShadows = source.receiveShadows;
+            target.enabled = source.enabled;
+            target.forceRenderingOff = source.forceRenderingOff;
+        }
+        bool Active(Transform node)
+        {
+            while (node != root.transform && node.gameObject.activeSelf) node = node.parent;
+            return node == root.transform;
+        }
         SkinnedMeshRenderer? fallback = null;
         foreach (var skin in source.gameObject.GetComponentsInChildren<SkinnedMeshRenderer>(true))
         {
-            if (!skin.sharedMesh || skin.sharedMaterials.Length == 0) continue;
+            if (!skin.sharedMesh || skin.sharedMesh.vertexCount == 0 || skin.sharedMaterials.Length == 0) continue;
             var view = bones[skin.transform.Pointer].gameObject.AddComponent<SkinnedMeshRenderer>();
             view.sharedMesh = skin.sharedMesh;
-            view.sharedMaterials = skin.sharedMaterials;
+            CopySurface(skin, view);
             var original = skin.bones;
             var mapped = new Il2CppReferenceArray<Transform>(original.Length);
             for (int i = 0; i < original.Length; i++)
@@ -109,17 +149,38 @@ internal sealed class StaffAvatar : IDisposable
             view.bones = mapped;
             if (skin.rootBone) view.rootBone = bones[skin.rootBone.Pointer];
             view.localBounds = skin.localBounds;
-            view.enabled = skin.enabled;
-            var parent = view.transform;
-            while (parent != root.transform && parent.gameObject.activeSelf) parent = parent.parent;
-            if (parent == root.transform && view.enabled) visible = true;
+            view.updateWhenOffscreen = true;
+            for (int i = 0; i < skin.sharedMesh.blendShapeCount; i++)
+                view.SetBlendShapeWeight(i, skin.GetBlendShapeWeight(i));
+            if (Active(view.transform) && view.enabled && !view.forceRenderingOff &&
+                view.shadowCastingMode != ShadowCastingMode.ShadowsOnly) body.Add(view);
             if (!fallback || view.sharedMesh.vertexCount > fallback!.sharedMesh.vertexCount) fallback = view;
         }
-        if (!visible)
+        if (body.Count == 0)
         {
             if (!fallback) throw new InvalidOperationException("No employee mesh.");
             EnableBranch(fallback!.transform);
             fallback.enabled = true;
+            fallback.forceRenderingOff = false;
+            if (fallback.shadowCastingMode == ShadowCastingMode.ShadowsOnly)
+                fallback.shadowCastingMode = ShadowCastingMode.On;
+            body.Add(fallback);
+        }
+        // Keep rigid accessories attached to the rig, without copying a
+        // floating name, boost icon or a prop under the box holder.
+        foreach (var original in source.gameObject.GetComponentsInChildren<MeshRenderer>(true))
+        {
+            var node = original.transform;
+            if (!original.enabled || original.forceRenderingOff || !node.IsChildOf(rig.transform) ||
+                (source.m_InfoDisplay && node.IsChildOf(source.m_InfoDisplay.transform)) ||
+                (source.m_BoostIndicator && node.IsChildOf(source.m_BoostIndicator.transform)) ||
+                (source.m_BoxHolder && node.IsChildOf(source.m_BoxHolder))) continue;
+            var filter = original.gameObject.GetComponent<MeshFilter>();
+            if (!filter || !filter.sharedMesh || original.sharedMaterials.Length == 0) continue;
+            var target = bones[node.Pointer];
+            if (!Active(target)) continue;
+            target.gameObject.AddComponent<MeshFilter>().sharedMesh = filter.sharedMesh;
+            CopySurface(original, target.gameObject.AddComponent<MeshRenderer>());
         }
         var copy = rigNode.gameObject.AddComponent<Animator>();
         copy.avatar = rig.avatar;
@@ -158,11 +219,11 @@ internal sealed class StaffAvatar : IDisposable
             navigation!.Speed, carrying, gesture, activity);
     }
 
-    public void Update(StaffPose? remote, string? activity)
+    public void Update(StaffPose? remote, string? activity, StaffAvatar? other)
     {
         if (navigation != null)
         {
-            navigation.Update();
+            navigation.Update(other);
             Animate(navigation.Speed, carrying, gesture != played);
             played = gesture;
         }
@@ -175,7 +236,7 @@ internal sealed class StaffAvatar : IDisposable
             tr.position = Vector3.Lerp(tr.position, target, t);
             tr.rotation = Quaternion.Slerp(tr.rotation, Quaternion.Euler(0, pose.Yaw, 0), t);
             Animate(!snap && Vector3.Distance(tr.position, target) < .005f ? 0 : pose.Speed,
-                pose.Carrying, latest.HasValue && latest.Value.Gesture != pose.Gesture);
+                pose.Carrying, pose.Gesture != 0 && latest.HasValue && latest.Value.Gesture != pose.Gesture);
             latest = pose;
         }
         try { label?.Update(activity); }

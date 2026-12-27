@@ -83,9 +83,8 @@ public sealed class Buyer
         foreach (var product in stock.Products)
         {
             if (boxes == limit || cost == funds) break;
-            long missing = product.Target - product.Total;
-            if (missing <= 0) continue;
-            long needed = 1 + (missing - 1) / product.UnitsPerBox;
+            int needed = product.MissingBoxes;
+            if (needed == 0) continue;
             long affordable = (funds - cost) / product.BoxPrice;
             int quantity = (int)Math.Min(limit - boxes, Math.Min(needed, affordable));
             if (quantity == 0) continue;

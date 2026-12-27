@@ -40,7 +40,6 @@ internal sealed class ControllerTests : IDisposable
         DeliveryManager.Instance = new();
         DayCycleManager.Instance = new();
         EmployeeManager.Instance = new();
-        DisplayManager.Instance = new();
         InventoryManager.Instance = new();
         RackManager.Instance = new();
         ProductLicenseManager.Instance = new();
@@ -148,6 +147,113 @@ internal sealed class ControllerTests : IDisposable
         }
     }
 
+    public static void NativeReceipt()
+    {
+        try
+        {
+            foreach (string mode in new[] { "verified", "pay last", "duplicate", "old box", "extra", "wrong product",
+                         "open", "missing", "unlinked", "wrong debit", "previous review", "changed stock", "network" })
+            {
+                using var test = new ControllerTests(() =>
+                {
+                    PhotonAuthority.NativeGeneration = () => 1;
+                    PhotonNetwork.InRoom = mode == "network";
+                    NetworkObjectGenerator.HasInstance = mode == "network";
+                });
+                var street = StorageStreet.Instance.Street;
+                var loose = InventoryManager.Instance.Boxes;
+                var existing = new BoxData(900, 99, 10);
+                var one = new BoxData(991, 1, 10);
+                var two = new BoxData(mode == "duplicate" ? 991 : 992, mode == "wrong product" ? 2 : 1, 10)
+                    { IsOpen = mode == "open" };
+                street.Add(new(existing));
+                if (mode == "old box") street.Add(new(one));
+                if (mode == "previous review") test.roster.RequireSupplyReview();
+                if (mode == "unlinked") Pay(2.5f);
+                var receipt = test.controller.Supply;
+                receipt.EnterPurchase();
+                if (mode is not ("pay last" or "unlinked")) Pay(2.5f);
+                Check(receipt.EnterDelivery(CartFor(1, 1)));
+                if (mode == "changed stock") existing.ProductCount--;
+                street.Add(new(one));
+                loose.Add(one);
+                if (mode != "missing") street.Add(new(two));
+                if (mode == "extra") street.Add(new(new(993, 1, 10)));
+                receipt.LeaveDelivery(false);
+                if (mode == "pay last") Pay(2.5f);
+                if (mode == "wrong debit") Money.Money += 1;
+                receipt.LeavePurchase(false);
+                if (mode is "verified" or "pay last")
+                {
+                    test.Tick(0, "Проверяет запасы");
+                    test.Tick(900, "Заказ оплачен и доставлен");
+                    test.Tick(4900, "Запаса достаточно");
+                    Check(test.roster.SupplyReview == 0 && Money.Charges == 2 && Money.Money == 95 &&
+                        Orders.Single().ProductInCarts.Single().FirstItemID == 2 && test.roster.Ledger.Spent == 250);
+                    Check(test.logs.Any(entry => entry.Contains("native street receipt verified")));
+                }
+                else
+                {
+                    test.Tick(0, Review);
+                    if (mode == "missing") street.Add(new(two));
+                    test.Tick(3600000, Review);
+                    Check(test.roster.SupplyReview != 0 && Money.Charges == 1 && Orders.Count == 0, mode);
+                }
+            }
+        }
+        finally
+        {
+            PhotonAuthority.NativeGeneration = null;
+            PhotonNetwork.InRoom = NetworkObjectGenerator.HasInstance = true;
+        }
+    }
+
+    public static void RegistrationRecovery()
+    {
+        foreach (string mode in new[] { "read", "save", "new payment", "wrong UID", "conflict" })
+        {
+            using var test = new ControllerTests();
+            var one = new BoxData(991, 1, 10);
+            var boxes = InventoryManager.Instance.Boxes;
+            test.Checkout(1.5f, [one], () =>
+            {
+                boxes.Add(mode == "wrong UID" ? new(777, 1, 10) : one);
+                StorageStreet.Instance.Unreadable = true;
+            }, request: true);
+            var pending = test.roster.SupplyReview;
+            test.Tick(0, Waiting);
+            test.controller.Supply.Flush();
+            Check(test.logs.Any(entry => entry.Contains("retrying registration")) && pending > 0 &&
+                pending == test.roster.SupplyReview && Money.Charges == 1 && Orders.Count == 0);
+            StorageStreet.Instance.Unreadable = false;
+            if (mode == "new payment") Pay(1.5f);
+            if (mode == "conflict") boxes.Add(new(991, 2, 10));
+            if (mode == "save")
+            {
+                test.controller.Supply.Flush();
+                var saved = new ShopState();
+                new SessionHost(test.roster, (_, _) => false).Capture(saved);
+                Check(!saved.SupplyPending);
+            }
+            if (mode is "new payment" or "conflict" or "wrong UID")
+            {
+                string status = mode == "wrong UID" ? Waiting : Review;
+                test.Tick(900, status);
+                if (mode == "conflict") boxes.RemoveAt(1);
+                test.Tick(3600000, status);
+                Check(test.roster.SupplyReview > 0 && Money.Charges == (mode == "new payment" ? 2 : 1) &&
+                    test.roster.Ledger.Spent == 0 && Orders.Count == 0);
+                continue;
+            }
+            test.Tick(900, "Проверяет запасы");
+            test.Tick(1800, "Заказ оплачен и доставлен");
+            test.Tick(5800, "Запаса достаточно");
+            Check(test.roster.SupplyReview == 0 && test.roster.Ledger.Spent == 250 && Money.Charges == 2 &&
+                Money.Money == 96 && Orders.Single().ProductInCarts.Single().FirstItemID == 2 &&
+                test.logs.Any(entry => entry.Contains("spawn receipt verified")));
+        }
+    }
+
     public static void RoomServices()
     {
         // A real room takes precedence even if the native generation callback still returns a value.
@@ -215,16 +321,51 @@ internal sealed class ControllerTests : IDisposable
     {
         using var test = new ControllerTests();
         Slots.RemoveAt(1);
-        Slots[0].Data.RackedBoxDatas.Add(new(1, 1, 3));
+        Slots[0] = new(1, 4);
+        var racked = Slots[0].Data.RackedBoxDatas;
+        racked.AddRange([new(1, 1, 3), new(4, 1, 1)]);
         StorageStreet.Instance.Street.Add(new(new(2, 1, 2)));
         InventoryManager.Instance.Boxes.AddRange([new(1, 1, 3), new(2, 1, 2), new(3, 1, 1)]);
-        DisplayManager.Instance.Displayed[1] = 4;
         test.Tick(0, "Запаса достаточно");
-        DisplayManager.Instance.Displayed[1]--;
+        racked.RemoveAt(1);
         test.Tick(4000, "Проверяет запасы");
-        DisplayManager.Instance.Displayed[1]++;
+        racked.Add(new(5, 1, 1));
         test.Tick(4900, "Запаса достаточно");
         Check(Orders.Count == 0 && Money.Charges == 0);
+    }
+
+    public static void WarehouseOnly()
+    {
+        using var test = new ControllerTests();
+        Slots.RemoveAt(1);
+        Slots[0] = new(1, 6);
+        var rack = Slots[0].Data.RackedBoxDatas;
+        rack.AddRange([new(1, 1, 10), new(2, 1, 10)]);
+        var unloading = new Box(new(3, 1, 10));
+        var moving = new Box(new(4, 1, 10));
+        var clerk = new Clerk { CarryingBox = true, CurrentBox = moving };
+        EmployeeManager.Instance.m_ActiveRestockers.Add(clerk);
+        StorageStreet.Instance.Street.Add(unloading);
+        InventoryManager.Instance.Boxes.AddRange([rack[0], unloading.Data, moving.Data, new(5, 1, 0)]);
+        CartManager.Instance.CartData.ProductInCarts.Add(new(1, 1) { FirstItemCount = 2 });
+        test.Tick(0, "Проверяет запасы");
+        test.Tick(900, "Заказ оплачен и доставлен");
+        Check(Orders.Single().ProductInCarts.Single().FirstItemCount == 2 && Money.Money == 97.5f);
+        test.Tick(4900, "Запаса достаточно");
+        rack.Add(moving.Data);
+        rack.AddRange(StorageStreet.Instance.Street.Select(box => box.Data));
+        test.Tick(8900, "Запаса достаточно");
+        clerk.CarryingBox = false;
+        InventoryManager.Instance.Boxes.Clear();
+        StorageStreet.Instance.Street.Clear();
+        test.Tick(12900, "Запаса достаточно");
+        Check(rack.Count == 6 && Money.Charges == 1);
+        rack.RemoveAt(0);
+        test.Tick(16900, "Проверяет запасы");
+        test.Tick(17800, "Заказ оплачен и доставлен");
+        test.Tick(21800, "Запаса достаточно");
+        Check(Orders.Count == 2 && Orders[1].ProductInCarts.Single().FirstItemCount == 1 &&
+            Money.Charges == 2 && Money.Money == 96 && test.roster.Ledger.Spent == 400);
     }
 
     public static void RackCapacity()
@@ -353,6 +494,71 @@ internal sealed class ControllerTests : IDisposable
         }
     }
 
+    public static void InspectionPoints()
+    {
+        foreach (bool throws in new[] { false, true })
+        foreach (bool walking in new[] { false, true })
+        {
+            using var test = new ControllerTests();
+            Slots[0] = new(1, 3, 10);
+            Slots[0].Data.RackedBoxDatas.Add(new(7, 1, 10));
+            Slots[1] = new(1, 1, 11);
+            if (walking)
+            {
+                test.reachable = false;
+                test.Tick(0, "Идёт к стеллажу");
+                test.Tick(100, "Идёт к стеллажу");
+                test.reachable = true;
+            }
+            if (throws) Slots[0].UnreadableAnchor = true;
+            else Slots[0].Anchor = null;
+            if (walking) test.Tick(200, "Ищет другой стеллаж");
+            test.Tick(300, "Проверяет запасы");
+            Check(Orders.Count == 0 && Money.Charges == 0);
+            test.Tick(1200, "Заказ оплачен и доставлен");
+            test.Tick(5200, "Запаса достаточно");
+            Check(test.moves.SequenceEqual(walking ? [10, 10, 11, 50] : [11, 50]));
+            Check(Orders.Single().ProductInCarts.Single().FirstItemCount == 3 &&
+                Money.Charges == 1 && Money.Money == 96.5f && test.roster.SupplyReview == 0);
+        }
+        using (var test = new ControllerTests())
+        {
+            Slots[0].UnreadableAnchor = true;
+            var second = Slots[1].Anchor;
+            Slots[1].Anchor = null;
+            test.Tick(0, "Нет пути к стеллажу");
+            Check(test.moves.Count == 0 && Orders.Count == 0 && Money.Charges == 0);
+            Slots[1].Anchor = second;
+            test.Tick(4000, "Проверяет запасы");
+            test.Tick(4900, "Заказ оплачен и доставлен");
+            Check(test.moves.SequenceEqual([2, 50]) && Orders.Single().ProductInCarts.Count == 2 &&
+                Money.Charges == 1 && Money.Money == 96.5f);
+        }
+        using (var test = new ControllerTests { reachable = false })
+        {
+            Slots[1] = new(2, 1, 1);
+            test.Tick(0, "Идёт к стеллажу");
+            Slots[0].Anchor = null;
+            test.Tick(100, "Ищет другой стеллаж");
+            test.reachable = true;
+            test.Tick(200, "Проверяет запасы");
+            test.Tick(1100, "Заказ оплачен и доставлен");
+            Check(test.moves.SequenceEqual([1, 1, 50]) && Orders.Single().ProductInCarts.Count == 2 &&
+                Money.Charges == 1);
+        }
+        using (var test = new ControllerTests())
+        {
+            Slots[1] = new(2, 1, 1);
+            test.blocked.Add(1);
+            test.Tick(0, "Ищет другой стеллаж");
+            test.Tick(1, "Нет пути к стеллажу");
+            Check(test.moves.SequenceEqual([1]) && Orders.Count == 0 && Money.Charges == 0);
+            test.blocked.Clear();
+            test.Tick(4001, "Проверяет запасы");
+            Check(test.moves.SequenceEqual([1, 1]));
+        }
+    }
+
     public static void Carried()
     {
         using var test = new ControllerTests();
@@ -376,7 +582,6 @@ internal sealed class ControllerTests : IDisposable
         clerk.CarryingBox = false;
         InventoryManager.Instance.Boxes.Clear();
         Slots[0].Data.RackedBoxDatas.Clear();
-        DisplayManager.Instance.Displayed[1] = 9;
         test.Tick(24900, "Проверяет запасы");
         test.Tick(25800, "Заказ оплачен и доставлен");
         Check(Orders.Count == 2 && Money.Charges == 2 && test.roster.Ledger.Spent == 300);
@@ -544,7 +749,6 @@ internal sealed class ControllerTests : IDisposable
                 clerk.CarryingBox = false;
                 InventoryManager.Instance.Boxes.Clear();
                 first.Data.ProductCount = 0;
-                DisplayManager.Instance.Displayed[1] = 9;
                 Tick(17800);
                 Tick(18700);
                 Check(Orders.Count == 2 && Money.Charges == 2 && Money.Money == 97 &&
@@ -702,7 +906,6 @@ internal sealed class ControllerTests : IDisposable
             clerk.CarryingBox = false;
             first.Data.ProductCount = 0;
             InventoryManager.Instance.Boxes.Clear();
-            DisplayManager.Instance.Displayed[1] = 9;
             Tick(3612000);
             Tick(3612900);
             Tick(3616900);
@@ -840,12 +1043,15 @@ internal sealed class ControllerTests : IDisposable
                     Money.Money == 96.5f && test.roster.Ledger.Spent == 0);
             }
             Check(boxes.Count == 2 && boxes.Sum(box => box.ProductCount) == 20);
-            boxes.Single(box => box.ProductID == 2).ProductCount--;
-            test.Tick(3616900, "Проверяет запасы");
-            test.Tick(3617800, "Заказ оплачен и доставлен");
+            var consumed = boxes.Single(box => box.ProductID == 2);
+            consumed.ProductCount--;
+            test.Tick(3616900, "Запаса достаточно");
+            consumed.ProductCount = 0;
+            test.Tick(3620900, "Проверяет запасы");
+            test.Tick(3621800, "Заказ оплачен и доставлен");
             Check(Orders.Single().ProductInCarts.Single().FirstItemID == 2 &&
                 test.roster.Ledger.Spent == 250 && Money.Charges == 2 && Money.Money == 94 &&
-                boxes.Where(box => box.ProductID == 2).Sum(box => box.ProductCount) == 19);
+                boxes.Where(box => box.ProductID == 2).Sum(box => box.ProductCount) == 10);
         }
     }
 
@@ -1060,11 +1266,9 @@ internal sealed class ControllerTests : IDisposable
         test.Tick(4000, "Сверьте ящики в пути");
         test.Tick(8000, "Сверьте ящики в пути");
         box.Data.ProductCount = 0;
-        DisplayManager.Instance.Displayed[1] = 10;
-        test.Tick(12000, "Запаса достаточно");
-        DisplayManager.Instance.Displayed[1]--;
-        test.Tick(16000, "Проверяет запасы");
-        test.Tick(16900, "Заказ оплачен и доставлен");
+        test.Tick(12000, "Проверяет запасы");
+        test.Tick(12900, "Заказ оплачен и доставлен");
+        test.Tick(16900, "Запаса достаточно");
         Check(Orders.Count == 1 && Money.Charges == 1);
         Check(test.logs.Any(s => s.Contains("Delivery begin -> Delivery returned -> boxes verified -> " +
             "issuing debit -> transition -> balance verified")));

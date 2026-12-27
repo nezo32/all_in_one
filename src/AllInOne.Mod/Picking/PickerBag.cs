@@ -28,6 +28,7 @@ internal sealed class PickerBag
     public PickTicket Ticket { get; }
     public PickProgress Progress { get; }
     public HashSet<Vector3> FailedRoutes { get; } = new();
+    public Dictionary<IntPtr, string> FailedSources { get; } = new();
     public List<Vector3> FailedCouriers { get; } = new();
     public Vector3? BagPosition => bag ? bag!.transform.position : null;
     public bool CurrentNetwork => native || (network && NetworkOrderManager.HasInstance && network == NetworkOrderManager.Instance);
@@ -219,6 +220,7 @@ internal sealed class PickerBag
                 if (native) OnlineOrderPaperBagContainer.Despawn(bag);
                 else PhotonNetwork.Destroy(bag.gameObject);
                 bag = null;
+                parked = null;
             }
         }
         finally
@@ -352,9 +354,12 @@ internal sealed class PickerBag
             bag!.transform.position = point + Vector3.up;
             parked = bag.transform.position;
         }
-        if (!HoldsBag() || !Available()) return false;
-        return History.Attempt(Ticket, () =>
+        if (!HoldsBag()) { Blocked = "Пакет недоступен"; return false; }
+        if ((Blocked = Obstacle()) != null) return false;
+        bool taken = History.Attempt(Ticket, () =>
             sources.Take(step.ProductId!.Value, step.Action, point, bag!, tools, HoldsBag));
+        if (!taken) Blocked = sources.Refusal;
+        return taken;
     }
 
     public bool Seal(PickTools tools)

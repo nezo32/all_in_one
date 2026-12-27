@@ -174,13 +174,12 @@ internal static class SupplyTests
             vacancy.Activity(null) == HiringRow.SupplyPause && !owner.ConfirmSupply(),
             "A disputed purchase before hiring remains visible in a new session without inheriting consent");
 
-        foreach (var layout in new[] { new SupplyLayout(580, 38, true), new SupplyLayout(580, 49, true),
-            new SupplyLayout(705, 58, false), new SupplyLayout(960, 66, false) })
+        foreach (var layout in new[] { new SupplyLayout(764, 71), new SupplyLayout(960, 66) })
             Check(layout.TextWidth >= 260 && layout.FirstWidth >= 160 && layout.ConfirmWidth >= 112 &&
                 layout.FirstX + layout.FirstWidth + 8 <= layout.ConfirmX &&
                 layout.ConfirmX + layout.ConfirmWidth <= layout.Width && layout.ButtonHeight >= 36 &&
                 layout.ButtonTop >= 0 && layout.ButtonTop + layout.ButtonHeight <= layout.Height,
-                "Separate hit targets in the compact and full rows with and without footer");
+                "Separate hit targets on the buyer card and the settings page");
         Console.WriteLine("PASS supply review and confirmation geometry");
     }
 }

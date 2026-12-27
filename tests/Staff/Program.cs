@@ -191,3 +191,4 @@ Check(!StaffPose.TryRead(frame, id, 7, out _));
 Console.WriteLine("PASS activity, missing model, replica ordering, bounded text and invalid payloads");
 NavigationTests.Run();
 HiringTests.Run();
+AvatarTests.Run();

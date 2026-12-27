@@ -91,8 +91,8 @@ try
         "slot switch between frames cancels old capture");
     game.m_SlotInfo.SlotIndex = 0;
     game.CurrentSaveFilePath = game.GetSlotPath(0);
-    Check(binding.Update(true) && !binding.CheckpointFailed && limit == 73,
-        "return to last confirmed checkpoint");
+    Check(binding.Update(true) && binding.CheckpointFailed && limit == 73 && loads.Count == 1,
+        "return to the live shop without clearing a failed checkpoint or reloading the old roster");
     captureEnabled = true;
     game.OnSaveRequested.Invoke();
     game.OnSaveRequested.Invoke();
@@ -171,8 +171,10 @@ try
     Recover(7, 22);
     Request(23);
     SaveManager.HasInstance = false;
-    Check(!binding.Update(true), "temporary detach");
+    Check(!binding.Update(true) && binding.Paused, "temporary absence preserves capture");
     SaveManager.HasInstance = true;
+    Check(!binding.Update(true), "wait for the outstanding writer");
+    for (int i = 0; i < 120; i++) binding.Update(true);
     Check(binding.Update(true), "reattach same manager");
     Request(24);
     Finish("23");
@@ -218,6 +220,9 @@ try
     var backup = Path.Combine(dir.FullName, "backup.es3");
     File.WriteAllText(backup, "day two");
     game.CurrentSaveFilePath = backup;
+    Check(!restarted.Update(true) && restarted.Paused && restarted.LoadFailed,
+        "a different version at a different path needs confirmation");
+    game.OnSaveLoaded!.Invoke();
     Check(restarted.Update(true) && limit == 45, "same slot restored from a backup filename");
     var other = Directory.CreateDirectory(Path.Combine(dir.FullName, "profile-two"));
     GameSaveRoot.Path = other.FullName;
@@ -265,6 +270,8 @@ try
     File.WriteAllText(file, "other");
     game.OnSaveFinished.Invoke();
     Check(saves.Count == 3, "room changed during save");
+    Check(!restarted.Update(true) && restarted.LoadFailed, "new owner must confirm the shop");
+    game.OnSaveLoaded.Invoke();
     Check(restarted.Update(true) && limit == 0, "unmodded bytes have no checkpoint");
     game.OnSaveRequested.Invoke();
     OfflineMode = false;
@@ -304,8 +311,14 @@ try
     Check(restarted.Update(true), "original manager ready");
     game.OnSaveRequested!.Invoke();
     var late = game.OnSaveFinished!;
+    var staleLoad = game.OnSaveLoaded!;
     SaveManager.Instance = new SaveManager(2) { IsSaveFileLoaded = true, CurrentSaveFilePath = backup };
-    Check(restarted.Update(true) && game.OnSaveRequested == null && limit == 45, "replace native manager");
+    Check(!restarted.Update(true) && restarted.LoadFailed && game.OnSaveRequested == null,
+        "a replacement manager cannot restore an old checkpoint without a load");
+    staleLoad.Invoke();
+    Check(!restarted.Update(true), "a detached manager cannot authorize its replacement");
+    SaveManager.Instance.OnSaveLoaded!.Invoke();
+    Check(restarted.Update(true) && !restarted.LoadFailed && limit == 45, "new manager confirms explicit load");
     SaveManager.Instance.DuringSave = () =>
     {
         late.Invoke();
@@ -475,6 +488,30 @@ try
     Check(roster.SupplyReview == 0 && !roster.Ledger.Uncertain, "no block in live shop");
     SaveSupply(null, false);
     Console.WriteLine("PASS manual order start, update, completion and full cycle during native save");
+
+    var primary = current.GetSlotPath(current.m_SlotInfo.SlotIndex);
+    var primaryFile = Path.Combine(dir.FullName, primary);
+    File.WriteAllText(primaryFile, "old primary");
+    complete = saves.Count;
+    int restores = loads.Count;
+    limit = 167;
+    current.OnSaveRequested!.Invoke();
+    current.CurrentSaveFilePath = primary;
+    Check(!restarted.Update(true) && restarted.Paused, "path change alone cannot confirm a write");
+    File.WriteAllText(primaryFile, "autosave from backup");
+    current.OnSaveFinished!.Invoke();
+    Check(restarted.Update(true) && !restarted.LoadFailed && !restarted.CheckpointFailed &&
+        saves.Count == complete + 1 && loads.Count == restores && store.Load(saves.Last(), out var moved) ==
+        SaveRead.Loaded && moved!.OrderLimit == 167, "backup to primary autosave keeps the live state");
+    File.WriteAllText(backup, "autosave from backup");
+    current.CurrentSaveFilePath = backup;
+    Check(restarted.Update(true) && loads.Count == restores && limit == 167,
+        "same slot and bytes under a backup alias do not reload a sidecar");
+    current.OnSaveRequested.Invoke();
+    current.CurrentSaveFilePath = primary;
+    current.OnSaveFinished.Invoke();
+    Check(restarted.CheckpointFailed && saves.Count == complete + 1, "unwritten target cannot bind a checkpoint");
+    Console.WriteLine("PASS backup-to-primary autosave, equivalent alias, no proof from a path change alone");
 
     var detached = DetachTemporaryManager(restarted);
     GC.Collect();

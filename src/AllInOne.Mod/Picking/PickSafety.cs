@@ -67,14 +67,18 @@ internal static class RackTransfer
     // Stage in the private bag first. Undo only a verified append and only
     // when no removal was attempted or the physical stock is unchanged.
     public static bool TakeOne(int before, Func<int> count, Action add, Func<bool> staged,
-        Action undo, Action withdraw, Action synchronize)
+        Action undo, Action withdraw, Action synchronize, Func<bool>? unchanged = null)
     {
         bool attempted = false;
         int after = before;
         try
         {
             add();
-            if (!staged()) throw new InvalidOperationException("Bag append unconfirmed");
+            if (!staged())
+            {
+                if (unchanged?.Invoke() == true) return false;
+                throw new InvalidOperationException("Bag append unconfirmed");
+            }
             if (count() != before) return false;
             attempted = true;
             withdraw();

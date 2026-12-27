@@ -5,8 +5,6 @@ using System.Collections.Generic;
 using AllInOne.Core.Employees;
 using unity::UnityEngine;
 using unity::UnityEngine.UI;
-using __Project__.Scripts.Computer;
-using __Project__.Scripts.Computer.Management.Hiring_Tab;
 
 namespace AllInOne.Mod.UI;
 
@@ -39,106 +37,6 @@ internal sealed partial class ShopPanel
 
 internal sealed partial class PanelView
 {
-    private RectTransform? native;
-    private Vector3 originalScale, fittedScale, dockOffset;
-    private Rect nativeRect;
-    private long retryDock;
-    public bool HiringEmbedded { get; private set; }
-
-    public bool DockHiring(HiringTab hiring)
-        => HiringEmbedded = TryDockHiring(hiring);
-
-    private bool TryDockHiring(HiringTab hiring)
-    {
-        // Only a dedicated tab or roster panel can lend space. Never resize an
-        // application window, shared desktop, canvas, or the computer itself.
-        var windowTab = hiring.m_Tab;
-        if ((windowTab && Dock(windowTab.gameObject)) || Dock(hiring.gameObject)) return true;
-        var panel = hiring.OpenPanel;
-        if (panel && Dock(panel)) return true;
-        // No separate tab rectangle, e.g. the PC uses the fallback canvas.
-        // Try a free band without modifying a shared surface.
-        const float compact = .8f;
-        var space = HiringLayout.Readable(compact, PixelsPerUnit(root))
-            ? Vacant(HiringLayout.Width * compact, HiringLayout.Height * compact) : null;
-        if (space is { } band)
-        {
-            root.localScale *= compact;
-            root.sizeDelta = new Vector2(HiringLayout.Width, HiringLayout.Height);
-            root.localPosition += new Vector3(band.center.x - Width / 2, Height / 2 - band.center.y, 0)
-                * (root.localScale.x / compact);
-            return true;
-        }
-        // A newly activated tab can still be waiting for Unity's first layout.
-        retryDock = Environment.TickCount64 + 500;
-        return false;
-    }
-
-    private static float? PixelsPerUnit(RectTransform target)
-    {
-        // A world-space PC or a render texture may be magnified by a separate
-        // game camera. Local dimensions alone cannot establish screen size.
-        var canvas = target.GetComponentInParent<Canvas>()?.rootCanvas;
-        if (!canvas || canvas!.renderMode == RenderMode.WorldSpace) return null;
-        var camera = canvas.renderMode == RenderMode.ScreenSpaceCamera ? canvas.worldCamera : null;
-        if (camera && camera!.targetTexture) return null;
-        Vector2 Project(float x, float y) => RectTransformUtility.WorldToScreenPoint(camera,
-            target.TransformPoint(new Vector3(x, y, 0)));
-        var origin = Project(0, 0);
-        return Math.Min(Vector2.Distance(origin, Project(100, 0)),
-            Vector2.Distance(origin, Project(0, 100))) / 100;
-    }
-
-    private bool Dock(GameObject target)
-    {
-        if (!target.activeInHierarchy || target.GetComponent<AppWindow>() ||
-            target.GetComponent<Canvas>() || target.GetComponent<Computer>() ||
-            target.GetComponent<DesktopCanvas>()) return false;
-        var tab = target.GetComponent<RectTransform>();
-        if (!tab || !tab.parent || !tab.IsChildOf(root.parent) ||
-            tab.rect.width < 1 || tab.rect.height < 1 || tab.localScale.x <= 0 || tab.localScale.y <= 0)
-            return false;
-
-        nativeRect = tab.rect;
-        originalScale = tab.localScale;
-        var layout = HiringLayout.Fit(nativeRect.width, nativeRect.height, tab.pivot.y);
-        if (!HiringLayout.Readable(layout.Scale, PixelsPerUnit(tab))) return false;
-        fittedScale = new Vector3(originalScale.x * layout.Fraction,
-            originalScale.y * layout.Fraction, originalScale.z);
-        // Sibling (not content) so the roster's masks, scroll and rebuilds do not
-        // consume the extra rows. The root already has ignoreLayout enabled.
-        root.SetParent(tab.parent, false);
-        root.sizeDelta = new Vector2(HiringLayout.Width, HiringLayout.Height);
-        root.localScale = new Vector3(originalScale.x * layout.Scale, originalScale.y * layout.Scale, 1);
-        dockOffset = new Vector3(nativeRect.center.x * originalScale.x, layout.CentreY * originalScale.y, 0);
-        Align(tab);
-        native = tab;
-        tab.localScale = fittedScale;
-        return true;
-    }
-
-    private void Align(RectTransform tab)
-    {
-        var position = tab.localPosition + tab.localRotation * dockOffset;
-        if (root.localRotation != tab.localRotation) root.localRotation = tab.localRotation;
-        if (root.localPosition != position) root.localPosition = position;
-    }
-
-    private bool HiringCurrent()
-    {
-        if (native is null) return retryDock == 0 || Environment.TickCount64 < retryDock;
-        if (!native || !native.gameObject.activeInHierarchy || native.parent != root.parent ||
-            native.rect != nativeRect || native.localScale != fittedScale) return false;
-        Align(native); // Parent layout groups can move the tab after our first frame.
-        return true;
-    }
-
-    private void RestoreHiring()
-    {
-        if (native && native!.localScale == fittedScale) native.localScale = originalScale;
-        native = null;
-    }
-
     public void Entrance(string title, Action click)
     {
         if ((Vacant(198, 44) ?? Vacant(122, 44)) is { } area)

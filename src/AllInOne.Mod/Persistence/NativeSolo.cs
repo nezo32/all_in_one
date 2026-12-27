@@ -93,15 +93,18 @@ internal sealed class NativeSolo
         {
             if (!Disconnected) return Revoke("transport-active");
             if (loadedBy == default) return State("await-load");
-            if (!SaveManager.HasInstance || SaveManager.Instance.Pointer != loadedBy)
-                return Revoke("manager-changed");
-            var game = SaveManager.Instance;
-            if (!game.IsSaveFileLoaded)
-                return generation == 0 ? State("await-native") : Revoke("unloaded");
-            var info = game.m_SlotInfo;
-            if (info == null || info.IsCorrupt || info.SlotIndex < 0 || (slot.HasValue && info.SlotIndex != slot))
-                return Revoke("selection-changed");
-            slot = info.SlotIndex;
+            var game = SaveManager.HasInstance ? SaveManager.Instance : null;
+            if (game != null && game.Pointer != loadedBy) return Revoke("manager-changed");
+            // A missing singleton or slot cannot mint authority. Keep a confirmed
+            // generation only while the transport, money and avatar still agree.
+            var info = game?.m_SlotInfo;
+            if (info != null && !info.IsCorrupt && info.SlotIndex >= 0)
+            {
+                if (slot.HasValue && info.SlotIndex != slot) return Revoke("selection-changed");
+                slot = info.SlotIndex;
+            }
+            else if (generation == 0) return State("await-native");
+            if (generation == 0 && game?.IsSaveFileLoaded != true) return State("await-native");
             if (!MoneyManager.HasInstance) return generation == 0 ? State("await-money") : Revoke("money-lost");
             if (!PlayerManager.HasInstance || !PlayerManager.Instance.LocalPlayer)
                 return generation == 0 ? State("await-player") : Revoke("player-lost");

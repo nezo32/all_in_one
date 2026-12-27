@@ -14,6 +14,16 @@ internal sealed class StaffStatus
     public string? Description(string? route) =>
         Failed || Latest is { Visible: false } ? Missing : route ?? Action;
 
+    // Scale in the plane of the label. A fixed world-space ceiling shrinks
+    // the activity to a few pixels at the far end of the visible range.
+    public const float LabelHeight = 76;
+    public static float LabelScale(float depth, float fov)
+    {
+        if (!(depth is >= 1.1f and < 7 && fov is > 0 and < 180)) return 0;
+        float height = 2 * depth * MathF.Tan(fov * MathF.PI / 360);
+        return height * .055f / LabelHeight;
+    }
+
     public static bool Printable(char c) => !char.IsControl(c) && !char.IsSurrogate(c) &&
         c != '<' && c != '>' && c != '\u2028' && c != '\u2029';
 

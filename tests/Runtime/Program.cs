@@ -29,6 +29,7 @@ try
     File.WriteAllText(file, "solo");
     Lifecycle(manager);
     Checkpoints.Run(manager, file);
+    Readiness.Run(manager);
     NativeSolo(manager);
 }
 finally { dir.Delete(true); }
@@ -97,6 +98,24 @@ static void NativeSolo(SaveManager game)
         "local command queued");
     runtime.Update();
     Check(bridge.Current?.DailyBudget == 568 && Trace.Events.Contains("buyer:568"), "local settings");
+    game.IsSaveFileLoaded = false;
+    runtime.Update();
+    Check(!bridge.ActiveHost && !bridge.HasFreshSnapshot && !plugin.CanPurchase(), "solo readiness gap");
+    game.IsSaveFileLoaded = true;
+    runtime.Update();
+    Check(bridge.ActiveHost && bridge.Current?.SessionId == first.SessionId && bridge.Current?.DailyBudget == 568,
+        "solo readiness resumes only the selected store");
+    SaveManager.HasInstance = false;
+    runtime.Update();
+    Check(!plugin.CanPurchase() && !bridge.ActiveHost && !bridge.HasFreshSnapshot, "solo singleton gap");
+    SaveManager.HasInstance = true;
+    game.m_SlotInfo.IsCorrupt = true;
+    runtime.Update();
+    Check(!plugin.CanPurchase() && !bridge.ActiveHost, "solo slot unavailable");
+    game.m_SlotInfo.IsCorrupt = false;
+    runtime.Update();
+    Check(bridge.ActiveHost && bridge.Current?.SessionId == first.SessionId && bridge.Current?.DailyBudget == 568,
+        "solo resumes original manager and intact slot");
     game.Save();
     var previous = bridge.Current!.Value;
     Check(bridge.Submit(new(previous.SessionId, previous.Version, Guid.NewGuid(), SessionAction.SetDailyBudget, 999)),
@@ -201,6 +220,10 @@ static void Lifecycle(SaveManager manager)
         "staff", "delivery:False", "panel" }) && bridge.Current == null, "exit");
     InRoom = true;
     runtime.Update();
+    Check(bridge.Current == null && !plugin.CanPurchase() && ShopPanel.Notice() != null,
+        "room flag cannot authorize a stale shop");
+    manager.OnSaveLoaded!.Invoke();
+    runtime.Update();
     Check(bridge.Current!.Value.SessionId != solo.SessionId && Trace.Events.Count(e => e == "ready:offline") == 1,
         "offline re-entry");
     Console.WriteLine("PASS menu, solo authority without network, delayed readiness, exit and re-entry");
@@ -215,6 +238,7 @@ static void Lifecycle(SaveManager manager)
     Check(bridge.Current == null && !Trace.Events.Contains("picker") && Trace.Events.Contains("delivery:False"),
         "no online authority without valid actors");
     LocalPlayer = MasterClient = new Player(1);
+    manager.OnSaveLoaded!.Invoke();
     Trace.Events.Clear();
     runtime.Update();
     Check(Trace.Events.SequenceEqual(new[] { "apply:3:4", "staff", "delivery:True", "racks",
@@ -309,6 +333,7 @@ static void Lifecycle(SaveManager manager)
     IsMasterClient = true;
     LocalPlayer = MasterClient = new Player(1);
     CurrentRoom = new Room(4);
+    manager.OnSaveLoaded!.Invoke();
     Trace.Events.Clear();
     Trace.FailReport = true;
     runtime.Update();

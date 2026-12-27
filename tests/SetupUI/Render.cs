@@ -131,13 +131,13 @@ namespace AllInOne.Setup
                 var path = controls.OfType<ComboBox>().Single();
                 var status = controls.OfType<TextBox>().Single();
                 var bar = controls.OfType<ProgressBar>().Single();
-                Require(controls.OfType<Label>().Any(c => c.Text == "All In One 1.0.0-rc.5"), "Candidate version");
+                Require(controls.OfType<Label>().Any(c => c.Text == "All In One 1.0.0-rc.6"), "Candidate version");
 
                 void CheckBackupWarning(bool beforeUpdate)
                 {
                     Require(status.Text.Contains(beforeUpdate ? "До обновления" : "Откат меняет только файлы мода") &&
                         status.Text.Contains("магазина и папки AllInOne из сохранений") &&
-                        status.Text.Contains(beforeUpdate ? "Всем игрокам нужна RC5" : "до RC5") &&
+                        status.Text.Contains(beforeUpdate ? "Всем игрокам нужна RC6" : "до RC6") &&
                         status.ScrollBars == ScrollBars.None, "Visible backup warning");
                 }
 
