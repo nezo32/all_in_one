@@ -12,7 +12,7 @@ internal sealed class LimitAdapter : IDisposable
     private readonly Action<string> report;
     private static LimitAdapter? active;
     private OrderLimits limits;
-    private bool missingStreetReported;
+    private bool missingStreetReported, bindingFaultReported;
     [ThreadStatic] private static int nonProductDepth;
 
     private LimitAdapter(LimitBindings game, OrderLimits limits, Action<string> report)
@@ -34,7 +34,9 @@ internal sealed class LimitAdapter : IDisposable
             adapter.Hook(game.Passive, nameof(BeforeCartCheck));
             adapter.Hook(game.Excess, nameof(BeforeCartCheck));
             adapter.Hook(game.Buy, nameof(BeforePurchase));
-            adapter.Hook(game.BuyNetwork, nameof(BeforeCartCheck));
+            adapter.Hook(game.BuyNetwork, nameof(BeforePurchase));
+            adapter.Hook(game.Request, nameof(BeforeNetworkPurchase));
+            adapter.Hook(game.Response, nameof(BeforeNetworkPurchase));
             adapter.Hook(game.Incoming, nameof(BeforeIncoming));
             adapter.Hook(game.Capacity, nameof(BeforeCapacity));
             active = adapter;
@@ -79,7 +81,9 @@ internal sealed class LimitAdapter : IDisposable
         restore = () =>
         {
             try { property.SetValue(instance, original); }
-            catch (Exception error) { Disable(error); }
+            // Both immediate rollback and Harmony's finalizer must preserve
+            // configured gates without masking an exception from the game.
+            catch (Exception error) { OnCheckFailure(error); }
         };
         try
         {
@@ -95,10 +99,20 @@ internal sealed class LimitAdapter : IDisposable
         }
     }
 
-    private void Disable(Exception error)
+    private bool OnCheckFailure(Exception error)
     {
-        active = null;
-        report($"Product box hooks disabled. {error.GetBaseException().Message}");
+        bool useStock = limits.OrderLimit == 0 && limits.ZoneLimit == 0;
+        if (useStock && active == this) active = null;
+        if (bindingFaultReported) return useStock;
+        bindingFaultReported = true;
+        try
+        {
+            report(useStock
+                ? $"Product box hooks disabled. {error.GetBaseException().GetType().Name}"
+                : $"Product box check failed. {error.GetBaseException().GetType().Name}");
+        }
+        catch (Exception) { /* A failing log listener must not escape the finalizer. */ }
+        return useStock;
     }
 
     private static bool BeforeAdd(object __instance, object __0, int __1, ref Action? __state)
@@ -121,9 +135,27 @@ internal sealed class LimitAdapter : IDisposable
     private static bool BeforePurchase(object __instance, ref Action? __state) =>
         active?.Cart(__instance, null, true, ref __state) ?? true;
 
+    // Validate the sender and the receiver independently. Do not depend on a
+    // prior UI check, or keep the temporary override while the request is in flight.
+    private static bool BeforeNetworkPurchase(object __instance, ref Action? __state)
+    {
+        var adapter = active;
+        if (adapter == null) return true;
+        try
+        {
+            var cart = adapter.game.NetworkCart.GetValue(__instance);
+            return cart != null && adapter.Cart(cart, null, true, ref __state);
+        }
+        catch (Exception error)
+        {
+            adapter.report($"Network purchase blocked. {error.GetBaseException().GetType().Name}");
+            return false;
+        }
+    }
+
     private bool Cart(object cart, object? addition, bool purchase, ref Action? restore)
     {
-        if (nonProductDepth != 0) return true;
+        if (!purchase && nonProductDepth != 0) return true;
         try
         {
             int products = (int)game.Products.Invoke(cart, null)!;
@@ -133,7 +165,7 @@ internal sealed class LimitAdapter : IDisposable
             if (addition != null)
             {
                 int incoming = (int)game.Quantity.GetValue(addition)!;
-                if (incoming < 0 || incoming > int.MaxValue - total ||
+                if (incoming <= 0 || incoming > int.MaxValue - total ||
                     !limits.AllowsOrder(products + incoming)) return false;
             }
             if (purchase && (!limits.AllowsOrder(products) || ZoneAllows(products) == false)) return false;
@@ -146,13 +178,20 @@ internal sealed class LimitAdapter : IDisposable
         }
         catch (Exception error)
         {
-            Disable(error);
-            return true;
+            if (purchase)
+            {
+                report($"Purchase blocked. {error.GetBaseException().GetType().Name}");
+                return false;
+            }
+            return OnCheckFailure(error);
         }
     }
 
+    // A non-product cart can still ask about zero incoming product boxes.
+    // Keep the native checks for that call. The out overload is a real
+    // capacity query and still checks F1b even without a quantity argument.
     private static bool BeforeIncoming(object __instance, int __0, ref Action? __state) =>
-        active?.CheckSpace(__instance, __0, ref __state) ?? true;
+        __0 == 0 || (active?.CheckSpace(__instance, __0, ref __state) ?? true);
 
     private static bool BeforeCapacity(object __instance, ref int __0, ref Action? __state)
     {
@@ -164,13 +203,21 @@ internal sealed class LimitAdapter : IDisposable
 
     private bool? ZoneAllows(int incoming)
     {
-        int? current = game.StreetCount();
+        int? current;
+        try { current = game.StreetCount(); }
+        catch (Exception error)
+        {
+            if (!missingStreetReported)
+                report($"StorageStreet read failed. {error.GetBaseException().GetType().Name}");
+            missingStreetReported = true;
+            return limits.ZoneLimit == 0 ? null : false;
+        }
         if (current == null)
         {
             if (!missingStreetReported)
-                report("StorageStreet unavailable. Using the game's product box limit until ready.");
+                report("StorageStreet unavailable. Orders with an active unloading limit must wait.");
             missingStreetReported = true;
-            return null;
+            return limits.ZoneLimit == 0 ? null : false;
         }
         missingStreetReported = false;
         return limits.AllowsZone(current.Value) && incoming <= int.MaxValue - current.Value;
@@ -191,8 +238,7 @@ internal sealed class LimitAdapter : IDisposable
         }
         catch (Exception error)
         {
-            Disable(error);
-            return true;
+            return OnCheckFailure(error);
         }
     }
 }

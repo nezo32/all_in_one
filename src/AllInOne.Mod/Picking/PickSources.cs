@@ -3,6 +3,7 @@ extern alias unity;
 using System;
 using System.Collections.Generic;
 using AllInOne.Core.Employees;
+using AllInOne.Mod.Network;
 using unity::UnityEngine;
 using Shelves = Il2CppSystem.Collections.Generic.List<DisplaySlot>;
 
@@ -34,9 +35,6 @@ internal sealed class PickSources
         for (int i = 0; i < slots.Count; ++i)
         {
             var slot = slots[i];
-            if (!slot || !slot.OwnRack || slot.OwnRack.IsPlacingMode || !slot.OwnRack.OwnNetworkRack ||
-                slot.OwnRack.OwnNetworkRack.IsNetworkOccupied || !slot.HasProduct || slot.Data.ProductID != id)
-                continue;
             int count = Available(slot, id);
             if (count <= 0) continue;
             warehouse += count;
@@ -47,6 +45,9 @@ internal sealed class PickSources
 
     private static int Available(RackSlot slot, int id)
     {
+        if (!slot || !slot.OwnRack || slot.OwnRack.IsPlacingMode || !slot.OwnRack.OwnNetworkRack ||
+            slot.OwnRack.OwnNetworkRack.IsNetworkOccupied || !slot.HasProduct || slot.Data.ProductID != id)
+            return 0;
         var boxes = slot.Boxes;
         for (int i = 0; i < boxes.Count; i++)
         {
@@ -64,6 +65,14 @@ internal sealed class PickSources
         int total = 0;
         for (int i = 0; i < boxes.Count; i++) total = checked(total + boxes[i].ProductCount);
         return total;
+    }
+
+    private static int CountProduct(OrderPaperBag bag, int id)
+    {
+        int count = 0;
+        foreach (var item in bag.CreateInstanceDataCopy())
+            if (item.ProductID == id) ++count;
+        return count;
     }
 
     public Vector3 Position(int id, PickerAction action) => action == PickerAction.TakeFromShelf
@@ -90,18 +99,33 @@ internal sealed class PickSources
             var slot = racks[id];
             int before = Available(slot, id);
             if (before <= 0) return false;
-            // Check the physical delta instead of inferring whether the native
-            // return value means "taken" or "still needed".
-            slot.WholesaleOrderRemoveProductFromBox(1);
-            slot.UpdateRackedBoxDatas();
-            int after = CountUnits(slot);
-            if (after != slot.Data.TotalProductCount) throw new InvalidOperationException("Rack state");
-            int delta = before - after;
-            if (delta == 0) return false;
-            if (delta != 1) throw new InvalidOperationException("Rack delta");
-            bag.AddProduct(id);
-            // Send an absolute update. A second removal RPC could subtract twice.
-            slot.OwnRack.OwnNetworkRack.RackDataUpdate_Broadcast();
+            int previous = initial == 0 ? 0 : CountProduct(bag, id);
+            bool taken = RackTransfer.TakeOne(before, () => CountUnits(slot), () => bag.AddProduct(id),
+                () => bag.ProductCount == initial + 1 && CountProduct(bag, id) == previous + 1,
+                () =>
+                {
+                    bag.RemoveProductById(id);
+                    if (bag.ProductCount != initial || (initial > 0 && CountProduct(bag, id) != previous))
+                        throw new InvalidOperationException("Bag rollback");
+                },
+                () =>
+                {
+                    if (PhotonAuthority.IsLocalMaster && Available(slot, id) == before)
+                        slot.WholesaleOrderRemoveProductFromBox(1);
+                },
+                () =>
+                {
+                    slot.UpdateRackedBoxDatas();
+                    if (CountUnits(slot) != slot.Data.TotalProductCount)
+                        throw new InvalidOperationException("Rack state");
+                    // An absolute update avoids a second removal on the client.
+                    if (!PhotonAuthority.IsOfflineRoom) slot.OwnRack.OwnNetworkRack.RackDataUpdate_Broadcast();
+                });
+            if (!taken)
+            {
+                if (bag.ProductCount != initial) throw new InvalidOperationException("Bag rollback");
+                return false;
+            }
         }
         if (bag.ProductCount != initial + 1) throw new InvalidOperationException("Bag delta");
         return true;

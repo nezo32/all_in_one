@@ -36,8 +36,11 @@ internal static class GameLoop
             {
                 bool destroy = driver.Shutdown != null;
                 driver.Tick = driver.Shutdown = null;
-                runtime.Dispose();
-                if (destroy && driver) unity::UnityEngine.Object.Destroy(driver);
+                try { runtime.Dispose(); }
+                finally
+                {
+                    if (destroy && driver) unity::UnityEngine.Object.Destroy(driver);
+                }
             };
         }
         catch

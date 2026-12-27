@@ -3,6 +3,7 @@ extern alias unity;
 using System;
 using AllInOne.Core.Employees;
 using AllInOne.Core.Session;
+using AllInOne.Mod.Network;
 using ExitGames.Client.Photon;
 using HarmonyLib;
 using Il2CppInterop.Runtime.InteropTypes.Arrays;
@@ -21,7 +22,10 @@ internal sealed class StaffController : IDisposable
     private readonly Action<string> log;
     private readonly StaffAvatar?[] avatars = new StaffAvatar?[2];
     private readonly Harmony payroll = new("sms.allinone.staff");
-    private readonly StaffFunds funds = new();
+    private ShopLedger ledger = new();
+    private StaffFunds funds;
+    private MoneyManager? shop;
+    private IntPtr? hostRoom;
     private SessionHost? authority;
     private SessionSnapshot? state;
     private LoadBalancingClient? client;
@@ -34,18 +38,52 @@ internal sealed class StaffController : IDisposable
     public StaffController(Action<string> log)
     {
         this.log = log;
+        funds = new StaffFunds(ledger);
         if (active != null) throw new InvalidOperationException("Staff already active.");
-        var target = AccessTools.Method(typeof(EmployeeManager), nameof(EmployeeManager.ChargeDailyWages));
-        if (target == null || payroll.Patch(target,
-                postfix: new HarmonyMethod(typeof(StaffController), nameof(OnPayroll))) == null)
-            throw new InvalidOperationException("Staff payroll hook unavailable.");
-        active = this;
+        try
+        {
+            var target = AccessTools.Method(typeof(EmployeeManager), nameof(EmployeeManager.ChargeDailyWages));
+            var transition = AccessTools.Method(typeof(MoneyManager), nameof(MoneyManager.MoneyTransition));
+            var request = AccessTools.Method(typeof(__Project__.Scripts.Multiplayer.NetworkMoneyManager),
+                nameof(__Project__.Scripts.Multiplayer.NetworkMoneyManager.OnMoneyTransition_MasterRequest));
+            if (target == null || transition == null || request == null ||
+                payroll.Patch(target, postfix: Hook(nameof(OnPayroll))) == null ||
+                payroll.Patch(transition, prefix: Hook(nameof(OnTransition))) == null ||
+                payroll.Patch(request, prefix: Hook(nameof(OnRequest))) == null)
+                throw new InvalidOperationException("Staff payroll or payment hook unavailable.");
+            active = this;
+        }
+        catch
+        {
+            payroll.UnpatchSelf();
+            throw;
+        }
     }
+
+    private static HarmonyMethod Hook(string method) => new(typeof(StaffController), method);
+
+    private static void OnTransition(float __0, MoneyManager.TransitionType __1) =>
+        StaffFunds.Observe(__0, __1 == MoneyManager.TransitionType.STAFF,
+            __1 == MoneyManager.TransitionType.SUPPLY_COSTS);
+
+    private static void OnRequest(float __0, MoneyManager.TransitionType __1) =>
+        StaffFunds.Observe(__0, __1 == MoneyManager.TransitionType.STAFF,
+            __1 == MoneyManager.TransitionType.SUPPLY_COSTS, request: true);
 
     public SessionHost CreateHost()
     {
         Reset();
-        var roster = Roster = new EmployeeRoster();
+        // Rejoining the same loaded shop must not reopen today's allowance or
+        // payroll. An ambiguous payment remains blocked until runtime restart.
+        var current = MoneyManager.HasInstance ? MoneyManager.Instance : null;
+        if (!ledger.Uncertain && (!shop || shop != current))
+        {
+            ledger = new ShopLedger();
+            funds = new StaffFunds(ledger);
+        }
+        shop = current;
+        hostRoom = PhotonNetwork.CurrentRoom?.Pointer;
+        var roster = Roster = new EmployeeRoster(ledger);
         return authority = new SessionHost(roster,
             (role, hire) => Roster == roster && ChangeEmployee(role, hire));
     }
@@ -99,19 +137,21 @@ internal sealed class StaffController : IDisposable
         avatars[(int)role] = null;
     }
 
-    private static bool IsAuthority() => PhotonNetwork.InRoom && PhotonNetwork.IsMasterClient &&
-        PhotonNetwork.LocalPlayer?.ActorNumber is > 0 &&
-        PhotonNetwork.LocalPlayer.ActorNumber == PhotonNetwork.MasterClient?.ActorNumber;
+    private bool IsAuthority() => authority != null && PhotonAuthority.IsLocalMaster &&
+        hostRoom == PhotonNetwork.CurrentRoom?.Pointer;
 
     private bool Debit(long cents)
     {
         if (!IsAuthority() || !MoneyManager.HasInstance || funds.Uncertain) return false;
         var money = MoneyManager.Instance;
-        if (!money || (!PhotonNetwork.OfflineMode && !money.NetworkMoneyManager) ||
+        if (!money || (!PhotonAuthority.IsOfflineRoom && !money.NetworkMoneyManager) ||
             !money.HasMoney((float)(cents / 100d))) return false;
+        shop = money;
+        var host = authority;
         try
         {
-            return funds.TryDebit(cents, () => money.Money,
+            return funds.TryDebit(cents, () => host == authority && IsAuthority() && MoneyManager.HasInstance &&
+                money == MoneyManager.Instance ? money.Money : float.NaN,
                 amount => money.MoneyTransition(-amount, MoneyManager.TransitionType.STAFF, true));
         }
         finally
@@ -122,7 +162,7 @@ internal sealed class StaffController : IDisposable
 
     private bool ChangeEmployee(EmployeeRole role, bool hire)
     {
-        if (authority == null || !IsAuthority()) return false;
+        if (!IsAuthority()) return false;
         if (!hire)
         {
             Remove(role);
@@ -146,7 +186,7 @@ internal sealed class StaffController : IDisposable
         if (controller?.authority == null) return;
         try
         {
-            if (!IsAuthority() || !EmployeeManager.HasInstance || EmployeeManager.Instance != __instance ||
+            if (!controller.IsAuthority() || !EmployeeManager.HasInstance || EmployeeManager.Instance != __instance ||
                 !DayCycleManager.HasInstance) return;
             int period = DayCycleManager.Instance.CurrentDay;
             if (period < 0) return;
@@ -181,20 +221,21 @@ internal sealed class StaffController : IDisposable
     public void Update(SessionHost? host, Action publish)
     {
         if (state == null || host != authority) return;
+        if (host != null && !shop && MoneyManager.HasInstance) shop = MoneyManager.Instance;
         if (publishPayroll)
         {
             publish();
             publishPayroll = false;
         }
         if (state is not SessionSnapshot snapshot) return;
-        if (host == null && client == null)
+        if (host == null && client == null && !PhotonAuthority.IsOfflineRoom)
         {
             client = PhotonNetwork.NetworkingClient;
             handler = new Action<EventData>(OnPose);
             client.add_EventReceived(handler);
         }
         long now = Environment.TickCount64;
-        bool send = host != null && now >= nextPose && !PhotonNetwork.OfflineMode && IsAuthority();
+        bool send = host != null && now >= nextPose && !PhotonAuthority.IsOfflineRoom && IsAuthority();
         foreach (var role in Roles)
         {
             if (!(role == EmployeeRole.Buyer ? snapshot.Roster.BuyerHired : snapshot.Roster.PickerHired)) continue;
@@ -246,6 +287,7 @@ internal sealed class StaffController : IDisposable
     {
         state = null;
         authority = null;
+        hostRoom = null;
         Roster = null;
         publishPayroll = false;
         sequence = nextPose = nextSpawn = 0;

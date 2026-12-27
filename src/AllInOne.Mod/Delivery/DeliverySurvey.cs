@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using AllInOne.Core.Logistics;
 
 namespace AllInOne.Mod.Delivery;
 
@@ -16,39 +15,39 @@ internal static class DeliverySurvey
     public static Landing[]? Plan(int count, int sideMm, int columns, int rows,
         Func<int, int, Landing?> inspect)
     {
-        if (count <= 0 || sideMm <= 0 || columns <= 0 || rows <= 0 ||
+        if (count <= 0 || sideMm <= 0 || sideMm > int.MaxValue / MaxCells - AisleMm ||
+            columns <= 0 || rows <= 0 ||
             count > MaxCells || (long)columns * rows < count) return null;
-        columns = Math.Min(columns, MaxCells);
-        rows = Math.Min(rows, MaxCells / columns);
-        if (count > columns * rows) return null;
 
-        // Survey outwards from the game's delivery marker. Each row includes
-        // its own clear strip so a restocker can stand next to every box.
-        int stride = checked(sideMm + AisleMm);
-        var grid = new DeliveryGrid(columns, 1, rows, sideMm, stride, 0);
-        var blocked = new List<Footprint>();
-        var landings = new Landing[columns * rows];
-        int found = 0;
-        for (int index = 0; index < landings.Length; ++index)
-        {
-            int x = index % columns, z = index / columns;
-            var point = inspect(Offset(x) * sideMm, Offset(z) * stride);
-            if (point == null)
-                blocked.Add(new Footprint(x * sideMm, z * stride, sideMm, stride));
-            else
-            {
-                landings[index] = point.Value;
-                if (++found == count) break;
-            }
-        }
-        if (found < count) return null;
-        var plan = grid.Plan(count, blocked);
-        if (plan == null) return null;
+        // Budget actual probes, not whole rows. A wide obstructed first row
+        // must not hide usable ground one step away from the marker.
+        int stride = sideMm + AisleMm;
         var result = new Landing[count];
-        int cursor = 0;
-        foreach (var cell in plan.Positions)
-            result[cursor++] = landings[cell.Z / stride * columns + cell.X / sideMm];
-        return result;
+        int found = 0, probes = 0;
+        foreach (var (x, z) in Outwards(columns, rows))
+        {
+            var point = inspect(Offset(x) * sideMm, Offset(z) * stride);
+            if (point != null)
+            {
+                result[found++] = point.Value;
+                if (found == count) return result;
+            }
+            if (++probes == MaxCells) break;
+        }
+        return null;
+    }
+
+    private static IEnumerable<(int X, int Z)> Outwards(int columns, int rows)
+    {
+        // Extend the rectangle by one column and one row at a time, visiting
+        // their shared corner only once. Offset alternates the expansion side.
+        for (int edge = 0; edge < Math.Max(columns, rows); ++edge)
+        {
+            if (edge < columns)
+                for (int z = 0; z < Math.Min(edge, rows); ++z) yield return (edge, z);
+            if (edge < rows)
+                for (int x = 0; x <= edge && x < columns; ++x) yield return (x, edge);
+        }
     }
 
     // 0, +1, -1, +2, -2, ...

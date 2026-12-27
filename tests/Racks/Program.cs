@@ -49,6 +49,20 @@ Check(host.Remove(next) && !host.Remove(next), "unplaced rack removal");
 Check(guest.Restore(host.Capture()) && !guest.All.Any(), "empty state replaces both");
 Console.WriteLine("PASS host, client, simultaneous edits, reconnect, unplacement and replay");
 
+var promoted = new RackPairs();
+Check(promoted.Restore(old), "successor receives first confirmed join");
+var delayed = promoted.Edit(next, true);
+promoted.ChangeMaster(true);
+Check(promoted.Contains(first) && !promoted.Apply(delayed, _ => true), "inherit pairs, reject pre-migration edit");
+guest.ChangeMaster(false);
+Check(guest.Restore(promoted.Capture()) && guest.Contains(first), "old revision does not block migrated host");
+Check(promoted.Apply(guest.Edit(first, false), _ => false) && guest.Restore(promoted.Capture()) &&
+    !guest.All.Any(), "split under migrated host");
+var emptyHost = new RackPairs();
+emptyHost.ChangeMaster(true);
+Check(emptyHost.Revision > 0, "promoted empty host publishes an initial state");
+Console.WriteLine("PASS master migration, prior revisions and empty successor");
+
 var snapshot = reconnect.Capture();
 Check(reconnect.Restore(snapshot), "identical periodic snapshot");
 Check(!reconnect.Restore(snapshot.AsSpan(0, snapshot.Length - 8)), "same revision but missing pair");

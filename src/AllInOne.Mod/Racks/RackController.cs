@@ -3,6 +3,7 @@ extern alias unity;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using AllInOne.Mod.Network;
 using ExitGames.Client.Photon;
 using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using Photon.Pun;
@@ -26,7 +27,7 @@ internal sealed class RackController : IDisposable
     private Room? room;
     private int master;
     private long nextScan, nextSync;
-    private bool disposed, failed;
+    private bool disposed, failed, offline;
     public int Count => frames.Count;
 
     public RackController(Action<string> log) => this.log = log;
@@ -37,20 +38,34 @@ internal sealed class RackController : IDisposable
         try
         {
             var current = PhotonNetwork.InRoom ? PhotonNetwork.CurrentRoom : null;
-            var source = PhotonNetwork.NetworkingClient;
-            int host = current == null ? 0 : PhotonNetwork.MasterClient?.ActorNumber ?? 0;
-            if (current?.Pointer != room?.Pointer || host != master ||
+            bool local = PhotonAuthority.IsOfflineRoom;
+            var source = local ? null : PhotonNetwork.NetworkingClient;
+            int host = local ? PhotonAuthority.OfflineActor :
+                current == null ? 0 : PhotonNetwork.MasterClient?.ActorNumber ?? 0;
+            if (current?.Pointer != room?.Pointer || local != offline ||
                 (room != null && source?.Pointer != client?.Pointer))
             {
                 Leave();
-                if (current == null || source == null || host <= 0) return;
+                if (current == null || (!local && source == null) || host <= 0) return;
                 room = current;
                 client = source;
                 master = host;
-                handler = new Action<EventData>(OnEvent);
-                client.add_EventReceived(handler);
+                offline = local;
+                if (client != null)
+                {
+                    handler = new Action<EventData>(OnEvent);
+                    client.add_EventReceived(handler);
+                }
             }
-            if (room == null || failed) return;
+            if (room == null || failed || host <= 0) return;
+            if (!local && (PhotonNetwork.LocalPlayer?.ActorNumber is not > 0 ||
+                (PhotonNetwork.LocalPlayer.ActorNumber == host) != PhotonAuthority.IsLocalMaster)) return;
+            if (master != host)
+            {
+                master = host;
+                pairs.ChangeMaster(PhotonAuthority.IsLocalMaster);
+                nextScan = nextSync = 0;
+            }
 
             long now = Environment.TickCount64;
             var keyboard = Keyboard.current;
@@ -63,7 +78,7 @@ internal sealed class RackController : IDisposable
                 nextScan = now + 300;
                 Reconcile();
             }
-            if (PhotonNetwork.IsMasterClient && now >= nextSync && pairs.Revision != 0)
+            if (!offline && PhotonAuthority.IsLocalMaster && now >= nextSync && pairs.Revision != 0)
             {
                 // Also heals a late join before the corresponding PhotonViews have loaded.
                 nextSync = now + 4000;
@@ -106,7 +121,7 @@ internal sealed class RackController : IDisposable
             if (!pair.Valid) return;
         }
         var request = pairs.Edit(pair, join);
-        if (PhotonNetwork.IsMasterClient) Apply(request);
+        if (PhotonAuthority.IsLocalMaster) Apply(request);
         else Send(request, ReceiverGroup.MasterClient);
     }
 
@@ -126,7 +141,7 @@ internal sealed class RackController : IDisposable
             {
                 RemoveFrame(pair);
                 // A client may still be materializing both native sections on reconnect.
-                if (PhotonNetwork.IsMasterClient && pairs.Remove(pair)) nextSync = 0;
+                if (PhotonAuthority.IsLocalMaster && pairs.Remove(pair)) nextSync = 0;
                 continue;
             }
             if (frames.TryGetValue(pair, out var frame) && frame.Matches(left, right)) continue;
@@ -142,7 +157,7 @@ internal sealed class RackController : IDisposable
 
     private void Send(byte[] message, ReceiverGroup receivers)
     {
-        if (PhotonNetwork.OfflineMode) return;
+        if (offline || PhotonNetwork.OfflineMode) return;
         var payload = new Il2CppStructArray<byte>(message);
         if (!PhotonNetwork.RaiseEvent(EventCode, payload.Cast<Il2CppSystem.Object>(),
                 new RaiseEventOptions { Receivers = receivers }, SendOptions.SendReliable))
@@ -151,16 +166,18 @@ internal sealed class RackController : IDisposable
 
     private void OnEvent(EventData ev)
     {
-        if (disposed || failed || ev.Code != EventCode || room == null) return;
+        if (disposed || failed || offline || ev.Code != EventCode || room == null) return;
         try
         {
-            if (room.Pointer != PhotonNetwork.CurrentRoom?.Pointer ||
+            if (!PhotonNetwork.InRoom || PhotonNetwork.OfflineMode ||
+                room.Pointer != PhotonNetwork.CurrentRoom?.Pointer ||
+                client?.Pointer != PhotonNetwork.NetworkingClient?.Pointer ||
                 master != PhotonNetwork.MasterClient?.ActorNumber ||
                 room.GetPlayer(ev.Sender, false) is not { IsInactive: false } member ||
                 member.ActorNumber != ev.Sender) return;
             var data = ev.CustomData?.TryCast<Il2CppStructArray<byte>>();
             if (data is not { Length: >= 9 and <= RackPairs.MaxLength }) return;
-            if (PhotonNetwork.IsMasterClient) Apply(data.AsSpan());
+            if (PhotonAuthority.IsLocalMaster) Apply(data.AsSpan());
             else if (ev.Sender == master && pairs.Restore(data.AsSpan())) nextScan = 0;
         }
         catch (Exception error)
@@ -183,7 +200,7 @@ internal sealed class RackController : IDisposable
         room = null;
         master = 0;
         nextScan = nextSync = 0;
-        failed = false;
+        failed = offline = false;
         pairs = new RackPairs();
         ClearFrames();
     }

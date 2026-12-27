@@ -8,7 +8,6 @@ using AllInOne.Mod.Picking;
 using AllInOne.Mod.Racks;
 using AllInOne.Mod.Staff;
 using AllInOne.Mod.UI;
-using Photon.Pun;
 
 namespace AllInOne.Mod.Runtime;
 
@@ -25,7 +24,7 @@ internal sealed class GameRuntime : IDisposable
     private EmployeeRoster? roster;
     private BuyingController? buying;
     private PickingController? picking;
-    private bool stopped;
+    private bool stopped, readyReported;
 
     public GameRuntime(Plugin plugin, Action<string> log)
     {
@@ -57,9 +56,26 @@ internal sealed class GameRuntime : IDisposable
     }
 
     // Native delivery callbacks can occur between bridge updates.
-    private bool IsHost() => !stopped && bridge.IsHost && PhotonNetwork.InRoom &&
-        PhotonNetwork.IsMasterClient && PhotonNetwork.LocalPlayer?.ActorNumber is > 0 &&
-        PhotonNetwork.LocalPlayer.ActorNumber == PhotonNetwork.MasterClient?.ActorNumber;
+    private bool IsHost() => !stopped && bridge.IsHost && PhotonAuthority.IsLocalMaster;
+
+    private void ReportReady()
+    {
+        if (readyReported) return;
+        try
+        {
+            // A room can exist before the shop scene and local avatar are available.
+            if (!MoneyManager.HasInstance || !PlayerManager.HasInstance || !PlayerManager.Instance.LocalPlayer)
+                return;
+            readyReported = true;
+            plugin.ReportReady(PhotonAuthority.IsOfflineRoom ? "offline" : bridge.IsHost ? "host" : "client");
+        }
+        catch (Exception error)
+        {
+            // A failed diagnostic must never interrupt gameplay or repeat every frame.
+            readyReported = true;
+            log($"Shop readiness check unavailable ({error.GetType().Name}).");
+        }
+    }
 
     private void Apply(SessionSnapshot snapshot)
     {
@@ -78,7 +94,9 @@ internal sealed class GameRuntime : IDisposable
             delivery.Update();
             racks.Update();
             panel.Update();
-            if (!IsHost() || bridge.Current is not SessionSnapshot snapshot || staff.Roster == null) return;
+            if (bridge.Current is not SessionSnapshot snapshot) return;
+            ReportReady();
+            if (!IsHost() || staff.Roster == null) return;
             if (roster != staff.Roster)
             {
                 ReleaseWorkers();
@@ -110,9 +128,10 @@ internal sealed class GameRuntime : IDisposable
 
     private void Reset()
     {
+        readyReported = false;
         ReleaseWorkers();
-        plugin.RestoreLocalLimits();
-        staff.Reset();
+        try { plugin.RestoreLocalLimits(); }
+        finally { staff.Reset(); }
     }
 
     private void Release(IDisposable? resource)

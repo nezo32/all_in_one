@@ -81,9 +81,12 @@ static void Conflicts()
     var current = host.Snapshot();
     Check(current.UnloadingLimit == int.MaxValue);
     Check(host.Apply(2, Command(initial, SetOrderLimit, 99)) == Conflict);
+    var future = new SessionCommand(current.SessionId, current.Version + 1, Guid.NewGuid(), SetOrderLimit, 42);
+    Check(host.Apply(2, future) == Conflict);
     Check(host.Apply(1, Command(current, SetOrderLimit, 99, command.CommandId)) == Duplicate);
     Check(host.Snapshot().Equals(current));
     Check(host.Apply(2, Command(current, SetOrderLimit, 99, command.CommandId)) == Applied);
+    Check(host.Apply(2, future) == Duplicate);
     Check(host.Snapshot().OrderLimit == 99);
 }
 
@@ -167,7 +170,9 @@ static void Reconnect()
     var replica = new SessionReplica();
     Check(!replica.TryAccept(2, 1, latest) && !replica.TryAccept(0, 0, latest));
     Check(!replica.TryAccept(1, 1, default) && replica.Current == null);
-    Check(replica.TryAccept(1, 1, old) && replica.TryAccept(1, 1, latest));
+    Check(replica.TryAccept(1, 1, old));
+    Check(!replica.TryAccept(2, 2, latest) && replica.Current.Equals(old));
+    Check(replica.TryAccept(1, 1, latest));
     Check(!replica.TryAccept(1, 1, old) && !replica.TryAccept(1, 1, latest));
     var other = Create();
     for (int i = 0; i <= latest.Version; i++) Send(other, 1, SetOrderLimit, i);

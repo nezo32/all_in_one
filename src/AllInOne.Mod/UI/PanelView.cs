@@ -23,14 +23,16 @@ internal sealed class PanelView : IDisposable
     public static readonly Color Navy = new(.11f, .22f, .34f);
 
     private readonly TMP_FontAsset? font;
+    private readonly Func<bool> tryActivate;
     private readonly List<(Selectable Control, Outline Border, Action? Click)> controls = new();
     private readonly List<UnityAction> listeners = new();
     private readonly RectTransform root;
     private RectTransform parent;
     private RectTransform? content;
+    private ScrollRect? scroll;
+    private float? draft;
     private float viewportHeight;
     private int selected = -1;
-    private int lastClick = -1;
     private bool disposed;
 
     public float Width { get; }
@@ -38,9 +40,10 @@ internal sealed class PanelView : IDisposable
     public TMP_InputField? Field { get; private set; }
     public bool Alive => root && root.gameObject.activeInHierarchy;
 
-    public PanelView(RectTransform host, TMP_FontAsset? font, bool open)
+    public PanelView(RectTransform host, TMP_FontAsset? font, bool open, Func<bool> tryActivate)
     {
         this.font = font;
+        this.tryActivate = tryActivate;
         var rect = host.rect;
         // Fit the computer's actual viewport, independent of the desktop resolution.
         float scale = Math.Min(rect.width / 1000, rect.height / 600);
@@ -95,7 +98,7 @@ internal sealed class PanelView : IDisposable
     {
         var viewport = Box(0, y, Width, h, Paper);
         viewport.gameObject.AddComponent<RectMask2D>();
-        var scroll = viewport.gameObject.AddComponent<ScrollRect>();
+        scroll = viewport.gameObject.AddComponent<ScrollRect>();
         viewportHeight = h;
         content = Node(viewport.rectTransform, "Rows", 0, 0, Width, Math.Max(h, extent));
         scroll.horizontal = false;
@@ -108,11 +111,12 @@ internal sealed class PanelView : IDisposable
     }
 
     public void EndList() => parent = root;
+    public void RevealDraft(float y) => draft = y;
 
-    private void Track(Selectable control, Action? click)
+    private void Track(Selectable control, Action? click, bool darkBackground = false)
     {
         var outline = control.gameObject.AddComponent<Outline>();
-        outline.effectColor = new Color(1, .68f, .12f);
+        outline.effectColor = darkBackground ? Color.white : Ink;
         outline.effectDistance = new Vector2(4, -4);
         outline.enabled = false;
         control.navigation = new Navigation { mode = Navigation.Mode.None };
@@ -131,7 +135,7 @@ internal sealed class PanelView : IDisposable
         var label = Label(text, 8, 2, w - 16, h - 4, 21, true, Color.white, TextAlignmentOptions.Center);
         parent = previous;
         int index = controls.Count;
-        Track(button, click);
+        Track(button, click, parent == root && y < 98);
         UnityAction handler = new Action(() => Invoke(index));
         listeners.Add(handler);
         button.onClick.AddListener(handler);
@@ -162,9 +166,9 @@ internal sealed class PanelView : IDisposable
 
     private void Invoke(int index)
     {
-        if (disposed || lastClick == Time.frameCount || !Alive || !controls[index].Control.interactable) return;
-        lastClick = Time.frameCount;
-        controls[index].Click?.Invoke();
+        if (disposed || !Alive || !controls[index].Control.interactable ||
+            controls[index].Click is not { } click || !tryActivate()) return;
+        click();
     }
 
     public void Focus(Selectable? target)
@@ -189,11 +193,10 @@ internal sealed class PanelView : IDisposable
         item.Border.enabled = true;
         if (!content || item.Control.transform.parent != content) return;
         var row = item.Control.GetComponent<RectTransform>();
-        float top = -row.anchoredPosition.y - 12;
-        float bottom = top + row.rect.height + 24;
         var pos = content!.anchoredPosition;
-        pos.y = Math.Clamp(pos.y, bottom - viewportHeight, top);
-        pos.y = Math.Clamp(pos.y, 0, Math.Max(0, content.rect.height - viewportHeight));
+        pos.y = PanelLayout.Scroll(pos.y, viewportHeight, content.rect.height,
+            -row.anchoredPosition.y, row.rect.height, draft);
+        scroll!.StopMovement();
         content.anchoredPosition = pos;
     }
 

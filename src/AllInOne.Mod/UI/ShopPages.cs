@@ -56,8 +56,8 @@ internal sealed partial class ShopPanel
         Selectable? focus = null;
         if (bridge.Current is { } state)
         {
-            if (editor.Confirming is { } role && editor.Offer is { } offer)
-                focus = Confirmation(ui, state, role, offer);
+            if (editor.Confirming is { } role)
+                focus = Confirmation(ui, state, role, editor.Offer);
             else if (staff) focus = Employees(ui, state);
             else focus = Settings(ui, state);
         }
@@ -66,8 +66,12 @@ internal sealed partial class ShopPanel
         ui.Box(0, h - 70, w, 70, Color.white);
         ui.Label(status.Length != 0 ? status : "Tab · выбор     Enter · действие     Esc · назад",
             28, h - 65, w - 244, 60, 20, false, status.Length != 0 ? Ink : Muted);
-        var refresh = ui.ActionButton("Обновить", w - 192, h - 58, 164, 46, bridge.Refresh,
-            !bridge.Pending.HasValue && selecting, Navy);
+        var refresh = ui.ActionButton("Обновить", w - 192, h - 58, 164, 46, () =>
+        {
+            if (ui.Field != null) editor.Text = ui.Field.text;
+            editor.Refresh();
+            dirty = true;
+        }, editor.CanRefresh, Navy);
         ui.Focus(focus ?? (refresh.Button.interactable ? refresh.Button : close.Button));
     }
 
@@ -95,14 +99,14 @@ internal sealed partial class ShopPanel
                 hired ? Primary : Muted, TextAlignmentOptions.Center);
             var row = ui.ActionButton(hired ? "Уволить" : "Нанять", w - 237, y + 99, 194, 58,
                 () => { focusRow = (int)role; editor.Confirm(role); dirty = true; },
-                !editor.Busy && quote.HasValue, hired ? Danger : Primary);
+                !editor.Busy && (hired || quote.HasValue), hired ? Danger : Primary);
             if (row.Button.interactable && (focus == null || focusRow == i)) focus = row.Button;
         }
         ui.EndList();
         return focus;
     }
 
-    private Selectable Confirmation(PanelView ui, SessionSnapshot state, EmployeeRole role, Quote offer)
+    private Selectable Confirmation(PanelView ui, SessionSnapshot state, EmployeeRole role, Quote? offer)
     {
         bool fire = ShopEditor.Hired(state, role);
         float w = ui.Width;
@@ -110,8 +114,9 @@ internal sealed partial class ShopPanel
         ui.Box(20, 18, w - 40, 396, Color.white);
         ui.Label((fire ? "Увольнение" : "Наём") + " · " + Name(role), 48, 34, w - 96, 63,
             30, true, fire ? Danger : Ink);
-        ui.Label(fire ? "Сотрудник перестанет получать задания и зарплату."
-            : $"Разовый платёж   ${ShopEditor.Money(offer.Cost)}      Зарплата   ${ShopEditor.Money(offer.Wage)} в день",
+        ui.Label(offer is { } price
+            ? $"Разовый платёж   ${ShopEditor.Money(price.Cost)}      Зарплата   ${ShopEditor.Money(price.Wage)} в день"
+            : "Сотрудник перестанет получать задания и зарплату.",
             48, 110, w - 96, 57, 23, true);
         if (!fire && role == EmployeeRole.Buyer)
         {
@@ -144,7 +149,7 @@ internal sealed partial class ShopPanel
             }
             bool expanded = editing && field == editor.Editing;
             string current = Display(field, ShopEditor.Value(state, field));
-            ui.Box(20, y, w - 40, expanded ? 276 : 66, Color.white);
+            ui.Box(20, y, w - 40, expanded ? PanelLayout.ExpandedHeight : 66, Color.white);
             ui.Label(title, 38, y + 4, w - 548, 58, 22, true);
             ui.Label(current, w - 512, y + 4, 285, 58, 23, false, Ink, TextAlignmentOptions.Right);
             var row = ui.ActionButton("Изменить", w - 207, y + 9, 166, 48,
@@ -153,8 +158,8 @@ internal sealed partial class ShopPanel
             if (!editing && focusRow == i && row.Button.interactable) focus = row.Button;
             if (expanded)
             {
-                focus = Draft(ui, state, field, hint, current, y + 68);
-                y += 210;
+                focus = Draft(ui, state, field, hint, current, y + PanelLayout.DraftInset);
+                y += PanelLayout.ExpandedHeight - 66;
             }
             y += 74;
         }
@@ -168,6 +173,7 @@ internal sealed partial class ShopPanel
         string hint, string current, float y)
     {
         var w = ui.Width;
+        ui.RevealDraft(y);
         ui.Label(hint, 38, y, w - 76, 44, 20, false, Muted);
         Selectable? toggle = null;
         if (editor.IsLimit)

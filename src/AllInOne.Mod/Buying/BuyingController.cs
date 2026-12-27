@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using AllInOne.Core.Employees;
 using AllInOne.Core.Session;
+using AllInOne.Mod.Network;
 using Photon.Pun;
 using unity::UnityEngine;
 using Items = Il2CppSystem.Collections.Generic.List<ItemQuantity>;
@@ -18,6 +19,7 @@ internal sealed class BuyingController : IDisposable
     private readonly Action<EmployeeRole, bool> work;
     private readonly Action<EmployeeRole> stop;
     private readonly Action<string> log;
+    private readonly IntPtr? room = PhotonNetwork.CurrentRoom?.Pointer;
     private enum Stage { Idle, Inspect, Order }
     private Stage stage;
     private Vector3 rack;
@@ -34,9 +36,7 @@ internal sealed class BuyingController : IDisposable
         this.log = log;
     }
 
-    private static bool Host => PhotonNetwork.InRoom && PhotonNetwork.IsMasterClient &&
-        PhotonNetwork.LocalPlayer?.ActorNumber is > 0 &&
-        PhotonNetwork.LocalPlayer.ActorNumber == PhotonNetwork.MasterClient?.ActorNumber;
+    private bool Host => PhotonAuthority.IsLocalMaster && room == PhotonNetwork.CurrentRoom?.Pointer;
 
     public void Update(SessionSnapshot snapshot)
     {
@@ -113,7 +113,10 @@ internal sealed class BuyingController : IDisposable
             !ProductLicenseManager.HasInstance || !MoneyManager.HasInstance || !NetworkLimiter.HasInstance ||
             !DeliveryManager.HasInstance || !NetworkObjectGenerator.HasInstance) return;
         var money = MoneyManager.Instance;
-        if (!PhotonNetwork.OfflineMode && !money.NetworkMoneyManager) return;
+        if (!PhotonAuthority.IsOfflineRoom && !money.NetworkMoneyManager) return;
+        int day = DayCycleManager.Instance.CurrentDay;
+        bool SameShop() => !disposed && Host && DayCycleManager.HasInstance && DayCycleManager.Instance.CurrentDay == day &&
+            MoneyManager.HasInstance && money == MoneyManager.Instance;
         float balance = money.Money;
         if (Procurement.Cents(balance) <= state.MinimumBalance) return;
         var fees = new List<ShippingRate>();
@@ -151,7 +154,7 @@ internal sealed class BuyingController : IDisposable
                 stage = Stage.Inspect;
                 return false;
             }
-            if (!Host || !money.HasMoney((float)(order.Cost / 100d)) ||
+            if (!SameShop() || !money.HasMoney((float)(order.Cost / 100d)) ||
                 !NetworkLimiter.Instance.IsEnoughSpaceToAddBox_ProductBoxBox(order.Boxes)) return false;
 
             // Purchase/Request/Broadcast operate on the player's shared cart.
@@ -168,16 +171,16 @@ internal sealed class BuyingController : IDisposable
                 if (item.FirstItemID != line.ProductId || item.FirstItemCount != line.Boxes) return false;
                 data.ProductInCarts.Add(item);
             }
-            return purchases.Settle(order, state.MinimumBalance, balance, () => money.Money,
+            return purchases.Settle(order, state.MinimumBalance, balance, () => SameShop() ? money.Money : float.NaN,
                 () =>
                 {
                     DeliveryManager.Instance.Delivery(data);
-                    return Host && ReadBoxes(null, out _).Received(boxes, order);
+                    return SameShop() && ReadBoxes(null, out _).Received(boxes, order);
                 },
                 amount => money.MoneyTransition(-amount, MoneyManager.TransitionType.SUPPLY_COSTS, true));
         }
 
-        if (purchases.TryOrder(state, DayCycleManager.Instance.CurrentDay, Procurement.Cents(balance),
+        if (purchases.TryOrder(state, day, Procurement.Cents(balance),
                 street, products, fees, Submit))
             log("Buyer confirmed delivery and payment.");
     }

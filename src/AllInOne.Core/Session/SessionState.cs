@@ -70,13 +70,16 @@ public readonly struct SessionSnapshot
 /// <summary>One replica per room and authority. Discard on room change or master migration.</summary>
 public sealed class SessionReplica
 {
+    private int authority;
     public SessionSnapshot? Current { get; private set; }
 
     public bool TryAccept(int sender, int master, SessionSnapshot snapshot)
     {
         if (sender <= 0 || sender != master || !snapshot.IsValid) return false;
         if (Current is SessionSnapshot current &&
-            (snapshot.SessionId != current.SessionId || snapshot.Version <= current.Version)) return false;
+            (sender != authority || snapshot.SessionId != current.SessionId || snapshot.Version <= current.Version))
+            return false;
+        authority = sender;
         Current = snapshot;
         return true;
     }

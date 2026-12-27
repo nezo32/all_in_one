@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using AllInOne.Core.Employees;
 using AllInOne.Core.Session;
+using AllInOne.Mod.Network;
 using Photon.Pun;
 using SupermarketSimulator.Courier;
 using unity::UnityEngine;
@@ -36,9 +37,7 @@ internal sealed class PickingController : IDisposable
         this.log = log;
     }
 
-    private static bool Host => PhotonNetwork.InRoom && PhotonNetwork.IsMasterClient &&
-        PhotonNetwork.LocalPlayer?.ActorNumber is > 0 &&
-        PhotonNetwork.LocalPlayer.ActorNumber == PhotonNetwork.MasterClient?.ActorNumber;
+    private static bool Host => PhotonAuthority.IsLocalMaster;
 
     public void Update(SessionSnapshot snapshot)
     {
@@ -92,7 +91,8 @@ internal sealed class PickingController : IDisposable
         foreach (var pair in jobs)
         {
             var current = manager.GetOrder(pair.Key);
-            if (current != null && current.Pointer == pair.Value.Order.Pointer && !current.IsExpired) continue;
+            if (current != null && current.Pointer == pair.Value.Order.Pointer && !current.IsExpired &&
+                pair.Value.Ticket == new PickTicket(current.ID, current.OrderDay, current.OrderTime)) continue;
             if (!pair.Value.Retired) Retire(pair.Value);
             jobs.Remove(pair.Key);
         }
@@ -101,22 +101,23 @@ internal sealed class PickingController : IDisposable
         for (int i = 0; i < orders.Count; ++i)
         {
             var order = orders[i];
-            if (order == null || order.IsExpired || order.OrderItems == null) continue;
+            if (order == null || order.IsExpired) continue;
+            var items = order.OrderItems == null ? null : ReadItems(order, interaction.m_MaxBagItemCount);
             if (!jobs.TryGetValue(order.ID, out var job))
             {
-                var items = ReadItems(order, interaction.m_MaxBagItemCount);
-                if (items == null || order.IsAttachedToBag) continue;
+                if (items == null || order.IsAttachedToBag ||
+                    new PickTicket(order.ID, order.OrderDay, order.OrderTime).Touched(roster.Ledger)) continue;
                 job = new PickerBag(roster, worker, order, items);
                 jobs.Add(order.ID, job);
             }
-            if (job.Retired || job.RetryAfter > now) continue;
-            if (!job.Available())
+            if (job.Retired || job.Order.Pointer != order.Pointer) continue;
+            if (items == null || !job.Progress.Matches(items))
             {
-                if (job.Progress.Count > 0) Retire(job);
-                else job.ReleaseReservation();
+                Retire(job);
+                if (job.Progress.Count == 0) jobs.Remove(order.ID);
                 continue;
             }
-            if (Advance(job, interaction, now)) return;
+            if (job.RetryAfter <= now && Advance(job, interaction, now)) return;
         }
         stop(Role);
     }
@@ -167,6 +168,16 @@ internal sealed class PickingController : IDisposable
 
         try
         {
+            if (!job.Available())
+            {
+                if (job.Progress.Count > 0) Retire(job);
+                else
+                {
+                    job.ReleaseReservation();
+                    job.RetryAfter = now + 3000;
+                }
+                return false;
+            }
             bool advanced = job.Progress.Advance(sources.Observe, Perform);
             if (advanced)
             {
@@ -175,7 +186,11 @@ internal sealed class PickingController : IDisposable
                 work(Role, !done);
                 return true;
             }
-            if (!occupied && job.Progress.Count == 0) job.ReleaseReservation();
+            if (!occupied)
+            {
+                if (job.Progress.Count == 0) job.ReleaseReservation();
+                if (job.Progress.Order.Status != OnlineOrderStatus.Waiting) job.RetryAfter = now + 3000;
+            }
             return occupied;
         }
         catch (Exception error)

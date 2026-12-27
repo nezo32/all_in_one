@@ -1,0 +1,236 @@
+#Requires -Version 7.3
+[CmdletBinding(DefaultParameterSetName = 'Update')]
+param(
+    [Parameter(Mandatory)] [string] $GamePath,
+    [Parameter(ParameterSetName = 'Update')] [string] $PackagePath = [IO.Path]::GetDirectoryName($PSScriptRoot),
+    [Parameter(ParameterSetName = 'Update')] [string] $BackupRoot = "$env:LOCALAPPDATA\AllInOne\Updates",
+    [Parameter(ParameterSetName = 'Verify', Mandatory)] [string] $Verify,
+    [Parameter(ParameterSetName = 'Rollback', Mandatory)] [string] $Rollback,
+    [Parameter(ParameterSetName = 'Verify', Mandatory)]
+    [Parameter(ParameterSetName = 'Rollback', Mandatory)]
+    [ValidatePattern('^[a-fA-F0-9]{64}$')] [string] $ManifestHash
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+if (!$IsWindows -or ![Environment]::Is64BitProcess) { throw 'Requires Windows x64 PowerShell.' }
+$mode = $PSCmdlet.ParameterSetName
+$processName = 'Supermarket Simulator'
+$relative = 'BepInEx/plugins/AllInOne'
+$plugins = 'AllInOne.Mod.dll', 'AllInOne.Core.dll'
+# Steam 27571183 and the loader from the pinned be.794 archive in install.ps1.
+$pinned = @{
+    'GameAssembly.dll' = '10C762A3A9565D84698629CB00B172D285DF85A3FC1418285F50725525A7CB52'
+    'Supermarket Simulator_Data/il2cpp_data/Metadata/global-metadata.dat' = 'D021CCC7B5F0DE451C8C833DAA6448AA8B0877D2051ABACD8F2E87503161AEF6'
+    'winhttp.dll' = '0F39399EBA05DEA9419781187AE2A6B0555AFCDF1859F1319B6213BE7729013B'
+    'BepInEx/core/BepInEx.Core.dll' = '8C3FF9591881426EB4A271CDD1969EEC5B7E3F29F164EE070FBDDAED18A465AF'
+    'BepInEx/core/BepInEx.Unity.IL2CPP.dll' = 'E46B8D51D34F09317897AD0797302055E193C5FDAD7DD2CAC8710C41C28A76B7'
+}
+
+function Assert-GameStopped {
+    if ([Diagnostics.Process]::GetProcessesByName($processName).Count) {
+        throw 'Game is running. Close it before changing files.'
+    }
+}
+
+function Get-LocalPath([string] $Path) {
+    if ($Path -notmatch '^[a-z]:[\\/]' -or $Path.Substring(2) -match '[:~]|[. ](?:[\\/]|$)') {
+        throw "Use an absolute local path without aliases: $Path"
+    }
+    $full = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($Path))
+    for ($item = $full; $item; $item = [IO.Path]::GetDirectoryName($item)) {
+        if ([IO.Path]::Exists($item) -and
+            ([IO.File]::GetAttributes($item) -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Refusing link or junction: $item"
+        }
+    }
+    return $full
+}
+
+function Get-ExternalPath([string] $Path) {
+    $full = Get-LocalPath $Path
+    if ($full -eq $game -or $full.StartsWith("$game\", [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Use a directory outside the game.'
+    }
+    return $full
+}
+
+function Get-Digest([string] $Path) {
+    return (Get-FileHash -LiteralPath (Get-LocalPath $Path) -Algorithm SHA256).Hash
+}
+
+function Assert-Hash([string] $Path, [string] $Expected) {
+    if ((Get-Digest $Path) -ne $Expected) { throw "SHA-256 mismatch: $Path" }
+}
+
+function Get-GameIdentity {
+    $acf = [IO.Path]::GetFullPath("$game/../../appmanifest_2670630.acf")
+    $steam = [IO.File]::ReadAllText((Get-LocalPath $acf))
+    foreach ($field in '"appid"\s+"2670630"', '"buildid"\s+"27571183"', '"installdir"\s+"Supermarket Simulator"') {
+        if ($steam -notmatch "(?im)^\s*$field\s*$") { throw 'Expected Steam build 27571183.' }
+    }
+    foreach ($file in $pinned.Keys) { Assert-Hash "$game/$file" $pinned[$file] }
+    return @{
+        Exe = (Get-FileHash -InputStream $gameLock -Algorithm SHA256).Hash
+        Unity = Get-Digest "$game/UnityPlayer.dll"
+    }
+}
+
+function Get-Pair([string] $Folder, [switch] $Installed) {
+    $hashes = @{}
+    $versions = @{}
+    foreach ($dll in $plugins) {
+        $path = Get-LocalPath "$Folder/$dll"
+        $name = [Reflection.AssemblyName]::GetAssemblyName($path).Name
+        if ("$name.dll" -cne $dll) { throw "Unexpected assembly: $dll" }
+        $versions[$dll] = [Diagnostics.FileVersionInfo]::GetVersionInfo($path).ProductVersion
+        $hashes[$dll] = Get-Digest $path
+    }
+    $mod = $versions['AllInOne.Mod.dll']
+    $core = $versions['AllInOne.Core.dll']
+    # The original Core project used the SDK's default version.
+    $legacy = $Installed -and $mod -match '^0\.1\.0(\+.*)?$' -and $core -match '^1\.0\.0(\+.*)?$'
+    if (!$mod -or ($mod -cne $core -and !$legacy)) { throw 'Inconsistent plugin versions.' }
+    return $hashes
+}
+
+function Get-PackagePair {
+    $sums = Get-LocalPath "$package/SHA256SUMS.txt"
+    $entries = @{}
+    foreach ($line in [IO.File]::ReadAllLines($sums)) {
+        if (!$line) { continue }
+        if ($line -notmatch '^([0-9a-f]{64})  ([^\\]+)$' -or $entries.ContainsKey($Matches[2])) {
+            throw 'Invalid or duplicate SHA256SUMS entry.'
+        }
+        # Never build source or destination paths from manifest entries.
+        $entries[$Matches[2]] = $Matches[1]
+    }
+    $pair = Get-Pair "$package/$relative"
+    foreach ($dll in $plugins) {
+        if ($entries["$relative/$dll"] -ne $pair[$dll]) { throw "Package SHA-256 mismatch: $dll" }
+    }
+    return $pair
+}
+
+function New-Snapshot {
+    $after = Get-PackagePair
+    $before = Get-Pair $target -Installed
+    $null = [IO.Directory]::CreateDirectory($backup)
+    foreach ($dll in $plugins) {
+        [IO.File]::Copy("$target/$dll", "$backup/$dll")
+        Assert-Hash "$backup/$dll" $before[$dll]
+    }
+    $snapshot = @{
+        Game = $game
+        Build = '27571183'
+        Exe = $identity.Exe
+        Unity = $identity.Unity
+        Before = $before
+        After = $after
+    }
+    [IO.File]::WriteAllText($manifest, ($snapshot | ConvertTo-Json))
+    return Get-Digest $manifest
+}
+
+function Read-Snapshot {
+    $bytes = [IO.File]::ReadAllBytes((Get-LocalPath $manifest))
+    if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)) -ne $ManifestHash) {
+        throw 'Manifest SHA-256 mismatch.'
+    }
+    $plan = [Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json -AsHashtable
+    if ($plan.Game -ne $game -or $plan.Build -ne '27571183' -or
+        $plan.Exe -ne $identity.Exe -or $plan.Unity -ne $identity.Unity) {
+        throw 'Backup does not match target.'
+    }
+    foreach ($dll in $plugins) {
+        if ($plan.Before[$dll] -notmatch '^[0-9a-f]{64}$' -or $plan.After[$dll] -notmatch '^[0-9a-f]{64}$') {
+            throw "Invalid snapshot hash: $dll"
+        }
+        Assert-Hash "$backup/$dll" $plan.Before[$dll]
+    }
+    return $plan
+}
+
+function Set-Plugin([string] $Name, [string] $Source, [string] $Expected, [string] $Current) {
+    $destination = Get-LocalPath "$target/$Name"
+    $stage = Join-Path $target "$([guid]::NewGuid().ToString('N')).tmp"
+    try {
+        [IO.File]::Copy((Get-LocalPath $Source), $stage)
+        # File.Copy preserves ReadOnly from extracted packages, which would block rollback.
+        [IO.File]::SetAttributes($stage, [IO.FileAttributes]::Normal)
+        Assert-Hash $stage $Expected
+        Assert-Hash $destination $Current
+        Assert-GameStopped
+        # Same-directory rename, never truncate an installed assembly in place.
+        [IO.File]::Move($stage, $destination, $true)
+        Assert-Hash $destination $Expected
+    }
+    finally {
+        if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) }
+    }
+}
+
+function Restore-Snapshot {
+    # Accept both sides of an interrupted change. Refuse any third state before writing.
+    $restore = foreach ($dll in $plugins) {
+        Assert-Hash "$backup/$dll" $plan.Before[$dll]
+        $actual = Get-Digest "$target/$dll"
+        if ($actual -eq $plan.Before[$dll]) { continue }
+        if ($actual -ne $plan.After[$dll]) { throw "Unexpected installed file: $dll" }
+        $dll
+    }
+    foreach ($dll in $restore) {
+        Set-Plugin $dll "$backup/$dll" $plan.Before[$dll] $plan.After[$dll]
+    }
+    foreach ($dll in $plugins) { Assert-Hash "$target/$dll" $plan.Before[$dll] }
+}
+
+Assert-GameStopped
+$game = Get-LocalPath $GamePath
+if ([IO.Path]::GetFileName($game) -ne 'Supermarket Simulator') { throw 'Expected Supermarket Simulator folder.' }
+$target = Get-LocalPath "$game/$relative"
+$backup = switch ($mode) {
+    Update {
+        $package = Get-ExternalPath $PackagePath
+        Join-Path (Get-ExternalPath $BackupRoot) ([guid]::NewGuid().ToString('N'))
+    }
+    Verify { Get-ExternalPath $Verify }
+    Rollback { Get-ExternalPath $Rollback }
+}
+$manifest = Join-Path $backup 'manifest.json'
+# Serialize operations on this install and block a normal launch during replacement.
+$exe = Get-LocalPath "$game/Supermarket Simulator.exe"
+$gameLock = [IO.File]::Open($exe, 'Open', 'Read', 'None')
+try {
+    Assert-GameStopped
+    $identity = Get-GameIdentity
+    if ($mode -eq 'Update') {
+        $ManifestHash = New-Snapshot
+        Write-Host "Backup: $backup"
+        Write-Host "Manifest SHA-256: $ManifestHash"
+    }
+    $plan = Read-Snapshot
+    if ($mode -eq 'Rollback') { Restore-Snapshot }
+    else {
+        if ($mode -eq 'Update') {
+            foreach ($dll in $plugins) { Assert-Hash "$target/$dll" $plan.Before[$dll] }
+        }
+        try {
+            foreach ($dll in $plugins) {
+                if ($mode -eq 'Update' -and $plan.After[$dll] -ne $plan.Before[$dll]) {
+                    Set-Plugin $dll "$package/$relative/$dll" $plan.After[$dll] $plan.Before[$dll]
+                }
+                Assert-Hash "$target/$dll" $plan.After[$dll]
+            }
+        }
+        catch {
+            if ($mode -eq 'Update') {
+                Write-Warning "Update interrupted. Attempting rollback. Keep backup: $backup"
+                Restore-Snapshot
+            }
+            throw
+        }
+    }
+}
+finally { $gameLock.Dispose() }
+[pscustomobject]@{ Action = $mode; Backup = $backup; ManifestHash = $ManifestHash; Files = $plugins.Count }

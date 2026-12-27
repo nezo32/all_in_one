@@ -9,7 +9,9 @@ using TMPro;
 using UnityEngine.InputSystem;
 using unity::UnityEngine;
 using __Project__.Scripts.Computer;
+using __Project__.Scripts.Computer.Management.CustomizationTab;
 using __Project__.Scripts.Computer.Management.Hiring_Tab;
+using __Project__.Scripts.Computer.Management.MusicPlayerTab;
 
 namespace AllInOne.Mod.UI;
 
@@ -19,21 +21,21 @@ internal sealed partial class ShopPanel : IDisposable
     private readonly Harmony patches = new("sms.allinone.shopui");
     private readonly PhotonBridge bridge;
     private readonly ShopEditor editor;
+    private readonly PanelInput input = new();
     private readonly CartNotice cart = new();
     private readonly Action<string> log;
     private ComputerInteraction? interaction;
     private Computer? computer;
     private HiringTab? hiring;
+    private Component? anchor;
     private RectTransform? host;
     private PanelView? view;
     private TMP_FontAsset? font;
     private bool open, staff, dirty, hiringActive;
-    private long retryAt;
-    private int escapeFrame = -1;
+    private long retryAt, nextSearch;
     private int focusRow;
     private Rect geometry;
     private string status = "";
-    private long? version;
     private Quote? buyer, picker;
 
     public ShopPanel(PhotonBridge bridge, Action<string> log)
@@ -42,6 +44,7 @@ internal sealed partial class ShopPanel : IDisposable
         this.log = log;
         if (active != null) throw new InvalidOperationException("Shop panel already attached.");
         editor = new ShopEditor(bridge, QuoteFor);
+        bridge.Reset += Reset;
         active = this;
         try
         {
@@ -61,10 +64,58 @@ internal sealed partial class ShopPanel : IDisposable
     {
         var panel = active;
         if (panel == null || panel.interaction != __instance) return true;
-        if (panel.escapeFrame == Time.frameCount) return false;
+        if (panel.input.Used(Time.frameCount)) return false;
         if (!panel.open || panel.view?.Alive != true) return true;
-        panel.Back();
+        if (panel.input.TryUse(Time.frameCount)) panel.Back();
         return false;
+    }
+
+    private void Reset()
+    {
+        input.Reset();
+        updateValidation = null;
+        focusRow = 0;
+        dirty = true;
+    }
+
+    private bool TryActivate() => !dirty && host && anchor && input.TryActivate(bridge.Current, Time.frameCount);
+
+    private bool FindManagement(Computer current)
+    {
+        // AppWindow alone also matches unrelated apps. Require a known management tab.
+        if (host && anchor && (hiring || Environment.TickCount64 < nextSearch)) return true;
+        if (!host || !anchor)
+        {
+            if (view != null) Close();
+            host = null;
+            font = null;
+        }
+
+        nextSearch = Environment.TickCount64 + 500;
+        hiring = current.GetComponentInChildren<HiringTab>(true);
+        Component? tab = hiring;
+        if (!tab) tab = current.GetComponentInChildren<CustomizationTab>(true);
+        if (!tab) tab = current.GetComponentInChildren<MusicPlayerTab>(true);
+        if (!tab)
+        {
+            if (view != null) Close();
+            anchor = null;
+            host = null;
+            return false;
+        }
+        if (anchor == tab && host) return true;
+        anchor = tab;
+        var management = tab!.GetComponentInParent<AppWindow>(true);
+        host = (management ? management!.gameObject : tab.gameObject).GetComponent<RectTransform>();
+        if (!host)
+        {
+            if (view != null) Close();
+            return false;
+        }
+        var sample = tab.GetComponentInChildren<TMP_Text>(true);
+        font = sample ? sample!.font : null;
+        dirty = true;
+        return true;
     }
 
     public void Update()
@@ -96,45 +147,36 @@ internal sealed partial class ShopPanel : IDisposable
             computer = current;
         }
         cart.Update(current, bridge.Current, log);
-        if (!host || !hiring)
-        {
-            hiring = current.GetComponentInChildren<HiringTab>(true);
-            if (!hiring) return;
-            var management = hiring!.GetComponentInParent<AppWindow>(true);
-            host = (management ? management!.gameObject : hiring.gameObject).GetComponent<RectTransform>();
-            if (!host) return;
-            var sample = hiring.GetComponentInChildren<TMP_Text>(true);
-            font = sample ? sample!.font : null;
-        }
+        if (!FindManagement(current)) return;
         if (!host!.gameObject.activeInHierarchy || host.rect.width < 1 || host.rect.height < 1)
         {
             if (view != null) Close();
             return;
         }
 
-        bool inHiring = hiring!.isActiveAndEnabled;
+        bool inHiring = hiring && hiring!.isActiveAndEnabled;
         var keys = Keyboard.current;
-        if (!open && keys != null && keys.f8Key.wasPressedThisFrame) Open(inHiring);
-        if (open && keys != null && keys.escapeKey.wasPressedThisFrame) Back();
-        if (open && !dirty && editor.Editing.HasValue && view?.Field is { } input && input && !editor.Busy)
-            editor.Text = input.text;
+        if (!open && keys != null && keys.f8Key.wasPressedThisFrame && input.TryUse(Time.frameCount)) Open(inHiring);
+        if (open && keys != null && keys.escapeKey.wasPressedThisFrame && input.TryUse(Time.frameCount)) Back();
+        if (open && !dirty && editor.Editing.HasValue && view?.Field is { } field && field && !editor.Busy)
+            editor.Text = field.text;
 
         var newBuyer = open && staff ? QuoteFor(EmployeeRole.Buyer) : null;
         var newPicker = open && staff ? QuoteFor(EmployeeRole.Picker) : null;
         editor.CheckOffer();
         if (dirty || view == null || !view.Alive || geometry != host.rect || inHiring != hiringActive ||
-            (open && (version != bridge.Current?.Version || status != editor.Status ||
+            !input.Current(bridge.Current) || (open && (status != editor.Status ||
                       newBuyer != buyer || newPicker != picker)))
         {
             buyer = newBuyer;
             picker = newPicker;
             geometry = host.rect;
             hiringActive = inHiring;
-            version = bridge.Current?.Version;
+            input.Bind(bridge.Current, Time.frameCount);
             status = editor.Status;
             dirty = false;
             view?.Dispose();
-            view = new PanelView(host, font, open);
+            view = new PanelView(host, font, open, TryActivate);
             Draw(view);
             return;
         }
@@ -142,7 +184,7 @@ internal sealed partial class ShopPanel : IDisposable
         updateValidation?.Invoke();
         view.UpdateFocus();
         if (keys == null) return;
-        if (keys.tabKey.wasPressedThisFrame) view.Tab(keys.shiftKey.isPressed);
+        if (keys.tabKey.wasPressedThisFrame && input.TryUse(Time.frameCount)) view.Tab(keys.shiftKey.isPressed);
         if (keys.enterKey.wasPressedThisFrame || keys.numpadEnterKey.wasPressedThisFrame ||
             keys.spaceKey.wasPressedThisFrame) view.Activate();
     }
@@ -156,8 +198,6 @@ internal sealed partial class ShopPanel : IDisposable
 
     private void Back()
     {
-        if (escapeFrame == Time.frameCount) return;
-        escapeFrame = Time.frameCount;
         if (editor.Confirming.HasValue || (editor.Editing.HasValue && !editor.Busy))
         {
             editor.Cancel();
@@ -181,6 +221,7 @@ internal sealed partial class ShopPanel : IDisposable
         cart.Dispose();
         computer = null;
         host = null;
+        anchor = null;
         hiring = null;
         font = null;
     }
@@ -189,6 +230,7 @@ internal sealed partial class ShopPanel : IDisposable
     {
         if (active != this) return;
         active = null;
+        bridge.Reset -= Reset;
         editor.Dispose();
         try { Detach(); }
         finally { patches.UnpatchSelf(); }

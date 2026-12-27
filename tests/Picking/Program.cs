@@ -83,3 +83,104 @@ for (int run = 0; run < 500; ++run)
     Check(deliveries == 1);
 }
 Console.WriteLine("PASS 500 deterministic changing-stock scenarios");
+
+var claim = new PickReservation();
+int registrations = 0;
+bool UnexpectedLookup() => throw new InvalidOperationException("Unexpected network lookup");
+Check(claim.Available(false, false, UnexpectedLookup));
+Check(!claim.Reserve(() => registrations++));
+Check(!claim.Available(false, false, () => false));
+Check(!claim.Available(true, false, () => true));
+Check(claim.Available(false, false, () => true));
+Check(claim.Reserve(() => registrations++) && registrations == 1);
+Check(!claim.Available(true, true, UnexpectedLookup));
+Check(claim.Available(false, true, UnexpectedLookup));
+Check(claim.Release() && !claim.Release());
+Console.WriteLine("PASS registration delay, missing confirmation, competing claim and offline ownership");
+
+var ticket = new PickTicket(5, 7, 123);
+Check(!ticket.Touched(roster.Ledger));
+ticket.Mark(roster.Ledger);
+var replacement = new EmployeeRoster(roster.Ledger);
+Check(new PickTicket(5, 7, 123).Touched(replacement.Ledger));
+Check(!new PickTicket(5, 8, 123).Touched(replacement.Ledger));
+Check(!ticket.Touched(new ShopLedger()));
+Check(first.Matches(new Dictionary<int, int> { [1] = 5 }));
+Check(!first.Matches(new Dictionary<int, int> { [1] = 4 }));
+Check(!first.Matches(new Dictionary<int, int> { [2] = 5 }));
+Console.WriteLine("PASS same-shop rebuild, new order, new shop and changed manifest");
+
+foreach (string scenario in new[] { "ok", "broadcast throws", "new holder throws", "new holder",
+    "receive throws", "receive rejects" })
+{
+    var progress = new PickProgress(roster, scenario, new Dictionary<int, int> { [1] = 1 });
+    Check(progress.Advance(_ => (1, 0), s => s.Action == TakeFromShelf));
+    Check(progress.Advance(_ => (0, 0), s => s.Action == Pack));
+    var handover = new BagHandover();
+    string holder = "picker";
+    int drops = 0, receipts = 0, dispatches = 0;
+    bool Give(PickerStep step)
+    {
+        Check(step.Action == HandOff);
+        handover.Receive(() =>
+        {
+            holder = scenario.StartsWith("new holder") ? "player" : "";
+            if (scenario is "broadcast throws" or "new holder throws") throw new TimeoutException();
+        }, () => holder == "", () => ++drops, () =>
+        {
+            ++receipts;
+            if (scenario == "receive throws") throw new TimeoutException();
+            return scenario != "receive rejects";
+        });
+        ++dispatches;
+        return true;
+    }
+    bool failed = false;
+    try { progress.Advance(_ => (0, 0), Give); }
+    catch (TimeoutException) when (scenario.EndsWith("throws")) { failed = true; }
+    catch (InvalidOperationException) when (scenario is "new holder" or "receive rejects") { failed = true; }
+    Check(failed == (scenario != "ok"));
+    Check(progress.Order.Status == (failed ? OnlineOrderStatus.Uncertain : OnlineOrderStatus.HandedOff));
+    Check(!progress.Advance(_ => (0, 0), Give));
+    Check(drops == (scenario == "broadcast throws" ? 1 : 0));
+    Check(handover.Started == (scenario is "ok" or "receive throws" or "receive rejects"));
+    Check(receipts == (handover.Started ? 1 : 0) && dispatches == (failed ? 0 : 1));
+}
+Console.WriteLine("PASS drop only after failed release of a free bag, never reclaim or retry a courier handoff");
+
+foreach (string scenario in new[] { "ok", "add refused", "add throws", "withdraw refused",
+    "withdraw throws before", "withdraw throws after", "sync throws", "concurrent stock change" })
+{
+    int rack = 3, bag = 1, attempts = 0, updates = 0;
+    bool moved = false, failed = false;
+    try
+    {
+        moved = RackTransfer.TakeOne(rack, () => rack, () =>
+        {
+            if (scenario == "add refused") return;
+            ++bag;
+            if (scenario == "add throws") throw new TimeoutException();
+            if (scenario == "concurrent stock change") ++rack;
+        }, () => bag == 2, () => --bag, () =>
+        {
+            ++attempts;
+            if (scenario == "withdraw refused") return;
+            if (scenario == "withdraw throws before") throw new TimeoutException();
+            --rack;
+            if (scenario == "withdraw throws after") throw new TimeoutException();
+        }, () =>
+        {
+            ++updates;
+            if (scenario == "sync throws") throw new TimeoutException();
+        });
+    }
+    catch (TimeoutException) { failed = true; }
+    catch (InvalidOperationException) when (scenario == "add refused") { failed = true; }
+    Check(failed == (scenario.Contains("throws") || scenario == "add refused"));
+    Check(moved == (scenario == "ok"));
+    Check(attempts == (scenario.StartsWith("add") || scenario == "concurrent stock change" ? 0 : 1));
+    bool applied = scenario is "ok" or "withdraw throws after" or "sync throws";
+    Check(updates == (applied ? 1 : 0) && bag == (applied ? 2 : 1));
+    Check(rack + bag == (scenario == "concurrent stock change" ? 5 : 4));
+}
+Console.WriteLine("PASS rack and bag conservation across refusals, exceptions and concurrent changes");

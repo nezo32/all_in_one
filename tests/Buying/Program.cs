@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using AllInOne.Core.Employees;
 using AllInOne.Core.Session;
 using AllInOne.Mod.Buying;
+using AllInOne.Mod.Staff;
 using static AllInOne.Core.Employees.StockArea;
 
 Run("UID overlap, transit, street, storage and conflicting observations", Stock);
@@ -10,6 +11,8 @@ Run("One multi-product shipment, exact contents, no repeat after restocking", De
 Run("Tiered freight, limits, reserve, daily cap across rehire and reset", Funding);
 Run("Confirm once, native debit and reentrant callback", Confirm);
 Run("Partial delivery, delayed or ambiguous debit and balance precision", Failure);
+Run("Immutable scans, duplicate product and shared daily ledger", Rescan);
+Run("Delayed native request, wrong debit and cross-worker lockout", Delayed);
 
 static void Run(string test, Action check)
 {
@@ -120,8 +123,8 @@ static void Funding()
     Check(shop.TryOrder(State(roster, limit: 3), 2, 900, 0, Shortage(), Rates(), o => o.Boxes == 3 && o.Cost == 420));
 }
 
-static PurchaseOrder Invoice() =>
-    new("sample", new List<PurchaseLine> { new(new ProductStock(2, 1, 1, 345), 1) }, 1, 395);
+static PurchaseOrder Invoice(string id = "sample") =>
+    new(id, new List<PurchaseLine> { new(new ProductStock(2, 1, 1, 345), 1) }, 1, 395);
 
 static void Confirm()
 {
@@ -135,10 +138,86 @@ static void Confirm()
         Check(!shop.Settle(invoice, 0, balance, () => balance, Deliver, _ => charges++));
         return true;
     }
-    Check(shop.Settle(invoice, 100, balance, () => balance, Deliver, amount => { balance -= amount; charges++; }));
+    Check(shop.Settle(invoice, 100, balance, () => balance, Deliver, amount =>
+    {
+        StaffFunds.Observe(-amount, false, true);
+        StaffFunds.Observe(-amount, false, true, request: true);
+        balance -= amount;
+        charges++;
+    }));
     Check(deliveries == 1 && charges == 1 && Procurement.Cents(balance) == 1605);
-    Check(shop.Settle(invoice, 100, balance, () => balance, () => { balance -= 3.95f; return true; }, _ => charges++));
+    Check(!shop.Settle(Invoice(), 100, balance, () => balance, Deliver, _ => charges++));
+    Check(deliveries == 1 && !shop.Uncertain);
+    Check(shop.Settle(Invoice("second"), 100, balance, () => balance, () =>
+    {
+        StaffFunds.Observe(-3.95f, false, true);
+        balance -= 3.95f;
+        return true;
+    }, _ => charges++));
     Check(charges == 1 && Procurement.Cents(balance) == 1210 && !shop.Uncertain);
+}
+
+static void Rescan()
+{
+    var (roster, shop) = Shop();
+    var shelf = new ProductStock(5, 2, 10, 100, transit: 10);
+    var observed = new[] { shelf };
+    var state = State(roster, 150);
+    Check(!shop.TryOrder(state, 1, 900, 0, new[] { shelf, shelf }, Rates(), Unexpected));
+    Check(!shop.TryOrder(state, 1, 900, 0, observed, Rates(), _ => false));
+    Check(shop.TryOrder(state, 1, 900, 0, observed, Rates(), order =>
+    {
+        Check(!shop.TryOrder(state, 2, 900, 0, Array.Empty<ProductStock>(), Rates(), Unexpected));
+        return order.Boxes == 1 && order.Cost == 150;
+    }));
+    Check(shelf[Transit] == 10 && shelf.RackSlots == 2);
+    var replacement = new EmployeeRoster(roster.Ledger);
+    Check(replacement.TryHire(EmployeeRole.Buyer, "new host"));
+    var resumed = new Procurement(replacement);
+    Check(!resumed.TryOrder(State(replacement, 150), 1, 900, 0, observed, Rates(), Unexpected));
+    Check(resumed.TryOrder(State(replacement, 150), 2, 900, 0, observed, Rates(), o => o.Boxes == 1));
+    Check(!resumed.TryOrder(State(replacement), 1, 900, 0, observed, Rates(), Unexpected));
+}
+
+static void Delayed()
+{
+    foreach (var fault in new[] { "pending", "request", "reordered", "other", "wrong", "missing", "twice", "stale" })
+    {
+        var (roster, shop) = Shop();
+        int deliveries = 0, withdrawals = 0;
+        float balance = 10;
+        bool Deliver()
+        {
+            deliveries++;
+            if (fault == "pending") StaffFunds.Observe(-3.95f, false, true);
+            if (fault == "request") StaffFunds.Observe(-3.95f, false, true, request: true);
+            if (fault == "reordered")
+            {
+                StaffFunds.Observe(-3.95f, false, true, request: true);
+                StaffFunds.Observe(-3.95f, false, true);
+                balance -= 3.95f;
+            }
+            if (fault == "other") StaffFunds.Observe(-3.95f, true, false);
+            if (fault == "wrong") StaffFunds.Observe(-4f, false, true);
+            if (fault == "twice")
+            {
+                StaffFunds.Observe(-3.95f, false, true);
+                StaffFunds.Observe(-3.95f, false, true);
+            }
+            if (fault is "other" or "wrong" or "missing" or "twice") balance -= 3.95f;
+            if (fault == "stale") balance = float.NaN;
+            return true;
+        }
+        Check(!shop.Settle(Invoice(), 0, balance, () => balance, Deliver, _ => withdrawals++));
+        balance = 6.05f;
+        var replacement = new Procurement(roster);
+        Check(replacement.Uncertain && !replacement.Settle(Invoice(), 0, balance, () => balance, Deliver,
+            _ => withdrawals++));
+        Check(!new StaffFunds(roster.Ledger).TryDebit(100, () => balance, _ => withdrawals++));
+        Check(!roster.TryHire(EmployeeRole.Picker, "blocked"));
+        Check(roster.TryFire(EmployeeRole.Buyer, "allowed"));
+        Check(deliveries == 1 && withdrawals == 0);
+    }
 }
 
 static void Failure()

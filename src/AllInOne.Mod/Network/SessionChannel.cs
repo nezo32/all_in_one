@@ -40,6 +40,7 @@ internal abstract class SessionChannel
     // Zero targets all other actors. Nonzero targets exactly one actor.
     protected abstract bool Send(int target, byte[] data);
     protected abstract bool IsMember(int actor);
+    protected virtual bool Connected => true;
 
     protected void Enter(int self, int authority)
     {
@@ -87,8 +88,9 @@ internal abstract class SessionChannel
 
     public bool Submit(SessionCommand command)
     {
-        if (pending.HasValue || Refreshing || Current is not SessionSnapshot state ||
-            !command.IsValid || command.SessionId != state.SessionId) return false;
+        if (!Connected || pending.HasValue || Refreshing || Current is not SessionSnapshot state ||
+            !command.IsValid || command.SessionId != state.SessionId || command.ExpectedVersion != state.Version)
+            return false;
         byte[] data = SessionCodec.Encode(command);
         if (IsHost) inbox.Enqueue((local, data));
         else if (!Send(master, data)) return false;
@@ -137,18 +139,20 @@ internal abstract class SessionChannel
 
     protected void Tick()
     {
-        // Keep reentrant callbacks and newly submitted UI actions for the next frame.
-        for (int n = inbox.Count; n > 0 && inbox.TryDequeue(out var item); n--)
-        {
-            if (item.Sender != local && !IsMember(item.Sender)) continue;
-            if (Host != null) Dispatch(item.Sender, item.Data);
-            else if (item.Sender == master) ApplyReply(item.Sender, item.Data);
-        }
-        if (pending is SessionCommand command && clock() >= deadline)
+        // A late receipt may already be in the queue when the game resumes after a long frame.
+        if (!IsHost && pending is SessionCommand command && clock() >= deadline)
         {
             pending = null;
             Refresh();
             Uncertain?.Invoke(command.CommandId);
+        }
+        // Keep reentrant callbacks and newly submitted UI actions for the next frame.
+        for (int n = inbox.Count; n > 0 && inbox.TryDequeue(out var item); n--)
+        {
+            if (!Connected) return;
+            if (item.Sender != local && !IsMember(item.Sender)) continue;
+            if (Host != null) Dispatch(item.Sender, item.Data);
+            else if (item.Sender == master) ApplyReply(item.Sender, item.Data);
         }
         if (Refreshing && clock() >= nextRead) Refresh();
         if (IsHost && clock() >= nextBroadcast) Publish();
@@ -183,7 +187,9 @@ internal abstract class SessionChannel
             Complete(sender, id, result.Value, state);
             return;
         }
-        if (read != id || (Current.HasValue && Current.Value.SessionId != state.SessionId)) return;
+        if (read != id || (Current is SessionSnapshot current &&
+            (current.SessionId != state.SessionId || state.Version < current.Version ||
+             (state.Version == current.Version && !state.Equals(current))))) return;
         read = null;
         Accept(sender, state);
     }
@@ -191,7 +197,8 @@ internal abstract class SessionChannel
     private void Complete(int sender, Guid id, CommandResult result, SessionSnapshot state)
     {
         if (pending is not SessionCommand command || command.CommandId != id ||
-            state.SessionId != command.SessionId ||
+            state.SessionId != command.SessionId || state.Version < command.ExpectedVersion ||
+            (Current is SessionSnapshot current && state.Version == current.Version && !state.Equals(current)) ||
             (result == CommandResult.Applied && !Matches(command, state))) return;
         Accept(sender, state);
         pending = null;

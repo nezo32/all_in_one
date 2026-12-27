@@ -127,9 +127,42 @@ function Read-Loader([string] $Archive, [string] $Destination) {
     }
 }
 
+function Get-PluginSources {
+    $root = Get-BackupPath ([IO.Path]::GetDirectoryName($PSScriptRoot))
+    $folder = 'BepInEx/plugins/AllInOne'
+    $packaged = (Test-Path -LiteralPath "$root/BepInEx") -or (Test-Path -LiteralPath "$root/SHA256SUMS.txt")
+    $entries = @{}
+    if ($packaged) {
+        foreach ($line in [IO.File]::ReadAllLines((Get-LocalPath "$root/SHA256SUMS.txt"))) {
+            if ($line -notmatch '^([0-9a-f]{64})  ([^\\]+)$' -or $entries.ContainsKey($Matches[2])) {
+                throw 'Invalid or duplicate SHA256SUMS entry.'
+            }
+            $entries[$Matches[2]] = $Matches[1]
+        }
+    }
+    else { $folder = 'src/AllInOne.Mod/bin/Release/net6.0' }
+
+    $sources = @{}
+    $version = $null
+    foreach ($dll in $plugins) {
+        $path = Get-LocalPath "$root/$folder/$dll"
+        $hash = Get-Digest $path
+        if ($packaged -and $entries["$folder/$dll"] -ne $hash) { throw "Package SHA-256 mismatch: $dll" }
+        if ([Reflection.AssemblyName]::GetAssemblyName($path).Name -cne [IO.Path]::GetFileNameWithoutExtension($dll)) {
+            throw "Unexpected assembly: $dll"
+        }
+        $actual = [Diagnostics.FileVersionInfo]::GetVersionInfo($path).ProductVersion
+        if (!$actual -or ($version -and $version -cne $actual)) { throw 'Inconsistent plugin versions.' }
+        $version = $actual
+        $sources[$dll] = @{ Path = $path; Hash = $hash }
+    }
+    return $sources
+}
+
 function New-Snapshot {
     Assert-CleanGame
     $originals = Get-Originals
+    $sources = Get-PluginSources
     $null = [IO.Directory]::CreateDirectory($backup)
     $archive = Join-Path $backup 'loader.zip'
     if ($LoaderZip) { [IO.File]::Copy((Get-LocalPath $LoaderZip), $archive) }
@@ -138,11 +171,10 @@ function New-Snapshot {
     $target = Join-Path $payload 'BepInEx/plugins/AllInOne'
     $null = [IO.Directory]::CreateDirectory($target)
     foreach ($dll in $plugins) {
-        $source = Join-Path $PSScriptRoot "../src/AllInOne.Mod/bin/Release/net6.0/$dll"
-        if ([Reflection.AssemblyName]::GetAssemblyName($source).Name -ne [IO.Path]::GetFileNameWithoutExtension($dll)) {
-            throw "Unexpected assembly: $dll"
-        }
-        [IO.File]::Copy($source, (Join-Path $target $dll))
+        $staged = Join-Path $target $dll
+        [IO.File]::Copy($sources[$dll].Path, $staged)
+        [IO.File]::SetAttributes($staged, [IO.FileAttributes]::Normal)
+        Assert-Hash $staged $sources[$dll].Hash
     }
     foreach ($relative in $originals.Keys) {
         $copy = Join-Path $backup "original/$relative"

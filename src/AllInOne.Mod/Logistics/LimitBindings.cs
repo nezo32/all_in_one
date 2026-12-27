@@ -7,8 +7,9 @@ namespace AllInOne.Mod.Logistics;
 // contract first so that a changed build cannot leave half the hooks installed.
 internal sealed class LimitBindings
 {
-    public readonly PropertyInfo CartLimit, BoxLimit, ItemCount, Quantity;
-    public readonly MethodInfo Products, Add, Buy, BuyNetwork, Maxed, Passive, Excess, Incoming, Capacity;
+    public readonly PropertyInfo CartLimit, BoxLimit, ItemCount, Quantity, NetworkCart;
+    public readonly MethodInfo Products, Add, Buy, BuyNetwork, Request, Response,
+        Maxed, Passive, Excess, Incoming, Capacity;
     public readonly int Product;
     private readonly PropertyInfo hasStreet, street, count;
     private readonly MethodInfo boxes;
@@ -17,6 +18,7 @@ internal sealed class LimitBindings
     {
         Type Require(string name) => game.GetType(name, throwOnError: true)!;
         var cart = Require("MarketShoppingCart");
+        var network = Require("NetworkMarketShoppingCart");
         var limiter = Require("NetworkLimiter");
         var storage = Require("StorageStreet");
         var item = Require("ItemQuantity");
@@ -32,6 +34,9 @@ internal sealed class LimitBindings
         Add = Method(cart, "TryAddProduct", typeof(bool), item, sale);
         Buy = Method(cart, "Purchase", typeof(void), typeof(bool));
         BuyNetwork = Method(cart, "PurchaseNetwork", typeof(void), typeof(bool));
+        NetworkCart = Property(network, "MarketShoppingCart", cart);
+        Request = Method(network, "Purchase_Request", typeof(void), typeof(bool));
+        Response = Method(network, "Purchase_Response", typeof(void), typeof(bool));
         Maxed = Method(cart, "CartMaxed", typeof(bool), typeof(bool));
         Passive = Method(cart, "CartMaxedPassive", typeof(bool), typeof(bool));
         Excess = Method(cart, "get_ExcessItemsCount", typeof(int));

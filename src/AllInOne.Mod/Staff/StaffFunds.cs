@@ -1,4 +1,5 @@
 using System;
+using AllInOne.Core.Employees;
 
 namespace AllInOne.Mod.Staff;
 
@@ -6,11 +7,16 @@ namespace AllInOne.Mod.Staff;
 // still take effect. Don't submit any further debits until the shop is checked.
 internal sealed class StaffFunds
 {
-    public bool Uncertain { get; private set; }
+    private readonly ShopLedger ledger;
+    private bool hiring;
+    public bool Uncertain => ledger.Uncertain;
+
+    public StaffFunds(ShopLedger ledger) => this.ledger = ledger;
 
     public bool TryHire(Func<bool> spawn, Func<bool> charge, Action remove)
     {
-        if (Uncertain) return false;
+        if (hiring || Uncertain) return false;
+        hiring = true;
         bool confirmed = false;
         try
         {
@@ -19,7 +25,8 @@ internal sealed class StaffFunds
         }
         finally
         {
-            if (!confirmed) remove();
+            try { if (!confirmed) remove(); }
+            finally { hiring = false; }
         }
     }
 
@@ -31,20 +38,71 @@ internal sealed class StaffFunds
         return cents > 0 && (float)(cents / 100d) == price;
     }
 
-    public bool TryDebit(long cents, Func<float> balance, Action<float> withdraw)
+    // Harmony observes requests during the synchronous call, even when their
+    // effect on Money is deferred. An unchanged balance alone is not permission
+    // to issue another debit. Ignore traffic outside this thread and call.
+    [ThreadStatic] private static Payment? current;
+    private sealed class Payment
     {
-        if (Uncertain || cents <= 0) return false;
+        public float Amount;
+        public bool Supply;
+        public int Transitions, Requests;
+        public bool Mismatch;
+    }
+
+    public static void Observe(float delta, bool staff, bool supply, bool request = false)
+    {
+        var payment = current;
+        if (payment == null) return;
+        if (request)
+        {
+            if (payment.Transitions != 1) payment.Mismatch = true;
+            payment.Requests++;
+        }
+        else payment.Transitions++;
+        if (delta != -payment.Amount || !(payment.Supply ? supply : staff)) payment.Mismatch = true;
+    }
+
+    public static long Cents(float value)
+    {
+        if (!float.IsFinite(value)) throw new ArgumentOutOfRangeException(nameof(value));
+        return checked((long)Math.Round(value * 100d, MidpointRounding.AwayFromZero));
+    }
+
+    public bool TryDebit(long cents, Func<float> balance, Action<float> withdraw,
+        string? invoice = null, long reserve = 0, float? quoted = null, Func<bool>? deliver = null)
+    {
+        if (current != null || cents <= 0 || reserve < 0) return false;
         float amount = (float)(cents / 100d);
-        float before = balance();
-        float expected = before - amount;
-        if (!float.IsFinite(before) || before < amount || before <= expected ||
-            Math.Abs(((double)before - expected) * 100d - cents) >= 0.5d) return false;
-        Uncertain = true;
-        withdraw(amount);
-        float after = balance();
-        if (!float.IsFinite(after) || after >= before ||
-            Math.Abs(((double)before - after) * 100d - cents) >= 0.5d) return false;
-        Uncertain = false;
-        return true;
+        float before = 0, expected = 0;
+        bool Prepare()
+        {
+            before = balance();
+            expected = before - amount;
+            if (!float.IsFinite(before) || (quoted.HasValue && quoted.Value != before) ||
+                before < amount || before <= expected || before >= long.MaxValue / 100d ||
+                Math.Abs(((double)before - expected) * 100d - cents) >= 0.5d) return false;
+            return Cents(amount) == cents && Cents(expected) >= reserve &&
+                Cents(before) - Cents(expected) == cents;
+        }
+        bool Commit()
+        {
+            var payment = current = new Payment { Amount = amount, Supply = deliver != null };
+            try
+            {
+                if (deliver != null && !deliver()) return false;
+                if (payment.Transitions == 0 && payment.Requests == 0)
+                {
+                    if (balance() != before || payment.Transitions != 0 || payment.Requests != 0) return false;
+                    withdraw(amount);
+                }
+                float after = balance();
+                return payment.Transitions == 1 && payment.Requests <= 1 && !payment.Mismatch &&
+                    (after == expected || after == (float)(Cents(expected) / 100d)) &&
+                    Cents(after) == Cents(expected);
+            }
+            finally { current = null; }
+        }
+        return ledger.TryCharge(Prepare, Commit, invoice);
     }
 }

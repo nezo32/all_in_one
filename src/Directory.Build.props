@@ -1,0 +1,12 @@
+<Project>
+  <PropertyGroup>
+    <Version>1.0.0-rc.1</Version>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+  </PropertyGroup>
+  <!-- Map generated files first, even if artifacts are outside the repo. -->
+  <Target Name="MapReleasePaths" BeforeTargets="CoreCompile" Condition="'$(Configuration)' == 'Release'">
+    <PropertyGroup>
+      <PathMap>$([MSBuild]::NormalizeDirectory($(MSBuildProjectDirectory), $(IntermediateOutputPath)))=/_/obj/$(MSBuildProjectName)/,$(MSBuildThisFileDirectory)=/_/src/,$(PathMap)</PathMap>
+    </PropertyGroup>
+  </Target>
+</Project>

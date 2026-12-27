@@ -17,6 +17,7 @@ plugin.Log.LogEvent += (_, args) =>
         incompatible = true;
 };
 var cart = new MarketShoppingCart();
+var network = new NetworkMarketShoppingCart(cart);
 var space = new NetworkLimiter();
 var boxes = StorageStreet.Instance.Boxes;
 
@@ -84,17 +85,86 @@ boxes.Add(new());
 Check(!space.IsEnoughSpaceToAddBox_ProductBoxBox(1), "80 blocked");
 Check(plugin.ApplySynchronizedLimits(65, 80) && cart.TryAddProduct(new(1), SalesType.PRODUCT), "65/80");
 Check(!plugin.ApplySynchronizedLimits(10, -1) && !space.IsEnoughSpaceToAddBox_ProductBoxBox(1), "atomic invalid config");
+int beforeRefusal = cart.NetworkCalls;
 cart.Completed = false;
 cart.Purchase(false);
 Check(!cart.Completed, "before debit");
+cart.PurchaseNetwork(true);
+Check(!cart.Completed && cart.NetworkCalls == beforeRefusal, "direct network checkout refused before debit");
+network.Purchase_Request(true);
+network.Purchase_Response(false);
+Check(network.Requests == 0 && network.Responses == 0, "zone blocks network request and response");
 boxes.Clear();
+network.Purchase_Request(false);
+Check(network.Requests == 1, "permitted network request");
 Check(plugin.ApplySynchronizedLimits(60, 0), "reduced limit");
+network.Purchase_Response(true);
+cart.PurchaseNetwork(false);
+Check(network.Responses == 0 && cart.NetworkCalls == beforeRefusal, "recheck delayed checkout after limit change");
 cart.Purchase(false);
 Check(!cart.Completed && cart.ExcessItemsCount == 1, "pre-existing oversized cart");
 cart.Products = 59;
 cart.Other = 20;
 Check(cart.TryAddProduct(new(1), SalesType.PRODUCT), "mixed cart product count");
-Check(!cart.TryAddProduct(new(1), SalesType.SHELF) && !cart.TryAddProduct(new(1), SalesType.FLOORBOX), "other sales stay vanilla");
+Check(!cart.TryAddProduct(new(1), SalesType.SHELF) && !cart.TryAddProduct(new(1), SalesType.FLOORBOX) &&
+    !cart.TryAddProduct(new(1), SalesType.BUCKET), "other sales stay vanilla");
+network.Purchase_Response(false);
+Check(network.Responses == 1 && cart.Completed && cart.NetworkCalls == beforeRefusal + 1, "mixed cart at product limit");
+cart.Completed = false;
+cart.Products = 1;
+Check(plugin.ApplySynchronizedLimits(60, 1), "zone threshold one");
+boxes.Add(new());
+network.Purchase_Response(false);
+Check(network.Responses == 1 && !cart.Completed, "mixed cart still subject to zone threshold");
+cart.Products = 0;
+network.Purchase_Response(true);
+Check(network.Responses == 2 && cart.Completed, "non-product order ignores box threshold");
+Check(space.IsEnoughSpaceToAddBox_ProductBoxBox(0) &&
+    !space.IsEnoughSpaceToAddBox_ProductBoxBox(out _), "zero incoming is not a capacity query");
+cart.Products = 60;
+cart.Completed = false;
+StorageStreet.HasInstance = false;
+cart.PurchaseNetwork(true);
+Check(!cart.Completed && !space.IsEnoughSpaceToAddBox_ProductBoxBox(1), "unknown zone with active threshold");
+StorageStreet.HasInstance = true;
+StorageStreet.Instance.FailRead = true;
+network.Purchase_Response(true);
+Check(network.Responses == 2 && !space.IsEnoughSpaceToAddBox_ProductBoxBox(1), "street failure cannot bypass zone");
+StorageStreet.Instance.FailRead = false;
+boxes.Clear();
+Check(space.IsEnoughSpaceToAddBox_ProductBoxBox(1), "recovered after transient street failure");
+space.FailSetter = true;
+Check(!space.IsEnoughSpaceToAddBox_ProductBoxBox(1), "active limit fails closed on setter fault");
+space.FailSetter = false;
+boxes.Add(new());
+cart.PurchaseNetwork(true);
+Check(!cart.Completed && !space.IsEnoughSpaceToAddBox_ProductBoxBox(1), "setter fault cannot disable configured limits");
+boxes.Clear();
+cart.Products = 1;
+cart.Other = 0;
+Check(plugin.ApplySynchronizedLimits(1, 1), "one-box limits before restore faults");
+space.FailRestore = true;
+foreach (bool failWrite in new[] { true, false })
+{
+    // Fail after writing the value, both on immediate rollback and in Harmony's finalizer.
+    space.FailSetter = failWrite;
+    Check(space.IsEnoughSpaceToAddBox_ProductBoxBox(1) == !failWrite, "restore fault preserves check result");
+    space.FailSetter = false;
+    boxes.Add(new());
+    int calls = cart.NetworkCalls;
+    cart.PurchaseNetwork(true);
+    Check(!cart.Completed && cart.NetworkCalls == calls && !space.IsEnoughSpaceToAddBox_ProductBoxBox(1),
+        "restore fault cannot admit a one-box order at the zone threshold");
+    boxes.Clear();
+    Check(!cart.TryAddProduct(new(1), SalesType.PRODUCT), "restore fault preserves order limit");
+}
+space.FailRestore = false;
+Check(space.IsEnoughSpaceToAddBox_ProductBoxBox(1), "recovered after restore faults");
+Console.WriteLine("PASS immediate rollback and finalizer faults preserve configured limits");
+cart.Products = 60;
+Check(!cart.TryAddProduct(new(0), SalesType.PRODUCT), "invalid zero quantity");
+Check(plugin.ApplySynchronizedLimits(60, 0), "restore order limit");
+Console.WriteLine("PASS network request, delayed response, direct purchase and mixed cart thresholds");
 cart.Other = 0;
 cart.HasMoney = false;
 cart.Purchase(false);
@@ -142,15 +212,30 @@ sealed class StorageStreet
     public static StorageStreet Instance { get; } = new();
     public static bool HasInstance { get; set; } = true;
     public List<Box> Boxes { get; } = new();
-    public List<Box> GetAllBoxesFromStreet() => Boxes;
+    public bool FailRead;
+    public List<Box> GetAllBoxesFromStreet() => FailRead ? throw new InvalidOperationException() : Boxes;
 }
-enum SalesType { SHELF, PRODUCT, FLOORBOX }
+enum SalesType { PRODUCT, SHELF, BUCKET, FLOORBOX }
 sealed record ItemQuantity(int FirstItemCount);
+sealed class NetworkMarketShoppingCart
+{
+    public NetworkMarketShoppingCart(MarketShoppingCart cart) => MarketShoppingCart = cart;
+    public MarketShoppingCart MarketShoppingCart { get; }
+    public int Requests, Responses;
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public void Purchase_Request(bool tablet) => ++Requests;
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public void Purchase_Response(bool tablet)
+    {
+        ++Responses;
+        MarketShoppingCart.PurchaseNetwork(tablet);
+    }
+}
 sealed class MarketShoppingCart
 {
     private int m_MaxItemCount { get; set; } = 50;
     public int StockLimit => m_MaxItemCount;
-    public int Products, Other;
+    public int Products, Other, NetworkCalls;
     public bool HasMoney = true, Completed;
     public int ItemCountInCart => Products + Other;
     public int GetAllProductBoxCountInCart() => Products;
@@ -176,19 +261,23 @@ sealed class MarketShoppingCart
         if (HasMoney && !CartMaxed(false)) PurchaseNetwork(tablet);
     }
     [MethodImpl(MethodImplOptions.NoInlining)]
-    public void PurchaseNetwork(bool tablet) => Completed = ItemCountInCart <= m_MaxItemCount;
+    public void PurchaseNetwork(bool tablet)
+    {
+        ++NetworkCalls;
+        Completed = ItemCountInCart <= m_MaxItemCount;
+    }
 }
 sealed class NetworkLimiter
 {
     private int max = 50;
-    public bool FailSetter;
+    public bool FailSetter, FailRestore;
     private int m_MaxProductBoxCount
     {
         get => max;
         set
         {
             max = value;
-            if (FailSetter && value != 50) throw new InvalidOperationException("Test interop setter fault");
+            if (value == 50 ? FailRestore : FailSetter) throw new InvalidOperationException("Test interop setter fault");
         }
     }
     private int m_MaxFurnitureBoxCount { get; set; } = 32;

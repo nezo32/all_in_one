@@ -61,6 +61,21 @@ Check(DeliverySurvey.Plan(2, side, 4, 4, (x, z) => { ++probes; return Probe(x, z
     probes == 2, "did not stop at complete layout");
 Console.WriteLine("PASS unavailable area, bounded work, early completion");
 
+var wide = DeliverySurvey.Plan(2, side, 5000, 3,
+    (x, z) => x == 0 && z != 0 ? new Landing(x, 0, z) : null);
+Check(wide?.Length == 2 && wide[0].Z == stride && wide[1].Z == -stride,
+    "wide blocked first row hid clear adjacent rows");
+foreach (var (columns, rows) in new[] { (1, 11), (12, 1), (4, 6), (5, 8), (13, 9) })
+{
+    var cells = DeliverySurvey.Plan(columns * rows, side, columns, rows, (x, z) => new Landing(x, 0, z));
+    Check(cells?.Distinct().Count() == columns * rows, "uneven area coverage");
+}
+probes = 0;
+Check(DeliverySurvey.Plan(1, side, int.MaxValue, int.MaxValue,
+    (_, _) => { ++probes; return null; }) == null && probes == 4096, "exceeded probe budget");
+Check(DeliverySurvey.Plan(1, int.MaxValue, 2, 2, Probe) == null, "invalid spacing");
+Console.WriteLine("PASS bounded outward search, wide blocked row, narrow and uneven lots");
+
 var order = new DeliveryManifest();
 order.Existing(44);
 Check(order.Add(2, 1, 12, 1) && order.Add(2, 1, 12, 1) && order.Add(3, 1, 5, 2), "cart");

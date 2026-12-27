@@ -35,6 +35,7 @@ internal sealed class ShopEditor : IDisposable
     public bool IsLimit => Editing is SessionAction.SetOrderLimit or SessionAction.SetUnloadingLimit;
     public bool Conflict => Editing.HasValue && version != bridge.Current?.Version;
     public bool Busy => bridge.Current == null || bridge.Pending.HasValue || bridge.Refreshing;
+    public bool CanRefresh => !bridge.Pending.HasValue && !Confirming.HasValue;
     public string Status => bridge.Current == null ? "Синхронизация… Проверьте, что у всех одна версия мода."
         : bridge.Pending.HasValue ? "Ждём ответа…"
         : bridge.Refreshing ? "Проверяем состояние магазина…" : message;
@@ -67,8 +68,9 @@ internal sealed class ShopEditor : IDisposable
     public void Confirm(EmployeeRole role)
     {
         if (Busy || Editing.HasValue || Confirming.HasValue || bridge.Current is not { } state) return;
-        Offer = quote(role);
-        if (!Offer.HasValue) { message = "Данные сотрудника пока недоступны."; return; }
+        bool hired = Hired(state, role);
+        Offer = hired ? null : quote(role);
+        if (!hired && !Offer.HasValue) { message = "Данные сотрудника пока недоступны."; return; }
         Confirming = role;
         version = state.Version;
         message = "";
@@ -76,11 +78,20 @@ internal sealed class ShopEditor : IDisposable
 
     public void CheckOffer()
     {
-        if (Confirming is { } role && (version != bridge.Current?.Version || Offer != quote(role)))
+        // A confirmation without an offer is strictly a dismissal, never a hire.
+        if (Confirming is { } role && (bridge.Current is not { } state || version != state.Version ||
+            Hired(state, role) != (Offer == null) || (Offer.HasValue && Offer != quote(role))))
         {
             Cancel();
             message = "Условия изменились. Проверьте данные сотрудника.";
         }
+    }
+
+    public void Refresh()
+    {
+        if (!CanRefresh) return;
+        message = "";
+        bridge.Refresh();
     }
 
     public void Cancel()
@@ -134,7 +145,12 @@ internal sealed class ShopEditor : IDisposable
             value = (long)role;
         }
         var command = new SessionCommand(state.SessionId, shownVersion, Guid.NewGuid(), action, value);
-        if (!bridge.Submit(command)) { message = "Не удалось отправить. Обновите данные."; return false; }
+        if (!bridge.Submit(command))
+        {
+            if (Confirming.HasValue) Cancel();
+            message = "Не удалось отправить. Обновите данные.";
+            return false;
+        }
         sent = command.CommandId;
         Confirming = null;
         Offer = null;

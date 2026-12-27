@@ -4,6 +4,9 @@ using System.Linq;
 using AllInOne.Core.Employees;
 using AllInOne.Core.Session;
 using AllInOne.Mod.Network;
+using Il2CppInterop.Runtime.InteropTypes.Arrays;
+using Photon.Realtime;
+using static Photon.Pun.PhotonNetwork;
 
 static void Check(bool condition, string message)
 {
@@ -65,12 +68,16 @@ peer.AcceptFrom(1, SessionReply.Encode(Guid.NewGuid(), CommandResult.Applied, ma
 var inconsistent = (byte[])receipt.Clone();
 inconsistent[22 + 29] = 61; // v1 reply prefix and snapshot header precede OrderLimit
 peer.AcceptFrom(1, inconsistent);
+var contradictory = (byte[])receipt.Clone();
+contradictory[22 + 33] = 81; // Same version and requested value, different unloading limit.
+peer.AcceptFrom(1, contradictory);
 peer.Frame();
 Check(peer.State.OrderLimit == 65 && results.Count == 0, "False success without valid receipt");
 peer.AcceptFrom(1, receipt);
 peer.AcceptFrom(1, receipt);
 peer.Frame();
 Check(results.Single() == (order.CommandId, CommandResult.Applied, master.State.Version), "Matching receipt");
+Check(!peer.Submit(order), "Resubmitted against an obsolete editor version");
 Check(master.Submit(master.Command(SessionAction.SetUnloadingLimit, 82)), "Master submit");
 master.Frame();
 peer.AcceptFrom(1, master.Take(0));
@@ -88,6 +95,7 @@ var lost = master.Take(2);
 var duplicate = master.Take(2);
 Check(SessionReply.TryDecode(duplicate, out var id, out var code, out _) &&
     id == hire.CommandId && code == CommandResult.Duplicate && changes == 1, "Duplicate execution");
+peer.AcceptFrom(1, lost); // Queued but processed only after its deadline.
 now += 8001;
 peer.Frame();
 Check(uncertain.Single() == hire.CommandId && peer.Refreshing && !peer.Submit(hire), "Timeout unlocked writes");
@@ -96,6 +104,10 @@ Check(SessionReply.TryRequest(read, out _), "Timeout replayed mutation");
 peer.AcceptFrom(1, first);
 peer.AcceptFrom(1, lost);
 peer.AcceptFrom(1, master.Take(0));
+peer.Frame();
+Check(SessionReply.TryRequest(read, out var readId), "Invalid read nonce");
+Check(SessionReply.TryDecode(receipt, out _, out _, out var previous), "Unreadable receipt");
+peer.AcceptFrom(1, SessionReply.Encode(readId, null, previous));
 peer.Frame();
 Check(peer.Refreshing && results.Count == 1, "Delayed response falsely confirmed action");
 now += 3001;
@@ -164,6 +176,105 @@ for (int i = 0; i < 100; ++i) master.AcceptFrom(2, request);
 master.Frame();
 Check(master.Outbox.Count == 16, "Request rate limit");
 Console.WriteLine("PASS malformed packets and traffic bounds");
+
+int creations = 0, actions = 0;
+var warnings = new List<string>();
+using var bridge = new PhotonBridge(() =>
+{
+    creations++;
+    return new SessionHost(new EmployeeRoster(), (_, _) => { actions++; return true; });
+}, () => (51, 62, 0, 0), warnings.Add);
+OfflineMode = InRoom = true;
+bridge.Update();
+Check(!PhotonAuthority.IsLocalMaster && !PhotonAuthority.IsOfflineRoom && bridge.Current == null,
+    "Offline menu invented a shop");
+CurrentRoom = new Room(1);
+LocalPlayer = new Player(-1);
+bridge.Update();
+var solo = bridge.Current!.Value;
+Check(PhotonAuthority.IsLocalMaster && PhotonAuthority.IsOfflineRoom && bridge.IsHost &&
+    solo.OrderLimit == 51 && solo.UnloadingLimit == 62 && creations == 1, "Offline settings unavailable");
+Check(bridge.Submit(new SessionCommand(solo.SessionId, solo.Version, Guid.NewGuid(),
+    SessionAction.SetOrderLimit, 75)), "Solo submit");
+NetworkingClient = new LoadBalancingClient(1);
+LocalPlayer = MasterClient = new Player(0);
+bridge.Update();
+Check(bridge.Current?.OrderLimit == 75 && creations == 1 && Sent.Count == 0 &&
+    NetworkingClient.Handlers.Count == 0, "Solo depended on the network");
+InRoom = false;
+bridge.Update();
+Check(bridge.Current == null && !PhotonAuthority.IsLocalMaster, "Offline exit leaked authority");
+Console.WriteLine("PASS offline room without actor IDs or client, local queue, menu and exit");
+
+OfflineMode = false;
+InRoom = IsMasterClient = true;
+bridge.Update();
+Check(!PhotonAuthority.IsLocalMaster && bridge.Current == null, "Invalid online actor");
+CurrentRoom.Players[1] = LocalPlayer = MasterClient = new Player(1);
+CurrentRoom.Players[2] = new Player(2);
+IsMasterClient = false;
+bridge.Update();
+Check(!PhotonAuthority.IsLocalMaster && bridge.Current == null, "Inconsistent master flag");
+IsMasterClient = true;
+bridge.Update();
+var online = bridge.Current!.Value;
+Check(PhotonAuthority.IsLocalMaster && online.SessionId != solo.SessionId && online.OrderLimit == 51,
+    "Solo leaked into multiplayer");
+var handle = NetworkingClient.Handlers.Single();
+var hireData = SessionCodec.Encode(new SessionCommand(online.SessionId, online.Version, Guid.NewGuid(),
+    SessionAction.Hire, (long)EmployeeRole.Buyer));
+handle.Invoke(new(175, 2, new Il2CppStructArray<byte>(hireData)));
+Array.Clear(hireData); // PUN may recycle event buffers before Update.
+bridge.Update();
+Check(actions == 1 && bridge.Current?.Roster.BuyerHired == true && Sent.Count == 2 &&
+    Sent.All(e => e.Code == 175) && Sent[1].Options.TargetActors is [2], "Photon dispatch or receipt");
+var original = NetworkingClient;
+NetworkingClient = new LoadBalancingClient(2);
+bridge.Update();
+bridge.Update();
+Check(bridge.Current == null && creations == 2 && warnings.Count == 1, "Reinitialized an active host");
+CurrentRoom = new Room(2);
+bridge.Update();
+Check(original.Handlers.Count == 0 && bridge.IsHost && creations == 3, "New room could not start");
+var latest = bridge.Current!.Value;
+var intent = new SessionCommand(latest.SessionId, latest.Version, Guid.NewGuid(), SessionAction.Hire, 0);
+Check(bridge.Submit(intent), "Pending host action");
+var interrupted = new List<Guid>();
+bridge.Uncertain += interrupted.Add;
+MasterClient = new Player(2);
+IsMasterClient = false;
+bridge.Update();
+MasterClient = LocalPlayer;
+IsMasterClient = true;
+bridge.Update();
+Check(bridge.Current == null && actions == 1 && interrupted.Single() == intent.CommandId &&
+    warnings.Count == 2 && creations == 3, "Master migration replayed an action or restored a blank roster");
+
+CurrentRoom = new Room(3);
+LocalPlayer = new Player(2);
+IsMasterClient = false;
+bridge.Update();
+var priorClient = NetworkingClient;
+Check(bridge.Refreshing && Sent[^1].Options.TargetActors is [1] && priorClient.Handlers.Count == 1,
+    "No client handshake");
+NetworkingClient = null;
+bridge.Update();
+Check(!bridge.Refreshing && !bridge.IsHost && priorClient.Handlers.Count == 0,
+    "Client loss retained a subscription or state");
+NetworkingClient = new LoadBalancingClient(3);
+int sentBeforeRecovery = Sent.Count;
+bridge.Update();
+Check(bridge.Refreshing && Sent.Count == sentBeforeRecovery + 1 && Sent[^1].Options.TargetActors is [1],
+    "Client transport did not renew the handshake");
+MasterClient = LocalPlayer;
+IsMasterClient = true;
+NetworkingClient = new LoadBalancingClient(4);
+bridge.Update();
+Check(bridge.Current == null && creations == 3 && warnings.Count == 3,
+    "Changing the client bypassed migration checks");
+bridge.Dispose();
+Check(NetworkingClient.Handlers.Count == 0, "Photon subscription leaked");
+Console.WriteLine("PASS Photon authority, pooled packet, targeted reply, migration, room recovery and cleanup");
 
 sealed class Endpoint : SessionChannel
 {

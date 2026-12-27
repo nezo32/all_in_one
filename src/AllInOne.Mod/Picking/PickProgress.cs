@@ -24,6 +24,14 @@ internal sealed class PickProgress
     public int InBag(int id) => Order.Picked[id] + staged.GetValueOrDefault((id, PickerAction.TakeFromShelf))
         + staged.GetValueOrDefault((id, PickerAction.TakeFromWarehouse));
 
+    public bool Matches(IReadOnlyDictionary<int, int> items)
+    {
+        if (items.Count != Order.Requested.Count) return false;
+        foreach (var pair in Order.Requested)
+            if (!items.TryGetValue(pair.Key, out int units) || units != pair.Value) return false;
+        return true;
+    }
+
     // Native actions take one piece at a time, possibly from different slots.
     // Restore the pre-step view for the planner until it can commit the batch.
     public bool Advance(Func<int, (long Shelf, long Warehouse)> observe, Func<PickerStep, bool> performOne)

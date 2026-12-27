@@ -12,7 +12,7 @@ internal sealed class StreetSurvey
     private readonly StorageStreet street;
     private readonly Vector3 origin;
     private readonly NavMeshPath path = new();
-    private readonly List<Bounds> occupied = new();
+    private readonly List<(Bounds Box, Bounds Approach)> occupied = new();
     private readonly Dictionary<BoxSize, Bounds> shapes = new();
     private float side, height;
 
@@ -56,8 +56,14 @@ internal sealed class StreetSurvey
             if (!box || box.Data == null) return null;
             manifest.Existing(box.Data.UID);
             var bounds = box.Bounds;
-            if (!Valid(bounds.size)) return null;
-            survey.occupied.Add(bounds);
+            if (!Valid(bounds.size) || !float.IsFinite(bounds.center.sqrMagnitude)) return null;
+            // The new batch may use a different box size and therefore a
+            // different grid. Keep the original forward approaches clear.
+            const float lane = DeliverySurvey.AisleMm / 1000f;
+            var approach = new Bounds(
+                new Vector3(bounds.center.x, bounds.min.y + 1, bounds.max.z + lane * .5f),
+                new Vector3(Math.Max(bounds.size.x, .7f), 2, lane));
+            survey.occupied.Add((bounds, approach));
         }
         return survey;
     }
@@ -134,7 +140,8 @@ internal sealed class StreetSurvey
         var box = new Bounds(center, extents * 2);
         var lane = new Bounds(laneCenter, laneExtents * 2);
         foreach (var other in occupied)
-            if (other.Intersects(box) || other.Intersects(lane)) return null;
+            if (other.Box.Intersects(box) || other.Box.Intersects(lane) ||
+                other.Approach.Intersects(box)) return null;
         if (Physics.CheckBox(center, extents, Quaternion.identity, -1, QueryTriggerInteraction.Ignore) ||
             Physics.CheckBox(laneCenter, laneExtents, Quaternion.identity, -1, QueryTriggerInteraction.Ignore))
             return null;

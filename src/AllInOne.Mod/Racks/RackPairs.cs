@@ -39,6 +39,19 @@ internal sealed class RackPairs
     public int Revision { get; private set; }
     public bool Contains(RackPair pair) => pairs.Contains(pair);
 
+    // A promoted client inherits its last confirmed snapshot. Other members
+    // must accept that baseline even if they saw a later edit from the old host.
+    public void ChangeMaster(bool promoted)
+    {
+        if (promoted)
+            Revision = Revision == int.MaxValue ? 1 : Revision + 1;
+        else
+        {
+            pairs.Clear();
+            Revision = 0;
+        }
+    }
+
     public RackPair Find(int view)
     {
         foreach (var pair in pairs)

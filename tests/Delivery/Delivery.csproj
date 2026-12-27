@@ -6,7 +6,6 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../../src/AllInOne.Core/Logistics/DeliveryGrid.cs" />
     <Compile Include="../../src/AllInOne.Mod/Delivery/DeliverySurvey.cs" />
   </ItemGroup>
 </Project>

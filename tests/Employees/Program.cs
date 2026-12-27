@@ -11,6 +11,7 @@ Run("budget, reserve and delivery", Funding);
 Run("shelf first, pack, hand off", Picking);
 Run("waiting, resumption and turnover", Waiting);
 Run("stock changes during picking", Interrupted);
+Run("uncertain acceptance, withdrawal, packing and handoff are never replayed", UncertainPicker);
 Run("invalid data and arithmetic limits", Boundaries);
 
 static void Run(string name, Action test)
@@ -224,6 +225,40 @@ static void Interrupted()
     Check(picker.TryAdvance(step => step.Action == PickerAction.Pack));
     Check(picker.TryAdvance(step => step.Action == PickerAction.HandOff));
     Check(!picker.TryAdvance(Unexpected));
+}
+
+static void UncertainPicker()
+{
+    var roster = new EmployeeRoster();
+    Check(roster.TryHire(Picker, "hire"));
+    var stock = new EmployeeStock();
+    stock.Set(new ProductStock(7, 0, 1, 1, shelf: 10));
+    var picker = new OnlinePicker(roster, stock);
+    var items = new Dictionary<int, int> { [7] = 1 };
+    Reject<TimeoutException>(() => picker.TryAccept("accept", items, _ => throw new TimeoutException()));
+    Check(picker["accept"].Status == OnlineOrderStatus.Uncertain);
+    Check(!picker.TryAccept("accept", items, Unexpected));
+    foreach (var action in new[] { PickerAction.TakeFromShelf, PickerAction.Pack, PickerAction.HandOff })
+    {
+        string id = action.ToString();
+        Check(picker.TryAccept(id, items, _ => true));
+        if (action != PickerAction.TakeFromShelf)
+            Check(picker.TryAdvance(s => s.Action == PickerAction.TakeFromShelf));
+        if (action == PickerAction.HandOff) Check(picker.TryAdvance(s => s.Action == PickerAction.Pack));
+        int calls = 0;
+        Reject<TimeoutException>(() => picker.TryAdvance(s =>
+        {
+            Check(s.Order.OrderId == id && s.Action == action && ++calls == 1);
+            throw new TimeoutException();
+        }));
+        Check(picker[id].Status == OnlineOrderStatus.Uncertain && calls == 1);
+        Check(!picker.TryAdvance(Unexpected));
+        Check(!picker.TryAccept(id, items, Unexpected));
+    }
+    Check(picker.TryAccept("next", items, _ => true));
+    for (int i = 0; i < 3; ++i) Check(picker.TryAdvance(s => s.Order.OrderId == "next"));
+    Check(picker["next"].Status == OnlineOrderStatus.HandedOff);
+    Check(stock[7][Shelf] == 7);
 }
 
 static void Boundaries()

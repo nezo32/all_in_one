@@ -13,8 +13,8 @@ foreach (var price in new[] { float.NaN, float.PositiveInfinity, -1f, 0f, 0.001f
     Check(!StaffFunds.TryPrice(price, out _));
 Check(StaffFunds.TryPrice(123.45f, out long cost) && cost == 12345);
 
-var funds = new StaffFunds();
 var roster = new EmployeeRoster();
+var funds = new StaffFunds(roster.Ledger);
 var visible = new HashSet<EmployeeRole>();
 float balance = 1000;
 int charges = 0;
@@ -22,6 +22,7 @@ bool navReady = false;
 bool Charge(long cents) => funds.TryDebit(cents, () => balance, amount =>
 {
     charges++;
+    StaffFunds.Observe(-amount, true, false);
     balance -= amount;
 });
 var host = new SessionHost(roster, (role, hire) => hire
@@ -66,7 +67,7 @@ balance = 100;
 Check(!funds.TryDebit(1000, () => balance, _ => charges++));
 Check(funds.Uncertain && !Charge(1000) && charges == 9);
 bool cleaned = false;
-var interrupted = new StaffFunds();
+var interrupted = new StaffFunds(new ShopLedger());
 try
 {
     interrupted.TryHire(() => true, () =>
@@ -77,6 +78,40 @@ catch (TimeoutException) { }
 Check(cleaned && interrupted.Uncertain && !interrupted.TryDebit(1000, () => balance, _ => charges++));
 Check(charges == 9);
 Console.WriteLine("PASS affordability, precision, missing confirmation, no replay after timeout");
+
+var ledger = new ShopLedger();
+var payments = new StaffFunds(ledger);
+balance = 100;
+int attempts = 0;
+bool Payroll(long cents) => payments.TryDebit(cents, () =>
+{
+    Check(!payments.TryDebit(100, () => balance, _ => attempts++));
+    return balance;
+}, amount =>
+{
+    StaffFunds.Observe(-amount, true, false);
+    attempts++;
+    balance -= amount;
+});
+var first = new EmployeeRoster(ledger);
+Check(first.TryHire(EmployeeRole.Buyer, "first") && first.TryPay(EmployeeRole.Buyer, 7, 1500, Payroll));
+var next = new EmployeeRoster(ledger);
+Check(next.TryHire(EmployeeRole.Buyer, "next") && !next.TryPay(EmployeeRole.Buyer, 7, 1500, Payroll));
+Check(next.TryPay(EmployeeRole.Buyer, 8, 1500, Payroll) && attempts == 2);
+Check(!payments.TryHire(() =>
+{
+    Check(!payments.TryHire(() => true, () => Payroll(1000), () => throw new Exception()));
+    return true;
+}, () => payments.TryDebit(1000, () => balance, amount =>
+{
+    attempts++;
+    StaffFunds.Observe(-amount, true, false);
+}), () => attempts++));
+balance -= 10;
+Check(attempts == 4 && ledger.Uncertain && !next.TryPay(EmployeeRole.Buyer, 9, 1500, Payroll));
+Check(!new StaffFunds(ledger).TryDebit(1000, () => balance, _ => attempts++));
+Check(attempts == 4 && balance == 60);
+Console.WriteLine("PASS delayed hire, recursive checks, shared payroll and pending debit after rejoin");
 
 var id = Guid.NewGuid();
 var pose = new StaffPose(EmployeeRole.Picker, 98, -1, 2, 3, 90, 0.53f, true, 42);

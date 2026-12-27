@@ -1,6 +1,7 @@
 extern alias unity;
 
 using System;
+using AllInOne.Mod.Network;
 using HarmonyLib;
 using Photon.Pun;
 using unity::UnityEngine;
@@ -14,6 +15,7 @@ internal sealed class DeliveryController : IDisposable
     private readonly Action<string> log;
     private static DeliveryController? active;
     private IntPtr room;
+    private bool offline;
     private int thread;
     private bool delivering;
     private DeliveryManifest? manifest;
@@ -48,14 +50,13 @@ internal sealed class DeliveryController : IDisposable
     {
         if (active != this) return;
         thread = Environment.CurrentManagedThreadId;
-        room = isHost() && PhotonNetwork.InRoom && PhotonNetwork.CurrentRoom != null
+        offline = PhotonAuthority.IsOfflineRoom;
+        room = isHost() && PhotonAuthority.IsLocalMaster
             ? PhotonNetwork.CurrentRoom.Pointer : IntPtr.Zero;
     }
 
-    private bool Authorized() => room != IntPtr.Zero && isHost() && PhotonNetwork.InRoom &&
-        room == PhotonNetwork.CurrentRoom?.Pointer && PhotonNetwork.IsMasterClient &&
-        PhotonNetwork.LocalPlayer?.ActorNumber is > 0 &&
-        PhotonNetwork.LocalPlayer.ActorNumber == PhotonNetwork.MasterClient?.ActorNumber;
+    private bool Authorized() => room != IntPtr.Zero && isHost() && PhotonAuthority.IsLocalMaster &&
+        offline == PhotonAuthority.IsOfflineRoom && room == PhotonNetwork.CurrentRoom?.Pointer;
 
     private static void Begin(DeliveryManager __instance, CartData __0, ref bool __state)
     {

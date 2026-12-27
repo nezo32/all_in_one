@@ -10,7 +10,7 @@ using BepInEx.Unity.IL2CPP;
 
 namespace AllInOne.Mod;
 
-[BepInPlugin("sms.allinone", "All In One", "0.1.0")]
+[BepInPlugin("sms.allinone", "All In One", PluginVersion.Value)]
 public sealed class Plugin : BasePlugin
 {
     private LimitAdapter? limits;
@@ -22,11 +22,17 @@ public sealed class Plugin : BasePlugin
     {
         if (limits != null) return;
         // Both binaries must match on the host and every client, even in development builds.
-        var modId = typeof(Plugin).Module.ModuleVersionId;
-        var coreId = typeof(EmployeeRoster).Module.ModuleVersionId;
-        Log.LogInfo($"All In One loaded. Mod MVID={modId:D}, Core MVID={coreId:D}");
         try
         {
+            var core = typeof(EmployeeRoster).Assembly;
+            if (core.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion != PluginVersion.Value)
+            {
+                Log.LogError("All In One version mismatch. Install the matching Core and Mod DLLs.");
+                return;
+            }
+            var modId = typeof(Plugin).Module.ModuleVersionId;
+            var coreId = core.ManifestModule.ModuleVersionId;
+            Log.LogInfo($"All In One loaded. Mod MVID={modId:D}, Core MVID={coreId:D}");
             var game = Assembly.Load("Assembly-CSharp");
             var range = new AcceptableValueRange<int>(0, int.MaxValue);
             order = Config.Bind("Logistics", "OrderLimit", 0, new ConfigDescription(
@@ -40,7 +46,7 @@ public sealed class Plugin : BasePlugin
         }
         catch (Exception error)
         {
-            Log.LogError($"Product box limits unavailable. {error.GetBaseException().Message}");
+            Log.LogError($"Product box limits unavailable. {error.GetBaseException().GetType().Name}.");
             Unload();
             return;
         }
@@ -60,6 +66,8 @@ public sealed class Plugin : BasePlugin
     }
 
     internal OrderLimits LocalLimits() => new(order!.Value, unloading!.Value);
+
+    internal void ReportReady(string role) => Log.LogInfo($"All In One shop session ready ({role}).");
 
     private void LocalChanged(object? sender, EventArgs args)
     {

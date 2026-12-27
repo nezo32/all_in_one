@@ -1,6 +1,10 @@
 #Requires -Version 7.3
-[CmdletBinding()]
-param([string] $LoaderZip)
+[CmdletBinding(DefaultParameterSetName = 'Build')]
+param(
+    [string] $LoaderZip,
+    [Parameter(ParameterSetName = 'Build')] [string] $ReleasePath = "$PSScriptRoot/../../src/AllInOne.Mod/bin/Release/net6.0",
+    [Parameter(ParameterSetName = 'Package', Mandatory)] [string] $PackagePath
+)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -14,7 +18,13 @@ $release = 'src/AllInOne.Mod/bin/Release/net6.0'
 $scriptPath = Join-Path $root 'scripts/install.ps1'
 $backups = Join-Path $root 'backups'
 $archive = Join-Path $root 'loader.zip'
-$template = Get-Content -LiteralPath "$repo/scripts/install.ps1" -Raw
+$templateRoot = $repo
+if ($PackagePath) {
+    $templateRoot = $PackagePath
+    $release = 'BepInEx/plugins/AllInOne'
+    $ReleasePath = Join-Path $PackagePath $release
+}
+$template = Get-Content -LiteralPath "$templateRoot/scripts/install.ps1" -Raw
 $params = @{ GamePath = $game; BackupRoot = $backups; LoaderZip = $archive }
 
 function Assert-True([bool] $Test, [string] $Description) {
@@ -59,7 +69,7 @@ try {
     $null = New-Item -ItemType Directory -Path $root
     $null = New-Item -ItemType Directory -Path "$root/scripts", "$root/$release", (Split-Path "$game/$metadata") -Force
     foreach ($name in 'AllInOne.Mod.dll', 'AllInOne.Core.dll') {
-        [IO.File]::Copy("$repo/$release/$name", "$root/$release/$name")
+        [IO.File]::Copy("$ReleasePath/$name", "$root/$release/$name")
     }
     if ($LoaderZip) { Copy-Item -LiteralPath $LoaderZip -Destination $archive }
     else {
@@ -75,6 +85,19 @@ try {
     Set-FixtureScript -ProcessName (Get-Process -Id $PID).ProcessName
     Assert-Rejected { & $scriptPath @params } 'Game is running'
     Set-FixtureScript
+    if ($PackagePath) {
+        $sums = "$root/SHA256SUMS.txt"
+        Assert-Rejected { & $scriptPath @params } 'SHA256SUMS.txt'
+        [IO.File]::Copy("$PackagePath/SHA256SUMS.txt", $sums)
+        Add-Content -LiteralPath $sums -Value (Get-Content -LiteralPath $sums)[0]
+        Assert-Rejected { & $scriptPath @params } 'duplicate SHA256SUMS'
+        [IO.File]::Copy("$PackagePath/SHA256SUMS.txt", $sums, $true)
+        $core = "$root/$release/AllInOne.Core.dll"
+        [IO.File]::AppendAllText($core, 'corrupt')
+        Assert-Rejected { & $scriptPath @params } 'Package SHA-256 mismatch'
+        [IO.File]::Copy("$ReleasePath/AllInOne.Core.dll", $core, $true)
+        Assert-True (!(Test-Path -LiteralPath $backups)) 'package preflight before backup or download'
+    }
     Assert-Rejected { & $scriptPath -GamePath $game -BackupRoot "$game/backup" } 'outside the game'
     $link = Join-Path $root 'backup-link'
     $null = New-Item -ItemType Junction -Path $link -Target $game

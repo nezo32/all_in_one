@@ -39,10 +39,8 @@ public sealed class Buyer
 {
     private readonly EmployeeRoster roster;
     private readonly EmployeeStock stock;
-    private readonly HashSet<string> placed = new(StringComparer.Ordinal);
-
-    public int? Day { get; private set; }
-    public long SpentToday { get; private set; }
+    public int? Day => roster.Ledger.Day;
+    public long SpentToday => roster.Ledger.Spent;
 
     public Buyer(EmployeeRoster roster, EmployeeStock stock)
     {
@@ -64,11 +62,12 @@ public sealed class Buyer
         if (maxBoxes < 0) throw new ArgumentOutOfRangeException(nameof(maxBoxes));
         if (deliveryFee < 0) throw new ArgumentOutOfRangeException(nameof(deliveryFee));
         if (placeOrder == null) throw new ArgumentNullException(nameof(placeOrder));
-        if (roster.Applying || day < Day || placed.Contains(orderId)) return false;
+        var ledger = roster.Ledger;
+        if (roster.Applying || ledger.Uncertain || day < Day || ledger.Placed.Contains(orderId)) return false;
         if (Day != day)
         {
-            Day = day;
-            SpentToday = 0;
+            ledger.Day = day;
+            ledger.Spent = 0;
         }
 
         if (!roster.IsHired(EmployeeRole.Buyer) || balance <= reserve || SpentToday >= dailyBudget)
@@ -100,8 +99,8 @@ public sealed class Buyer
         var order = new PurchaseOrder(orderId, lines, boxes, cost);
         if (!roster.Confirm(() => placeOrder(order))) return false;
 
-        placed.Add(orderId);
-        SpentToday += cost;
+        ledger.Placed.Add(orderId);
+        ledger.Spent += cost;
         foreach (var line in lines)
             stock[line.ProductId].Adjust(StockArea.Transit, line.Units);
         return true;

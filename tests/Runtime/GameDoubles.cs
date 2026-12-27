@@ -9,19 +9,20 @@ using AllInOne.Mod.Network;
 internal static class Trace
 {
     public static readonly List<string> Events = new();
-    public static bool FailPurchase, FailConstruction;
+    public static bool FailPurchase, FailConstruction, FailReport;
     public static void Record(string message) => Events.Add(message);
 }
 
-namespace Photon.Pun
+internal static class MoneyManager
 {
-    internal record Player(int ActorNumber);
-    internal static class PhotonNetwork
-    {
-        public static bool InRoom, IsMasterClient;
-        public static Player LocalPlayer => new(IsMasterClient ? 1 : 2);
-        public static Player MasterClient => new(1);
-    }
+    public static bool HasInstance;
+}
+
+internal class PlayerManager
+{
+    public static readonly PlayerManager Instance = new();
+    public static bool HasInstance => true;
+    public bool LocalPlayer;
 }
 
 namespace AllInOne.Mod
@@ -36,29 +37,11 @@ namespace AllInOne.Mod
         }
         public void RestoreLocalLimits() => Trace.Record("restore");
         public void Unload() => Trace.Record("unload");
-    }
-}
-
-namespace AllInOne.Mod.Network
-{
-    internal class PhotonBridge : SessionChannel, IDisposable
-    {
-        public static PhotonBridge Instance = null!;
-        public Action? Next;
-        public PhotonBridge(Func<SessionHost> host, Func<(int, int, long, long)> defaults, Action<string> log)
-            : base(host, defaults, () => 100) => Instance = this;
-        protected override bool IsMember(int actor) => true;
-        protected override bool Send(int target, byte[] data) => true;
-        public void Join(int actor) => Enter(actor, 1);
-        public void Exit() => Leave();
-        public void Update()
+        public void ReportReady(string role)
         {
-            Trace.Record("network");
-            Next?.Invoke();
-            Next = null;
-            Tick();
+            if (Trace.FailReport) throw new InvalidOperationException("private");
+            Trace.Record($"ready:{role}");
         }
-        public void Dispose() { Trace.Record("network disposed"); Leave(); }
     }
 }
 
@@ -101,8 +84,10 @@ namespace AllInOne.Mod.UI
 {
     internal class ShopPanel : IDisposable
     {
+        public static PhotonBridge Bridge = null!;
         public ShopPanel(PhotonBridge bridge, Action<string> log)
         {
+            Bridge = bridge;
             if (Trace.FailConstruction) throw new InvalidOperationException();
         }
         public void Update() => Trace.Record("panel");

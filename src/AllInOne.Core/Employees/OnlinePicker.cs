@@ -4,7 +4,7 @@ using System.Collections.ObjectModel;
 
 namespace AllInOne.Core.Employees;
 
-public enum OnlineOrderStatus { Accepted, Waiting, Picking, Packed, HandedOff }
+public enum OnlineOrderStatus { Accepted, Waiting, Picking, Packed, HandedOff, Uncertain }
 public enum PickerAction { TakeFromShelf, TakeFromWarehouse, Pack, HandOff }
 
 public sealed class OnlineOrder
@@ -81,7 +81,16 @@ public sealed class OnlinePicker
         if (accept == null) throw new ArgumentNullException(nameof(accept));
         if (!roster.IsHired(EmployeeRole.Picker) || orders.ContainsKey(orderId)) return false;
         var order = new OnlineOrder(orderId, items);
-        if (!roster.Confirm(() => accept(order))) return false;
+        try
+        {
+            if (!roster.Confirm(() => accept(order))) return false;
+        }
+        catch
+        {
+            order.Status = OnlineOrderStatus.Uncertain;
+            orders.Add(orderId, order);
+            throw;
+        }
         orders.Add(orderId, order);
         pending.Add(order);
         return true;
@@ -106,7 +115,18 @@ public sealed class OnlinePicker
             }
 
             var step = next.Value;
-            if (!roster.Confirm(() => perform(step))) return false;
+            try
+            {
+                if (!roster.Confirm(() => perform(step))) return false;
+            }
+            catch
+            {
+                // An exception can occur after the native side effect. Keep the
+                // ID claimed, but never replay this step or starve other orders.
+                order.Status = OnlineOrderStatus.Uncertain;
+                pending.RemoveAt(i);
+                throw;
+            }
             order.CompletedSteps++;
             switch (step.Action)
             {
