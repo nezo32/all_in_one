@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using AllInOne.Core.Employees;
+using AllInOne.Core.Persistence;
 using AllInOne.Core.Session;
 using AllInOne.Mod.Staff;
 
@@ -112,6 +113,28 @@ Check(attempts == 4 && ledger.Uncertain && !next.TryPay(EmployeeRole.Buyer, 9, 1
 Check(!new StaffFunds(ledger).TryDebit(1000, () => balance, _ => attempts++));
 Check(attempts == 4 && balance == 60);
 Console.WriteLine("PASS delayed hire, recursive checks, shared payroll and pending debit after rejoin");
+
+var checkpoint = new ShopState();
+var current = SessionHost.Restore(null, (_, _) => true);
+Check(current.Roster.TryHire(EmployeeRole.Picker, "picker"));
+var salary = new StaffFunds(current.Roster.Ledger);
+float cash = 100;
+Check(current.TryPay(EmployeeRole.Picker, 9, 1500, cents =>
+    salary.TryDebit(cents, () => cash, amount =>
+    {
+        StaffFunds.Observe(-amount, true, false);
+        cash -= amount;
+        current.Capture(checkpoint);
+    })));
+var interruptedPay = SessionHost.Restore(checkpoint, (_, _) => throw new Exception());
+Check(interruptedPay.Roster.Ledger.Uncertain && !interruptedPay.TryPay(EmployeeRole.Picker, 9, 1500,
+    _ => throw new Exception()));
+current.Capture(checkpoint);
+var paid = SessionHost.Restore(checkpoint, (_, _) => throw new Exception());
+Check(!paid.Roster.Ledger.Uncertain && paid.Snapshot().Roster.PickerPaidPeriod == 9);
+Check(!paid.TryPay(EmployeeRole.Picker, 9, 1500, _ => throw new Exception()) && cash == 85);
+Check(interruptedPay.Roster.Ledger.Uncertain);
+Console.WriteLine("PASS nested payroll save, settled snapshot and no repeat debit");
 
 var id = Guid.NewGuid();
 var pose = new StaffPose(EmployeeRole.Picker, 98, -1, 2, 3, 90, 0.53f, true, 42);

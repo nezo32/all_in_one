@@ -3,7 +3,8 @@
 param(
     [Parameter(Mandatory)] [string] $PackagePath,
     [Parameter(Mandatory)] [string] $ReleasePath,
-    [string] $LoaderZip
+    [string] $LoaderZip,
+    [string[]] $PreviousPath
 )
 
 Set-StrictMode -Version Latest
@@ -64,6 +65,9 @@ try {
     & "$repo/tests/Installer/Run.ps1" -LoaderZip $LoaderZip -ReleasePath $release
     & "$repo/tests/Installer/Run.ps1" -LoaderZip $LoaderZip -PackagePath $root
     & "$repo/tests/Update/Run.ps1" -ReleasePath "$root/$plugins"
+    foreach ($previous in $PreviousPath) {
+        & "$repo/tests/Update/Run.ps1" -ReleasePath "$root/$plugins" -PreviousPath $previous
+    }
 }
 finally {
     if (Test-Path -LiteralPath $root) {

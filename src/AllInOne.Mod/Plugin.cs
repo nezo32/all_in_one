@@ -15,7 +15,7 @@ public sealed class Plugin : BasePlugin
 {
     private LimitAdapter? limits;
     private ConfigEntry<int>? order, unloading;
-    private bool synchronized;
+    private OrderLimits? synchronized;
     private Action? detach;
 
     public override void Load()
@@ -55,6 +55,7 @@ public sealed class Plugin : BasePlugin
         if (IL2CPPChainloader.Instance == null) return;
         try
         {
+            SetPurchaseGuard(static () => false);
             detach = GameLoop.Attach(this, message => Log.LogWarning(message));
             Log.LogInfo("All In One game loop attached.");
         }
@@ -67,25 +68,31 @@ public sealed class Plugin : BasePlugin
 
     internal OrderLimits LocalLimits() => new(order!.Value, unloading!.Value);
 
+    internal void SetPurchaseGuard(Func<bool> guard) => limits?.SetPurchaseGuard(guard);
+
+    internal bool MatchesSynchronizedLimits(int orderLimit, int unloadingLimit) =>
+        synchronized is { } current && current.OrderLimit == orderLimit && current.ZoneLimit == unloadingLimit;
+
     internal void ReportReady(string role) => Log.LogInfo($"All In One shop session ready ({role}).");
 
     private void LocalChanged(object? sender, EventArgs args)
     {
-        if (!synchronized) limits?.Update(LocalLimits());
+        if (!synchronized.HasValue) limits?.Update(LocalLimits());
     }
 
     // The session owner calls these on the game thread. Keep local defaults intact on disk.
     public bool ApplySynchronizedLimits(int orderLimit, int unloadingLimit)
     {
         if (orderLimit < 0 || unloadingLimit < 0 || limits == null) return false;
-        if (!limits.Update(new OrderLimits(orderLimit, unloadingLimit))) return false;
-        synchronized = true;
+        var next = new OrderLimits(orderLimit, unloadingLimit);
+        if (!limits.Update(next)) return false;
+        synchronized = next;
         return true;
     }
 
     public void RestoreLocalLimits()
     {
-        synchronized = false;
+        synchronized = null;
         limits?.Update(LocalLimits());
     }
 
@@ -102,7 +109,7 @@ public sealed class Plugin : BasePlugin
         }
         if (order != null) order.SettingChanged -= LocalChanged;
         if (unloading != null) unloading.SettingChanged -= LocalChanged;
-        synchronized = false;
+        synchronized = null;
         var installed = limits;
         limits = null;
         try { installed?.Dispose(); }

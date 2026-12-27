@@ -8,6 +8,7 @@
   <ItemGroup>
     <Compile Include="../../src/AllInOne.Core/Employees/EmployeeRoster.cs" />
     <Compile Include="../../src/AllInOne.Core/Session/*.cs" />
+    <Compile Include="../../src/AllInOne.Core/Persistence/ShopState.cs" />
     <Compile Include="../../src/AllInOne.Mod/Staff/StaffFunds.cs" />
     <Compile Include="../../src/AllInOne.Mod/Staff/StaffPose.cs" />
   </ItemGroup>

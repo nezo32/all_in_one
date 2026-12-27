@@ -1,0 +1,166 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Security.Cryptography;
+using System.Text;
+using AllInOne.Core.Employees;
+
+namespace AllInOne.Core.Persistence;
+
+internal static class SaveCodec
+{
+    private const int Magic = 0x534f4941; // AIOS
+    private const int Version = 1;
+    private const int ChecksumLength = 32;
+    private const int MaxEntries = ShopLedger.MaxEntries, MaxIdBytes = ShopLedger.MaxIdBytes, MaxPairs = 512;
+    private const int MaxProgress = 1024 * 1024;
+    internal const int MaxSize = 8 * 1024 * 1024;
+    private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
+
+    private static void Require(bool condition)
+    {
+        if (!condition) throw new InvalidDataException();
+    }
+
+    private static void Validate(ShopState state)
+    {
+        Require(state.OrderLimit >= 0 && state.UnloadingLimit >= 0 &&
+            state.DailyBudget >= 0 && state.MinimumBalance >= 0 && state.Spent >= 0 &&
+            (state.Day.HasValue ? state.Day >= 0 : state.Spent == 0));
+        // Lowering a budget below today's spending must not invalidate the snapshot.
+        Require(state.Placed.Count <= MaxEntries && state.Invoices.Count <= MaxEntries &&
+            state.Tickets.Count <= MaxEntries && state.Racks.Count <= MaxPairs &&
+            state.PickerState != null && state.PickerState.Length <= MaxProgress);
+        foreach (var ticket in state.Tickets)
+            Require(ticket.Day >= 0 && float.IsFinite(ticket.Time));
+        var used = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var pair in state.Racks)
+            Require(used.Add(pair.Left) && used.Add(pair.Right));
+    }
+
+    internal static byte[] Encode(SaveKey key, ShopState state)
+    {
+        Validate(state);
+        using var stream = new MemoryStream();
+        using var writer = new BinaryWriter(stream);
+        writer.Write(Magic);
+        writer.Write(Version);
+        writer.Write(Encoding.ASCII.GetBytes(key.Token));
+        writer.Write(state.OrderLimit);
+        writer.Write(state.UnloadingLimit);
+        writer.Write(state.DailyBudget);
+        writer.Write(state.MinimumBalance);
+        writer.Write((byte)((state.Roster.BuyerHired ? 1 : 0) | (state.Roster.PickerHired ? 2 : 0) |
+            (state.Uncertain ? 4 : 0) | (state.PickerUncertain ? 8 : 0)));
+        writer.Write(state.Roster.BuyerPaidPeriod ?? -1);
+        writer.Write(state.Roster.PickerPaidPeriod ?? -1);
+        writer.Write(state.Day ?? -1);
+        writer.Write(state.Spent);
+        WriteIds(writer, state.Placed);
+        WriteIds(writer, state.Invoices);
+        writer.Write(state.Tickets.Count);
+        foreach (var ticket in state.Tickets)
+        {
+            writer.Write(ticket.Id);
+            writer.Write(ticket.Day);
+            writer.Write(ticket.Time);
+        }
+        writer.Write(state.PickerState.Length);
+        writer.Write(state.PickerState);
+        writer.Write(state.Racks.Count);
+        foreach (var pair in state.Racks)
+        {
+            WriteId(writer, pair.Left);
+            WriteId(writer, pair.Right);
+        }
+        Require(stream.Length + ChecksumLength <= MaxSize);
+        using var hash = SHA256.Create();
+        writer.Write(hash.ComputeHash(stream.GetBuffer(), 0, (int)stream.Length));
+        return stream.ToArray();
+    }
+
+    internal static SaveRead Decode(SaveKey key, byte[] data, out ShopState? result)
+    {
+        result = null;
+        Require(data.Length >= 8 + ChecksumLength && data.Length <= MaxSize);
+        int length = data.Length - ChecksumLength;
+        using var stream = new MemoryStream(data, 0, length, false);
+        using var reader = new BinaryReader(stream);
+        Require(reader.ReadInt32() == Magic);
+        if (reader.ReadInt32() != Version) return SaveRead.Unsupported;
+        using var hash = SHA256.Create();
+        Require(data.AsSpan(length).SequenceEqual(hash.ComputeHash(data, 0, length)));
+        Require(reader.ReadBytes(key.Token.Length).AsSpan().SequenceEqual(Encoding.ASCII.GetBytes(key.Token)));
+        var state = new ShopState
+        {
+            OrderLimit = reader.ReadInt32(),
+            UnloadingLimit = reader.ReadInt32(),
+            DailyBudget = reader.ReadInt64(),
+            MinimumBalance = reader.ReadInt64()
+        };
+        int flags = reader.ReadByte();
+        Require(flags < 16);
+        state.Roster = new RosterSnapshot((flags & 1) != 0, (flags & 2) != 0, ReadDay(reader), ReadDay(reader));
+        state.Uncertain = (flags & 4) != 0;
+        state.PickerUncertain = (flags & 8) != 0;
+        state.Day = ReadDay(reader);
+        state.Spent = reader.ReadInt64();
+        ReadIds(reader, state.Placed);
+        ReadIds(reader, state.Invoices);
+        int count = ReadCount(reader, MaxEntries);
+        for (int i = 0; i < count; i++)
+            Require(state.Tickets.Add((reader.ReadInt32(), reader.ReadInt32(), reader.ReadSingle())));
+        state.PickerState = reader.ReadBytes(ReadCount(reader, MaxProgress));
+        count = ReadCount(reader, MaxPairs);
+        for (int i = 0; i < count; i++)
+            state.Racks.Add((ReadId(reader), ReadId(reader)));
+        Require(stream.Position == length);
+        Validate(state);
+        result = state;
+        return SaveRead.Loaded;
+    }
+
+    private static int? ReadDay(BinaryReader reader)
+    {
+        int day = reader.ReadInt32();
+        Require(day >= -1);
+        return day == -1 ? null : day;
+    }
+
+    private static int ReadCount(BinaryReader reader, int maximum)
+    {
+        int count = reader.ReadInt32();
+        Require(count >= 0 && count <= maximum);
+        return count;
+    }
+
+    private static void WriteIds(BinaryWriter writer, HashSet<string> ids)
+    {
+        writer.Write(ids.Count);
+        foreach (var id in ids) WriteId(writer, id);
+    }
+
+    private static void WriteId(BinaryWriter writer, string id)
+    {
+        Require(!string.IsNullOrWhiteSpace(id) && id.Length <= MaxIdBytes &&
+            Utf8.GetByteCount(id) <= MaxIdBytes && writer.BaseStream.Position < MaxSize);
+        var data = Utf8.GetBytes(id);
+        writer.Write((ushort)data.Length);
+        writer.Write(data);
+    }
+
+    private static void ReadIds(BinaryReader reader, HashSet<string> ids)
+    {
+        int count = ReadCount(reader, MaxEntries);
+        for (int i = 0; i < count; i++) Require(ids.Add(ReadId(reader)));
+    }
+
+    private static string ReadId(BinaryReader reader)
+    {
+        int length = reader.ReadUInt16();
+        Require(length <= MaxIdBytes);
+        string id = Utf8.GetString(reader.ReadBytes(length));
+        Require(!string.IsNullOrWhiteSpace(id));
+        return id;
+    }
+}

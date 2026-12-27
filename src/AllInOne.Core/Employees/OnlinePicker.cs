@@ -96,6 +96,23 @@ public sealed class OnlinePicker
         return true;
     }
 
+    // The host has verified the unique labelled world bag and its entire
+    // contents. Rebuild only the handoff step, without a stock adjustment.
+    public bool TryResumePacked(string orderId, IReadOnlyDictionary<int, int> requested,
+        IReadOnlyDictionary<int, int> contents)
+    {
+        if (contents.Count != requested.Count || !TryAccept(orderId, requested, order =>
+            {
+                foreach (var pair in order.Requested)
+                    if (!contents.TryGetValue(pair.Key, out int count) || count != pair.Value) return false;
+                return true;
+            })) return false;
+        var order = orders[orderId];
+        foreach (var pair in order.Requested) order.Take(pair.Key, pair.Value);
+        order.Status = OnlineOrderStatus.Packed;
+        return true;
+    }
+
     /// <summary>
     /// Execute at most one host action. An incomplete native action returns false. The adapter
     /// confirms a step only once its stock change, packing or dispatch has actually succeeded.

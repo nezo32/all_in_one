@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using AllInOne.Mod;
 using BepInEx;
@@ -36,6 +37,66 @@ if (typeof(Box).Assembly.GetName().Name != "Assembly-CSharp")
     return;
 }
 Check(cart.TryAddProduct(new(51), SalesType.PRODUCT), "default order");
+// Exercise the internal hook contract without loading the Unity runtime.
+var adapter = typeof(Plugin).GetField("limits", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(plugin)!;
+var guard = adapter.GetType().GetMethod("SetPurchaseGuard")!;
+bool confirmed = false;
+void SetGuard(Func<bool>? predicate) => guard.Invoke(adapter, new object?[] { predicate });
+SetGuard(() => confirmed);
+var guarded = new MarketShoppingCart { Products = 1 };
+var remote = new NetworkMarketShoppingCart(guarded);
+void Blocked(string scope)
+{
+    int calls = guarded.NetworkCalls, requests = remote.Requests, responses = remote.Responses;
+    guarded.Completed = false;
+    guarded.Purchase(false);
+    guarded.PurchaseNetwork(true);
+    remote.Purchase_Request(false);
+    remote.Purchase_Response(true);
+    Check(!guarded.Completed && guarded.NetworkCalls == calls && remote.Requests == requests &&
+        remote.Responses == responses && guarded.Products == 1, scope);
+}
+Blocked("early purchase waits for confirmed shop");
+confirmed = true;
+remote.Purchase_Request(false);
+Check(remote.Requests == 1, "confirmed shop can send");
+confirmed = false;
+plugin.RestoreLocalLimits();
+Blocked("delayed checkout after authority loss despite unlimited defaults");
+SetGuard(() => throw new InvalidOperationException());
+Blocked("failed room probe cannot debit");
+SetGuard(() => confirmed);
+guarded.Products = 0;
+guarded.Other = 1;
+guarded.Purchase(false);
+Check(guarded.Completed, "F1 guard excludes furniture-only checkout");
+guarded.Products = 1;
+guarded.Completed = false;
+confirmed = true;
+guarded.Purchase(false);
+Check(guarded.Completed, "new confirmed shop can pay");
+SetGuard(null);
+Console.WriteLine("PASS unconfirmed shop blocks local and network product purchases, recovery and furniture");
+
+var rejection = adapter.GetType().GetEvent("AdditionRejected", BindingFlags.Static | BindingFlags.NonPublic)!;
+var failures = new List<(object Cart, int Products, int Limit)>();
+Action<object, int, int> capture = (target, products, limit) => failures.Add((target, products, limit));
+rejection.GetAddMethod(true)!.Invoke(null, new object[] { capture });
+var adding = new MarketShoppingCart { Other = 1 };
+Check(plugin.ApplySynchronizedLimits(50, 0), "exact cap");
+Check(!adding.TryAddProduct(new(51), SalesType.PRODUCT) && adding.Products == 0, "empty cart refusal");
+Check(adding.TryAddProduct(new(49), SalesType.PRODUCT) && !adding.TryAddProduct(new(2), SalesType.PRODUCT)
+    && adding.Products == 49, "refused batch preserves count");
+Check(adding.TryAddProduct(new(1), SalesType.PRODUCT) && !adding.TryAddProduct(new(1), SalesType.PRODUCT)
+    && adding.Products == 50, "full cart refusal");
+adding.TryAddProduct(new(1), SalesType.SHELF);
+Check(failures.Count == 3 && failures[0] == (adding, 0, 50) && failures[1] == (adding, 49, 50) &&
+    failures[2] == (adding, 50, 50) && adding.NetworkCalls == 0, "only rejected product additions signal the affected cart");
+rejection.GetRemoveMethod(true)!.Invoke(null, new object[] { capture });
+adding.Purchase(false);
+Check(adding.Completed, "rejected addition leaves exact-cap checkout available");
+plugin.RestoreLocalLimits();
+Console.WriteLine("PASS cart signals at 0+51, 49+2 and 50+1, mixed-cart checkout at 50");
 var orderSetting = plugin.Config.Bind("Logistics", "OrderLimit", 0);
 var zoneSetting = plugin.Config.Bind("Logistics", "UnloadingLimit", 0);
 Check(orderSetting.Value == 0 && zoneSetting.Value == 0, "both disabled by default");

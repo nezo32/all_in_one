@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text;
 
 namespace AllInOne.Core.Employees;
 
@@ -10,25 +11,85 @@ public enum EmployeeRole { Buyer, Picker }
 // must stop every source of employee spending, including a replacement worker.
 public sealed class ShopLedger
 {
+    internal const int MaxEntries = 65536, MaxIdBytes = 256;
+    // Leave 3 MiB of the 8 MiB checkpoint for the maximum picker payload,
+    // tickets, rack keys, framing and checksum. Never prune a paid invoice.
+    private const int HistoryBudget = 5 * 1024 * 1024;
+    private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
+    private int historyBytes;
     internal int? Day { get; set; }
     internal long Spent { get; set; }
     internal bool Applying { get; set; }
     internal readonly HashSet<string> Placed = new(StringComparer.Ordinal);
     internal readonly int?[] Payroll = new int?[2];
     private readonly HashSet<string> invoices = new(StringComparer.Ordinal);
+    internal IEnumerable<string> Invoices => invoices;
     private bool checking;
     public bool Uncertain { get; private set; }
+    // Procurement generates 32 ASCII digits per order, recorded in both sets.
+    public bool HistoryFull => Placed.Count >= MaxEntries || invoices.Count >= MaxEntries ||
+        historyBytes > HistoryBudget - 2 * (sizeof(ushort) + 32);
+
+    public ShopLedger() { }
+
+    internal ShopLedger(int? day, long spent, bool uncertain, IEnumerable<string> placed,
+        IEnumerable<string> paidInvoices)
+    {
+        if (day < 0 || spent < 0 || (day == null && spent != 0)) throw new ArgumentException("Invalid daily spending.");
+        Day = day;
+        Spent = spent;
+        Uncertain = uncertain;
+        Placed.UnionWith(placed);
+        invoices.UnionWith(paidInvoices);
+        foreach (var id in Placed) historyBytes += IdSize(id);
+        foreach (var id in invoices) historyBytes += IdSize(id);
+    }
+
+    private static int IdSize(string id)
+    {
+        if (string.IsNullOrWhiteSpace(id) || id.Length > MaxIdBytes) return 0;
+        try
+        {
+            int bytes = Utf8.GetByteCount(id);
+            return bytes <= MaxIdBytes ? sizeof(ushort) + bytes : 0;
+        }
+        catch (EncoderFallbackException) { return 0; }
+    }
+
+    internal bool TryPlace(string id, Func<bool> submit)
+    {
+        int size = IdSize(id);
+        if (checking || size == 0 || HistoryFull || historyBytes > HistoryBudget - 2 * size ||
+            Placed.Contains(id) || invoices.Contains(id)) return false;
+        // Reserve the order while the synchronous callback records its invoice.
+        historyBytes += size;
+        bool placed = false;
+        try
+        {
+            if (!submit()) return false;
+            placed = Placed.Add(id);
+            return placed;
+        }
+        finally { if (!placed) historyBytes -= size; }
+    }
 
     public bool TryCharge(Func<bool> prepare, Func<bool> commit, string? invoice = null)
     {
-        if (checking || Uncertain || (invoice != null && invoices.Contains(invoice))) return false;
+        if (checking || Uncertain) return false;
+        int size = invoice == null ? 0 : IdSize(invoice);
+        if (invoice != null && (size == 0 || invoices.Count >= MaxEntries ||
+            historyBytes > HistoryBudget - size || invoices.Contains(invoice))) return false;
         checking = true;
         try
         {
             if (!prepare()) return false;
             Uncertain = true;
             if (!commit()) return false;
-            if (invoice != null) invoices.Add(invoice);
+            if (invoice != null)
+            {
+                invoices.Add(invoice);
+                historyBytes += size;
+            }
             Uncertain = false;
             return true;
         }
@@ -63,6 +124,15 @@ public sealed class EmployeeRoster
     public EmployeeRoster() : this(new ShopLedger()) { }
     public EmployeeRoster(ShopLedger ledger) =>
         Ledger = ledger ?? throw new ArgumentNullException(nameof(ledger));
+
+    // Loading a position is not a hire. Paid periods survive dismissal as well.
+    internal EmployeeRoster(ShopLedger ledger, RosterSnapshot saved) : this(ledger)
+    {
+        buyer.Hired = saved.BuyerHired;
+        picker.Hired = saved.PickerHired;
+        ledger.Payroll[(int)EmployeeRole.Buyer] = saved.BuyerPaidPeriod;
+        ledger.Payroll[(int)EmployeeRole.Picker] = saved.PickerPaidPeriod;
+    }
 
     private readonly Position buyer = new();
     private readonly Position picker = new();

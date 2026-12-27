@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using AllInOne.Core;
 using AllInOne.Core.Employees;
+using AllInOne.Core.Persistence;
 using AllInOne.Core.Session;
 using AllInOne.Mod.Network;
 
@@ -9,7 +10,8 @@ using AllInOne.Mod.Network;
 internal static class Trace
 {
     public static readonly List<string> Events = new();
-    public static bool FailPurchase, FailConstruction, FailReport;
+    public static bool FailPurchase, FailConstruction, FailReport, FailCapture;
+    public static int Hires;
     public static void Record(string message) => Events.Add(message);
 }
 
@@ -29,13 +31,22 @@ namespace AllInOne.Mod
 {
     internal class Plugin
     {
+        public Func<bool> CanPurchase { get; private set; } = static () => true;
+        private (int Order, int Zone)? synchronized;
+        public void SetPurchaseGuard(Func<bool> guard) => CanPurchase = guard;
+        public bool MatchesSynchronizedLimits(int order, int zone) => synchronized == (order, zone);
         public OrderLimits LocalLimits() => new(3, 4);
         public bool ApplySynchronizedLimits(int order, int zone)
         {
+            synchronized = (order, zone);
             Trace.Record($"apply:{order}:{zone}");
             return true;
         }
-        public void RestoreLocalLimits() => Trace.Record("restore");
+        public void RestoreLocalLimits()
+        {
+            synchronized = null;
+            Trace.Record("restore");
+        }
         public void Unload() => Trace.Record("unload");
         public void ReportReady(string role)
         {
@@ -49,15 +60,27 @@ namespace AllInOne.Mod.Staff
 {
     internal class StaffController : IDisposable
     {
-        public StaffController(Action<string> log) { }
-        public EmployeeRoster? Roster { get; private set; }
-        public SessionHost CreateHost() => new(Roster = new(), (_, _) => true);
+        private readonly Func<bool> canAct;
+        private SessionHost? owner;
+        public StaffController(Action<string> log, Func<bool> canAct) => this.canAct = canAct;
+        public EmployeeRoster? Roster => owner?.Roster;
+        public SessionHost CreateHost(ShopState? state) => owner = SessionHost.Restore(state, (_, hire) =>
+        {
+            if (!canAct()) throw new InvalidOperationException();
+            if (hire) Trace.Hires++;
+            return true;
+        });
+        public void Capture(ShopState state)
+        {
+            if (!canAct() || owner == null) throw new InvalidOperationException();
+            owner.Capture(state);
+        }
         public void Apply(SessionSnapshot state) { }
         public void Update(SessionHost? host, Action publish) => Trace.Record("staff");
         public bool MoveTo(EmployeeRole role, int destination) => true;
         public void Work(EmployeeRole role, bool carrying) { }
         public void Stop(EmployeeRole role) { }
-        public void Reset() { Trace.Record("reset"); Roster = null; }
+        public void Reset() { Trace.Record("reset"); owner = null; }
         public void Dispose() => Trace.Record("staff disposed");
     }
 }
@@ -75,6 +98,14 @@ namespace AllInOne.Mod.Racks
 {
     internal class RackController(Action<string> log) : IDisposable
     {
+        public static RackLayout? Layout;
+        public void Restore(ShopState state) => Layout = new RackLayout(state);
+        public void Capture(ShopState state)
+        {
+            if (Trace.FailCapture) throw new InvalidOperationException("private");
+            Layout!.Capture(state);
+        }
+        public void Reset() => Layout = null;
         public void Update() => log("racks");
         public void Dispose() => log("racks disposed");
     }
@@ -85,9 +116,13 @@ namespace AllInOne.Mod.UI
     internal class ShopPanel : IDisposable
     {
         public static PhotonBridge Bridge = null!;
-        public ShopPanel(PhotonBridge bridge, Action<string> log)
+        public static Func<string?> Notice = null!;
+        public static Func<int?> Review = null!;
+        public ShopPanel(PhotonBridge bridge, Action<string> log, Func<string?> notice, Func<int?> review)
         {
             Bridge = bridge;
+            Notice = notice;
+            Review = review;
             if (Trace.FailConstruction) throw new InvalidOperationException();
         }
         public void Update() => Trace.Record("panel");
@@ -104,7 +139,7 @@ namespace AllInOne.Mod.Buying
     internal class BuyingController : IDisposable
     {
         public BuyingController(EmployeeRoster roster, Func<EmployeeRole, int, bool> move,
-            Action<EmployeeRole, bool> work, Action<EmployeeRole> stop, Action<string> log) =>
+            Action<EmployeeRole, bool> work, Action<EmployeeRole> stop, Action<string> log, Func<bool> canAct) =>
             Trace.Record("buyer created");
         public void Update(SessionSnapshot state)
         {
@@ -120,7 +155,10 @@ namespace AllInOne.Mod.Picking
     internal class PickingController : IDisposable
     {
         public PickingController(EmployeeRoster roster, Func<EmployeeRole, int, bool> move,
-            Action<EmployeeRole, bool> work, Action<EmployeeRole> stop, Action<string> log) { }
+            Action<EmployeeRole, bool> work, Action<EmployeeRole> stop, Action<string> log, Func<bool> canAct) { }
+        public static void Restore(EmployeeRoster roster, ShopState state) => PickHistory.For(roster.Ledger).Restore(state);
+        public static void Capture(EmployeeRoster roster, ShopState state) => PickHistory.For(roster.Ledger).Capture(state);
+        public static int? ReviewOrder(EmployeeRoster roster) => PickHistory.For(roster.Ledger).ReviewOrder;
         public void Update(SessionSnapshot state) => Trace.Record("picker");
         public void Dispose() => Trace.Record("picker disposed");
     }

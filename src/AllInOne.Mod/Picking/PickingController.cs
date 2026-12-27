@@ -3,6 +3,7 @@ extern alias unity;
 using System;
 using System.Collections.Generic;
 using AllInOne.Core.Employees;
+using AllInOne.Core.Persistence;
 using AllInOne.Core.Session;
 using AllInOne.Mod.Network;
 using Photon.Pun;
@@ -19,6 +20,7 @@ internal sealed class PickingController : IDisposable
     private readonly Action<EmployeeRole, bool> work;
     private readonly Action<EmployeeRole> stop;
     private readonly Action<string> log;
+    private readonly Func<bool>? canAct;
     private readonly Dictionary<int, PickerBag> jobs = new();
     private readonly string worker = "aio-picker-" + Guid.NewGuid().ToString("N");
     private long nextScan, timeout;
@@ -28,16 +30,26 @@ internal sealed class PickingController : IDisposable
     private bool disposed, active, reported;
 
     public PickingController(EmployeeRoster roster, Func<EmployeeRole, Vector3, bool> moveTo,
-        Action<EmployeeRole, bool> work, Action<EmployeeRole> stop, Action<string> log)
+        Action<EmployeeRole, bool> work, Action<EmployeeRole> stop, Action<string> log,
+        Func<bool>? canAct = null)
     {
         this.roster = roster;
         this.moveTo = moveTo;
         this.work = work;
         this.stop = stop;
         this.log = log;
+        this.canAct = canAct;
     }
 
-    private static bool Host => PhotonAuthority.IsLocalMaster;
+    private bool Host => PhotonAuthority.IsLocalMaster && (canAct == null || canAct());
+
+    public static void Restore(EmployeeRoster roster, ShopState state) =>
+        PickHistory.For(roster.Ledger).Restore(state);
+
+    public static void Capture(EmployeeRoster roster, ShopState state) =>
+        PickHistory.For(roster.Ledger).Capture(state);
+
+    public static int? ReviewOrder(EmployeeRoster roster) => PickHistory.For(roster.Ledger).ReviewOrder;
 
     public void Update(SessionSnapshot snapshot)
     {
@@ -47,6 +59,11 @@ internal sealed class PickingController : IDisposable
         if (!snapshot.Roster.PickerHired || !roster.IsHired(Role))
         {
             if (active) Suspend();
+            if (OrderManager.HasInstance && Environment.TickCount64 >= nextScan)
+            {
+                nextScan = Environment.TickCount64 + 900;
+                RefreshReview(OrderManager.Instance);
+            }
             return;
         }
         active = true;
@@ -74,6 +91,7 @@ internal sealed class PickingController : IDisposable
             if (!interaction || !interaction.m_NetworkOrderInteraction || interaction.m_MaxBagItemCount <= 0)
                 return;
             Scan(manager, interaction, now);
+            RefreshReview(manager);
             reported = false;
         }
         catch (Exception error)
@@ -83,6 +101,22 @@ internal sealed class PickingController : IDisposable
             stop(Role);
             if (!reported) log($"Picker scan interrupted ({error.GetType().Name}).");
             reported = true;
+        }
+    }
+
+    private void RefreshReview(OrderManager manager)
+    {
+        var history = PickHistory.For(roster.Ledger);
+        history.BeginScan();
+        var orders = manager.GeneratedOrderLists;
+        if (orders == null) return;
+        for (int i = 0; i < orders.Count; ++i)
+        {
+            var order = orders[i];
+            if (order == null || order.IsExpired) continue;
+            if (jobs.TryGetValue(order.ID, out var job) && !job.Retired && job.Order.Pointer == order.Pointer)
+                continue;
+            history.Review(new PickTicket(order.ID, order.OrderDay, order.OrderTime));
         }
     }
 
@@ -105,9 +139,24 @@ internal sealed class PickingController : IDisposable
             var items = order.OrderItems == null ? null : ReadItems(order, interaction.m_MaxBagItemCount);
             if (!jobs.TryGetValue(order.ID, out var job))
             {
-                if (items == null || order.IsAttachedToBag ||
-                    new PickTicket(order.ID, order.OrderDay, order.OrderTime).Touched(roster.Ledger)) continue;
-                job = new PickerBag(roster, worker, order, items);
+                var ticket = new PickTicket(order.ID, order.OrderDay, order.OrderTime);
+                if (items == null || !ticket.Valid) continue;
+                OrderPaperBag? restored = null;
+                if (ticket.Touched(roster.Ledger))
+                {
+                    var saved = PickHistory.For(roster.Ledger).Pending(ticket);
+                    if (saved?.Stage != PickStage.Sealed || !manager.m_Initialized) continue;
+                    try { restored = PickerBag.FindSealed(order, items, saved); }
+                    catch (Exception error)
+                    {
+                        ticket.Mark(roster.Ledger);
+                        log($"Picker bag unavailable ({error.GetType().Name}). Check order {order.ID}.");
+                        continue;
+                    }
+                    if (!restored) continue;
+                }
+                else if (order.IsAttachedToBag) continue;
+                job = new PickerBag(roster, worker, order, items, restored);
                 jobs.Add(order.ID, job);
             }
             if (job.Retired || job.Order.Pointer != order.Pointer) continue;
@@ -179,6 +228,8 @@ internal sealed class PickingController : IDisposable
                 return false;
             }
             bool advanced = job.Progress.Advance(sources.Observe, Perform);
+            if (!Host) return false;
+            job.Park();
             if (advanced)
             {
                 bool done = job.Progress.Order.Status == OnlineOrderStatus.HandedOff;
@@ -217,6 +268,7 @@ internal sealed class PickingController : IDisposable
 
     private void Retire(PickerBag job)
     {
+        if (!Host) return;
         try { job.Retire(); }
         catch (Exception error) { log($"Picker cleanup interrupted ({error.GetType().Name})."); }
     }

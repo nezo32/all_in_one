@@ -11,6 +11,8 @@ internal readonly record struct Quote(long Cost, long Wage);
 /// <summary>Only acknowledged snapshots are authoritative. Drafts belong to one room.</summary>
 internal sealed class ShopEditor : IDisposable
 {
+    private const string Applied = "Применено в магазине. Прогресс записывается при сохранении игры.";
+    private const string Updated = "Применено. Магазин уже обновлён.";
     private readonly SessionChannel bridge;
     private readonly Func<EmployeeRole, Quote?> quote;
     private long version;
@@ -36,7 +38,7 @@ internal sealed class ShopEditor : IDisposable
     public bool Conflict => Editing.HasValue && version != bridge.Current?.Version;
     public bool Busy => bridge.Current == null || bridge.Pending.HasValue || bridge.Refreshing;
     public bool CanRefresh => !bridge.Pending.HasValue && !Confirming.HasValue;
-    public string Status => bridge.Current == null ? "Синхронизация… Проверьте, что у всех одна версия мода."
+    public string Status => bridge.Current == null ? ""
         : bridge.Pending.HasValue ? "Ждём ответа…"
         : bridge.Refreshing ? "Проверяем состояние магазина…" : message;
 
@@ -161,7 +163,7 @@ internal sealed class ShopEditor : IDisposable
     private void OnSnapshot(SessionSnapshot state)
     {
         if (Confirming.HasValue) CheckOffer();
-        else message = "";
+        else message = message == Applied ? Updated : "";
     }
 
     private void Complete(Guid id, CommandResult result, long acknowledged)
@@ -171,8 +173,8 @@ internal sealed class ShopEditor : IDisposable
         if (result is CommandResult.Applied or CommandResult.Duplicate) Cancel();
         message = result switch
         {
-            CommandResult.Applied when bridge.Current?.Version == acknowledged => "Сохранено",
-            CommandResult.Applied => "Сохранено. Магазин уже обновлён.",
+            CommandResult.Applied when bridge.Current?.Version == acknowledged => Applied,
+            CommandResult.Applied => Updated,
             CommandResult.Conflict => "Магазин обновлён. Проверьте текущие значения.",
             CommandResult.Duplicate => "Проверьте текущее состояние магазина.",
             CommandResult.Busy => "Магазин занят. Повторите после обновления.",

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using AllInOne.Core.Employees;
+using AllInOne.Core.Persistence;
 
 namespace AllInOne.Core.Session;
 
@@ -25,6 +26,46 @@ public sealed class SessionHost
     {
         this.roster = roster ?? throw new ArgumentNullException(nameof(roster));
         this.changeEmployee = changeEmployee ?? throw new ArgumentNullException(nameof(changeEmployee));
+    }
+
+    public EmployeeRoster Roster => roster;
+
+    // A loaded shop gets a new network identity, never the previous room's command history.
+    public static SessionHost Restore(ShopState? saved, Func<EmployeeRole, bool, bool> changeEmployee)
+    {
+        if (saved == null) return new SessionHost(new EmployeeRoster(), changeEmployee);
+        if (saved.OrderLimit < 0 || saved.UnloadingLimit < 0 || saved.DailyBudget < 0 || saved.MinimumBalance < 0)
+            throw new ArgumentException("Invalid shop settings.", nameof(saved));
+        var ledger = new ShopLedger(saved.Day, saved.Spent, saved.Uncertain, saved.Placed, saved.Invoices);
+        return new SessionHost(new EmployeeRoster(ledger, saved.Roster), changeEmployee)
+        {
+            orderLimit = saved.OrderLimit,
+            unloadingLimit = saved.UnloadingLimit,
+            dailyBudget = saved.DailyBudget,
+            minimumBalance = saved.MinimumBalance
+        };
+    }
+
+    public void Capture(ShopState state)
+    {
+        if (state == null) throw new ArgumentNullException(nameof(state));
+        lock (gate)
+        {
+            state.OrderLimit = orderLimit;
+            state.UnloadingLimit = unloadingLimit;
+            state.DailyBudget = dailyBudget;
+            state.MinimumBalance = minimumBalance;
+            state.Roster = roster.Snapshot();
+            var ledger = roster.Ledger;
+            state.Day = ledger.Day;
+            state.Spent = ledger.Spent;
+            // TryCharge raises this before delivery or a debit, even for a nested save.
+            state.Uncertain = ledger.Uncertain;
+            state.Placed.Clear();
+            state.Placed.UnionWith(ledger.Placed);
+            state.Invoices.Clear();
+            state.Invoices.UnionWith(ledger.Invoices);
+        }
     }
 
     public SessionSnapshot Snapshot()

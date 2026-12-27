@@ -1,8 +1,11 @@
 using System;
+using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 using AllInOne.Core.Employees;
+using AllInOne.Core.Persistence;
 using AllInOne.Core.Session;
 using static AllInOne.Core.Session.SessionAction;
 using static AllInOne.Core.Session.CommandResult;
@@ -12,6 +15,7 @@ Run("actor identity, stale versions and replay", Conflicts);
 Run("concurrent hire, debit and dismissal", Employees);
 Run("native refusal and reentrancy", Callbacks);
 Run("reconnect and snapshot authority", Reconnect);
+Run("disk reload, rollback, paid dismissals and new shop isolation", Reload);
 Run("malformed commands and packets", InvalidData);
 
 static void Run(string name, Action test)
@@ -185,8 +189,83 @@ static void Reconnect()
     Check(latest.Roster.BuyerPaidPeriod == 0 && latest.Roster.PickerPaidPeriod == int.MaxValue);
 }
 
+static void Reload()
+{
+    var directory = Directory.CreateTempSubdirectory("aio-session-");
+    var early = new SaveKey("slot", SHA256.HashData(new byte[] { 1 }));
+    var late = new SaveKey("slot", SHA256.HashData(new byte[] { 2 }));
+    var fresh = new SaveKey("slot", SHA256.HashData(new byte[] { 3 }));
+    int hires = 0, wages = 0;
+    bool Staff(EmployeeRole role, bool hire)
+    {
+        if (hire) hires++;
+        return true;
+    }
+    bool Pay(long wage) { wages++; return true; }
+    void Save(SessionHost host, SaveKey key)
+    {
+        var state = new ShopState();
+        host.Capture(state);
+        Check(new SaveStore(directory.FullName).Save(key, state));
+    }
+    SessionHost Open(SaveKey key, SaveRead expected = SaveRead.Loaded)
+    {
+        Check(new SaveStore(directory.FullName).Load(key, out var saved) == expected);
+        return SessionHost.Restore(saved, Staff);
+    }
+    try
+    {
+        var host = Open(early, SaveRead.Missing);
+        Send(host, 1, SetOrderLimit, 60);
+        Send(host, 2, SetUnloadingLimit, 80);
+        Send(host, 1, SetDailyBudget, 50000);
+        Send(host, 2, SetMinimumBalance, 10000);
+        Send(host, 1, Hire, 0);
+        var first = Send(host, 2, Hire, 1);
+        Save(host, early);
+        var loaded = Open(early);
+        var view = loaded.Snapshot();
+        Check(view.SessionId != first.SessionId && view.Version == 0 && view.Roster.Equals(first.Roster));
+        Check(view.OrderLimit == 60 && view.UnloadingLimit == 80 &&
+            view.DailyBudget == 50000 && view.MinimumBalance == 10000);
+        Check(loaded.Apply(1, Command(first, Fire, 1)) == Invalid && hires == 2 && wages == 0);
+        foreach (var role in Enum.GetValues<EmployeeRole>()) Check(loaded.TryPay(role, 7, 500, Pay));
+        Send(loaded, 2, SetOrderLimit, 65);
+        Send(loaded, 1, Fire, 1);
+        Save(loaded, late);
+
+        var resumed = Open(late);
+        var last = resumed.Snapshot();
+        Check(last.OrderLimit == 65 && last.Roster.BuyerHired && !last.Roster.PickerHired);
+        Check(last.Roster.BuyerPaidPeriod == 7 && last.Roster.PickerPaidPeriod == 7);
+        Check(!resumed.TryPay(EmployeeRole.Buyer, 7, 500, Pay));
+        Check(!resumed.TryPay(EmployeeRole.Picker, 8, 500, Pay) && hires == 2 && wages == 2);
+        Send(resumed, 1, Hire, 1);
+        Check(!resumed.TryPay(EmployeeRole.Picker, 7, 500, Pay));
+        Check(resumed.TryPay(EmployeeRole.Picker, 8, 500, Pay) && hires == 3 && wages == 3);
+        Check(Open(early).Snapshot().Roster.Equals(first.Roster));
+        Check(!Open(late).Snapshot().Roster.PickerHired);
+
+        var empty = Open(fresh, SaveRead.Missing);
+        Save(empty, fresh);
+        var clean = Open(fresh).Snapshot();
+        Check(clean.Roster.Equals(default(RosterSnapshot)) && clean.DailyBudget == 0 &&
+            clean.MinimumBalance == 0 && clean.OrderLimit == 0 && clean.UnloadingLimit == 0);
+        Check(hires == 3 && wages == 3);
+    }
+    finally { directory.Delete(true); }
+}
+
 static void InvalidData()
 {
+    foreach (var invalid in new[] { new ShopState { OrderLimit = -1 }, new ShopState { UnloadingLimit = -1 },
+        new ShopState { DailyBudget = -1 }, new ShopState { MinimumBalance = -1 },
+        new ShopState { Day = -1 }, new ShopState { Day = 7, Spent = -1 }, new ShopState { Spent = 1 } })
+    {
+        try { SessionHost.Restore(invalid, (_, _) => throw new Exception()); }
+        catch (ArgumentException) { continue; }
+        throw new InvalidOperationException("Invalid financial history accepted");
+    }
     var host = Create();
     var state = host.Snapshot();
     foreach (var command in new[]

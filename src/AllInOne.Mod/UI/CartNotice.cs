@@ -3,6 +3,7 @@ extern alias unity;
 using System;
 using AllInOne.Core;
 using AllInOne.Core.Session;
+using AllInOne.Mod.Logistics;
 using Il2CppInterop.Runtime;
 using TMPro;
 using unity::UnityEngine;
@@ -12,63 +13,77 @@ using Object = unity::UnityEngine.Object;
 
 namespace AllInOne.Mod.UI;
 
-/// <summary>Read-only explanation beside the native purchase button. LimitAdapter owns enforcement.</summary>
+/// <summary>Explain the configured limits on the local product and checkout screens.</summary>
 internal sealed class CartNotice : IDisposable
 {
+    private MarketShoppingCart? watched;
+    private (int Products, int Limit)? rejected;
     private TMP_Text? text;
     private GameObject? node;
     private long nextRead;
+    private OrderLimits limits;
 
     private static int? ReadStreet() => StorageStreet.HasInstance
         ? StorageStreet.Instance?.GetAllBoxesFromStreet()?.Count : null;
 
+    private void Rejected(object cart, int products, int limit)
+    {
+        if (cart is not MarketShoppingCart current || current != watched) return;
+        rejected = (products, limit);
+        nextRead = 0;
+    }
+
     public void Update(Computer pc, SessionSnapshot? state, Action<string> log)
     {
-        if (Environment.TickCount64 < nextRead) return;
-        nextRead = Environment.TickCount64 + 250;
         try
         {
             var cart = pc.MarketShoppingCart;
-            var button = cart ? cart!.m_PurchaseButton : null;
-            if (node && (!button || node!.transform.parent != button!.transform)) Clear();
-            string? reason = null;
-            if (button && button!.gameObject.activeInHierarchy && state is { } shop &&
-                (shop.OrderLimit != 0 || shop.UnloadingLimit != 0))
+            if (!cart || state is { OrderLimit: 0, UnloadingLimit: 0 })
             {
-                reason = CartMessage.Explain(new OrderLimits(shop.OrderLimit, shop.UnloadingLimit),
-                    cart!.GetAllProductBoxCountInCart(), ReadStreet);
+                if (watched is not null || node is not null) Dispose();
+                return;
             }
-            if (reason == null)
+            var current = new OrderLimits(state?.OrderLimit ?? 0, state?.UnloadingLimit ?? 0);
+            if (cart != watched || limits.OrderLimit != current.OrderLimit || limits.ZoneLimit != current.ZoneLimit)
             {
-                if (text) text!.gameObject.SetActive(false);
+                Dispose();
+                watched = cart;
+                limits = current;
+                if (limits.OrderLimit > 0) LimitAdapter.AdditionRejected += Rejected;
+            }
+            if (Environment.TickCount64 < nextRead) return;
+            nextRead = Environment.TickCount64 + 250;
+            int count = cart!.GetAllProductBoxCountInCart();
+            if (rejected != (count, limits.OrderLimit)) rejected = null;
+
+            // The checkout button can be hidden even while the player is adding boxes.
+            var checkout = cart.m_CartWindow;
+            RectTransform? surface = null;
+            if (checkout && checkout.activeInHierarchy)
+                surface = checkout.GetComponent<RectTransform>();
+            else
+            {
+                var viewer = pc.GetComponentInChildren<ProductViewer>();
+                if (viewer && viewer.isActiveAndEnabled && viewer.ShoppingCart == cart)
+                    surface = viewer.GetComponent<RectTransform>();
+            }
+            if (node && (!surface || node!.transform.parent != surface)) Clear();
+            var hint = !surface ? null : state == null && count > 0
+                ? new CartMessage("Заказ товаров недоступен. Ждём подтверждения настроек магазина.")
+                : CartMessage.Explain(limits, count, ReadStreet, rejected.HasValue);
+            if (hint is not { } message)
+            {
+                if (node) node!.SetActive(false);
                 return;
             }
             if (!text)
             {
                 Clear();
-                node = new GameObject("AllInOne.Cart", Il2CppType.Of<RectTransform>());
-                node.layer = button!.gameObject.layer;
-                var rect = node.GetComponent<RectTransform>();
-                rect.SetParent(button.transform, false);
-                rect.anchorMin = new Vector2(0, 1);
-                rect.anchorMax = new Vector2(1, 1);
-                rect.pivot = new Vector2(.5f, 0);
-                rect.anchoredPosition = new Vector2(0, 4);
-                rect.sizeDelta = new Vector2(0, Math.Max(44, button.GetComponent<RectTransform>().rect.height));
-                node.AddComponent<LayoutElement>().ignoreLayout = true;
-                var sample = button.GetComponentInChildren<TMP_Text>(true);
-                text = node.AddComponent<TextMeshProUGUI>();
-                if (sample) text.font = sample!.font;
-                text.alignment = TextAlignmentOptions.Center;
-                text.fontStyle = FontStyles.Bold;
-                text.enableAutoSizing = true;
-                text.fontSizeMin = 10;
-                text.fontSizeMax = 22;
-                text.color = PanelView.Danger;
-                text.raycastTarget = false;
+                Create(surface!, cart);
             }
-            text!.text = reason;
-            text.gameObject.SetActive(true);
+            text!.color = message.Error ? PanelView.Danger : PanelView.Ink;
+            text.text = message.Text;
+            node!.SetActive(true);
         }
         catch (Exception error)
         {
@@ -76,6 +91,42 @@ internal sealed class CartNotice : IDisposable
             Clear();
             log($"Cart hint unavailable ({error.GetType().Name}).");
         }
+    }
+
+    private void Create(RectTransform parent, MarketShoppingCart cart)
+    {
+        // Keep the lower checkout area free for prices and the native purchase button.
+        node = new GameObject("AllInOne.Cart", Il2CppType.Of<RectTransform>());
+        node.layer = parent.gameObject.layer;
+        var rect = node.GetComponent<RectTransform>();
+        rect.SetParent(parent, false);
+        rect.anchorMin = new Vector2(.05f, 1);
+        rect.anchorMax = new Vector2(.95f, 1);
+        rect.pivot = new Vector2(.5f, 1);
+        rect.anchoredPosition = new Vector2(0, -4);
+        rect.sizeDelta = new Vector2(0, 48);
+        node.AddComponent<LayoutElement>().ignoreLayout = true;
+        var sample = cart.m_PurchaseButton ? cart.m_PurchaseButton.GetComponentInChildren<TMP_Text>(true)
+            : parent.GetComponentInChildren<TMP_Text>(true);
+        var background = node.AddComponent<Image>();
+        background.color = PanelView.Paper;
+        background.raycastTarget = false;
+        var label = new GameObject("Label", Il2CppType.Of<RectTransform>());
+        label.layer = node.layer;
+        var area = label.GetComponent<RectTransform>();
+        area.SetParent(rect, false);
+        area.anchorMin = Vector2.zero;
+        area.anchorMax = Vector2.one;
+        area.offsetMin = new Vector2(8, 0);
+        area.offsetMax = new Vector2(-8, 0);
+        text = label.AddComponent<TextMeshProUGUI>();
+        if (sample) text.font = sample!.font;
+        text.alignment = TextAlignmentOptions.Center;
+        text.enableAutoSizing = true;
+        text.fontSizeMin = 12;
+        text.fontSizeMax = text.fontSize = 20;
+        text.raycastTarget = false;
+        text.richText = false;
     }
 
     private void Clear()
@@ -89,9 +140,17 @@ internal sealed class CartNotice : IDisposable
         text = null;
     }
 
+    public void Reset()
+    {
+        LimitAdapter.AdditionRejected -= Rejected;
+        watched = null;
+        rejected = null;
+        nextRead = 0;
+    }
+
     public void Dispose()
     {
+        Reset();
         Clear();
-        nextRead = 0;
     }
 }

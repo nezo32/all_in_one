@@ -64,8 +64,10 @@ client.Edit(SessionAction.SetOrderLimit);
 client.Unlimited = false;
 client.Text = "60";
 Check(owner.Submit(0) && !owner.Submit(0) && owner.Busy && host.State.Version == 0, "Queue host");
+Check(!owner.Status.Contains("Применено"), "No success while queued");
 host.Frame();
-Check(owner.Status == "Сохранено" && host.State.OrderLimit == 65, "Applied");
+const string applied = "Применено в магазине. Прогресс записывается при сохранении игры.";
+Check(owner.Status == applied && host.State.OrderLimit == 65, "Applied, pending game save");
 host.Transfer(peer);
 Check(client.Conflict && !client.Submit(0) && client.Text == "60", "Changed before applying");
 Check(client.Submit(1) && !client.Submit(1) && client.Busy, "Explicit resolution");
@@ -115,7 +117,7 @@ foreach (var role in new[] { EmployeeRole.Buyer, EmployeeRole.Picker })
     Check(client.Submit(peer.State.Version) && !client.Submit(peer.State.Version), "Single hire");
     peer.Transfer(host);
     host.Transfer(peer);
-    Check(ShopEditor.Hired(peer.State, role), "Hire acknowledged");
+    Check(ShopEditor.Hired(peer.State, role) && client.Status == applied, "Hire acknowledged, pending game save");
     var price = offer;
     offer = null;
     owner.Confirm(role);
@@ -153,7 +155,7 @@ Check(client.Busy && peer.Refreshing && peer.Outbox.Count == 1 &&
 peer.Transfer(host);
 host.Transfer(peer);
 Check(!client.Busy && peer.State.Roster.PickerHired && paidActions == 5 &&
-      !client.Status.Contains("Сохранено"), "No false receipt");
+      !client.Status.Contains("Применено") && !client.Status.Contains("Сохранено"), "No false receipt");
 peer.CanSend = false;
 client.Confirm(EmployeeRole.Picker);
 Check(!client.CanRefresh && !client.Submit(peer.State.Version) && !client.Confirming.HasValue &&
@@ -186,6 +188,32 @@ Check(peer.State.MinimumBalance == 20037 && paidActions == 5, "Apply once withou
 Console.WriteLine("PASS transport refusal, refresh, draft conflict, no staff replay");
 
 client.Edit(SessionAction.SetDailyBudget);
+client.Text = "20";
+Check(client.Submit(peer.State.Version), "Delayed receipt queued");
+peer.Transfer(host);
+host.Outbox.Dequeue(); // Drop the original broadcast and deliver the newer one first.
+var delayed = host.Outbox.Dequeue();
+owner.Edit(SessionAction.SetDailyBudget);
+owner.Text = "25";
+Check(owner.Submit(host.State.Version), "Newer command");
+host.Frame();
+host.Outbox.Enqueue(delayed);
+host.Transfer(peer);
+Check(client.Status == "Применено. Магазин уже обновлён." && peer.State.DailyBudget == 2500,
+    "Superseded success reflects the current store");
+client.Edit(SessionAction.SetDailyBudget);
+client.Text = "30";
+Check(client.Submit(peer.State.Version), "Duplicate receipt queued");
+peer.Outbox.Clear();
+host.Outbox.Enqueue(SessionReply.Encode(peer.Pending!.Value, CommandResult.Duplicate, host.State));
+host.Transfer(peer);
+Check(peer.Refreshing && !client.Status.Contains("Применено"), "Duplicate triggers a read, not success");
+peer.Transfer(host);
+host.Transfer(peer);
+Check(!client.Status.Contains("Применено") && peer.State.DailyBudget == 2500, "Read is not a receipt");
+Console.WriteLine("PASS late acknowledgement, duplicate and refresh");
+
+client.Edit(SessionAction.SetDailyBudget);
 peer.Exit();
 Check(client.Busy && !client.Editing.HasValue && client.Text == "", "Room reset");
 Console.WriteLine("PASS timeout recovery, no false success, room reset");
@@ -214,12 +242,24 @@ other.Exit();
 Check(!input.Current(prior) && !input.TryActivate(prior, 6), "Reset invalidates old callbacks immediately");
 Console.WriteLine("PASS frame guard, session identity, reset invalidation");
 
+var waiting = new PanelNotices(false, null, null);
+const string failure = "Прогресс мода не записан. Проверьте доступ и сохраните игру ещё раз.";
+Check(waiting.Shop!.Contains("Синхронизация") && (waiting with { Notice = failure }).Shop == failure,
+    "Specific failure replaces synchronization hint");
+var notices = new PanelNotices(true, failure, 42);
+Check(notices.Height == 96 && notices.Shop == failure &&
+      notices.Review == "Заказ №42. Вручную сверьте пакет и статус доставки.", "Two independent notices");
+Check((notices with { Order = 43 }).Review!.Contains("№43") &&
+      (notices with { Order = 0, Notice = null }).Review!.Contains("№0") &&
+      (notices with { Order = null }).Height == 48 &&
+      (notices with { Order = null, Notice = null }).Height == 0, "Order updates and recovery");
 foreach (int h in new[] { 600, 720, 810 })
+foreach (int extra in new[] { 0, 48, 96 })
 foreach (float draft in new[] { 118f, 192f, 309f, 383f })
-foreach (float initial in new[] { 0f, 690f - (h - 168) })
+foreach (float initial in new[] { 0f, 690f - (h - 168 - extra) })
 foreach (int y in new[] { 50, 150 })
 {
-    float viewport = h - 168;
+    float viewport = h - 168 - extra;
     float offset = PanelLayout.Scroll(initial, viewport, 690, draft + y, y == 50 ? 50 : 46, draft);
     Check(offset >= 0 && offset <= 690 - viewport && offset <= draft - 68 &&
           offset + viewport >= draft + 196, "Whole draft visible on field, toggle and action focus");
@@ -232,17 +272,29 @@ int reads = 0;
 int? street = 79;
 int? Read() { reads++; return street; }
 Check(CartMessage.Explain(limits, 0, Read) == null &&
-    CartMessage.Explain(new OrderLimits(60, 0), 60, Read) == null &&
-    CartMessage.Explain(limits, 61, Read)!.Contains("61") && reads == 0, "Only relevant product orders read street");
-Check(CartMessage.Explain(limits, 60, Read) == null && reads == 1, "60 boxes and 79 waiting");
+    CartMessage.Explain(new OrderLimits(60, 0), 60, Read) is { Error: false } &&
+    CartMessage.Explain(limits, 61, Read)!.Value.Text.Contains("61") && reads == 0, "Only relevant product orders read street");
+Check(CartMessage.Explain(limits, 60, Read) is { Error: false } && reads == 1, "60 boxes and 79 waiting");
 street = 80;
-Check(CartMessage.Explain(limits, 1, Read)!.Contains("80"), "80 already waiting");
+Check(CartMessage.Explain(limits, 60, Read) is { Error: true } blocked && blocked.Text.Contains("80"),
+    "80 already waiting outranks neutral cart hint");
 street = null;
-Check(CartMessage.Explain(limits, 1, Read)!.Contains("Ждём") &&
-    CartMessage.Explain(limits, 1, () => throw new InvalidOperationException())!.Contains("Ждём"),
+Check(CartMessage.Explain(limits, 60, Read)!.Value.Text.Contains("Ждём") &&
+    CartMessage.Explain(limits, 1, () => throw new InvalidOperationException())!.Value.Text.Contains("Ждём"),
     "Missing street or failed probe");
 street = 79;
 Check(CartMessage.Explain(limits, 1, Read) == null, "Warning removed after recovery");
+var fifty = new OrderLimits(50, 50);
+street = 49;
+Check(CartMessage.Explain(fifty, 2, Read) == null &&
+    CartMessage.Explain(fifty, 50, Read) is { Error: false, Text: "В заказе 50 из 50. Больше добавить нельзя." },
+    "Crossing the unloading threshold and reaching the order cap are allowed");
+foreach (int products in new[] { 0, 49, 50 })
+{
+    var warning = CartMessage.Explain(fifty, products, Read, true);
+    Check(warning is { Error: true } refused && refused.Text.StartsWith($"Не добавлено. В заказе {products} из 50.") &&
+        (products == 50 || refused.Text.EndsWith($"Можно добавить {50-products}.")), "Refused addition");
+}
 Console.WriteLine("PASS cart messages at 60/61, 79/80, unavailable street and recovery");
 
 sealed class Node : SessionChannel

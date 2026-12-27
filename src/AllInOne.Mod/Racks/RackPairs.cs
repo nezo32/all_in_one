@@ -30,7 +30,8 @@ internal readonly record struct RackSize(int Model, int Slots, float Width, floa
 // revision, so two simultaneous joins cannot toggle the same pair back off.
 internal sealed class RackPairs
 {
-    private const int Header = 9, MaxPairs = 512;
+    private const int Header = 9;
+    internal const int MaxPairs = 512;
     internal const int MaxLength = Header + MaxPairs * 8;
     private const int Magic = 0x014c5841; // AXL v1
     private const byte Snapshot = 0, Join = 1, Split = 2;
@@ -39,18 +40,7 @@ internal sealed class RackPairs
     public int Revision { get; private set; }
     public bool Contains(RackPair pair) => pairs.Contains(pair);
 
-    // A promoted client inherits its last confirmed snapshot. Other members
-    // must accept that baseline even if they saw a later edit from the old host.
-    public void ChangeMaster(bool promoted)
-    {
-        if (promoted)
-            Revision = Revision == int.MaxValue ? 1 : Revision + 1;
-        else
-        {
-            pairs.Clear();
-            Revision = 0;
-        }
-    }
+    public RackPairs(int revision = 0) => Revision = revision;
 
     public RackPair Find(int view)
     {

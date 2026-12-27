@@ -2,6 +2,7 @@ extern alias unity;
 
 using System;
 using AllInOne.Core.Employees;
+using AllInOne.Core.Persistence;
 using AllInOne.Core.Session;
 using AllInOne.Mod.Network;
 using ExitGames.Client.Photon;
@@ -20,11 +21,10 @@ internal sealed class StaffController : IDisposable
     private static readonly EmployeeRole[] Roles = { EmployeeRole.Buyer, EmployeeRole.Picker };
     private static StaffController? active;
     private readonly Action<string> log;
+    private readonly Func<bool>? canAct;
     private readonly StaffAvatar?[] avatars = new StaffAvatar?[2];
     private readonly Harmony payroll = new("sms.allinone.staff");
-    private ShopLedger ledger = new();
-    private StaffFunds funds;
-    private MoneyManager? shop;
+    private StaffFunds funds = new(new ShopLedger());
     private IntPtr? hostRoom;
     private SessionHost? authority;
     private SessionSnapshot? state;
@@ -35,10 +35,10 @@ internal sealed class StaffController : IDisposable
 
     public EmployeeRoster? Roster { get; private set; }
 
-    public StaffController(Action<string> log)
+    public StaffController(Action<string> log, Func<bool>? canAct = null)
     {
         this.log = log;
-        funds = new StaffFunds(ledger);
+        this.canAct = canAct;
         if (active != null) throw new InvalidOperationException("Staff already active.");
         try
         {
@@ -70,22 +70,27 @@ internal sealed class StaffController : IDisposable
         StaffFunds.Observe(__0, __1 == MoneyManager.TransitionType.STAFF,
             __1 == MoneyManager.TransitionType.SUPPLY_COSTS, request: true);
 
-    public SessionHost CreateHost()
+    public SessionHost CreateHost() => CreateHost(null);
+
+    public SessionHost CreateHost(ShopState? saved)
     {
         Reset();
-        // Rejoining the same loaded shop must not reopen today's allowance or
-        // payroll. An ambiguous payment remains blocked until runtime restart.
-        var current = MoneyManager.HasInstance ? MoneyManager.Instance : null;
-        if (!ledger.Uncertain && (!shop || shop != current))
-        {
-            ledger = new ShopLedger();
-            funds = new StaffFunds(ledger);
-        }
-        shop = current;
+        // A Unity singleton may survive a slot change. Only the loaded snapshot
+        // identifies this shop, including any interrupted payments.
+        SessionHost? host = null;
+        host = SessionHost.Restore(saved,
+            (role, hire) => authority == host && ChangeEmployee(role, hire));
+        Roster = host.Roster;
+        funds = new StaffFunds(Roster.Ledger);
         hostRoom = PhotonNetwork.CurrentRoom?.Pointer;
-        var roster = Roster = new EmployeeRoster(ledger);
-        return authority = new SessionHost(roster,
-            (role, hire) => Roster == roster && ChangeEmployee(role, hire));
+        if (funds.Uncertain) log("Unconfirmed payment restored. Staff charges and purchases remain blocked.");
+        return authority = host;
+    }
+
+    public void Capture(ShopState state)
+    {
+        if (!IsAuthority()) throw new InvalidOperationException("No local shop authority.");
+        authority!.Capture(state);
     }
 
     // The two mod positions reference catalog models and prices, never the
@@ -137,7 +142,8 @@ internal sealed class StaffController : IDisposable
         avatars[(int)role] = null;
     }
 
-    private bool IsAuthority() => authority != null && PhotonAuthority.IsLocalMaster &&
+    // Payroll hooks may run between a load request and the next controller update.
+    private bool IsAuthority() => authority != null && (canAct?.Invoke() ?? true) && PhotonAuthority.IsLocalMaster &&
         hostRoom == PhotonNetwork.CurrentRoom?.Pointer;
 
     private bool Debit(long cents)
@@ -146,7 +152,6 @@ internal sealed class StaffController : IDisposable
         var money = MoneyManager.Instance;
         if (!money || (!PhotonAuthority.IsOfflineRoom && !money.NetworkMoneyManager) ||
             !money.HasMoney((float)(cents / 100d))) return false;
-        shop = money;
         var host = authority;
         try
         {
@@ -221,7 +226,6 @@ internal sealed class StaffController : IDisposable
     public void Update(SessionHost? host, Action publish)
     {
         if (state == null || host != authority) return;
-        if (host != null && !shop && MoneyManager.HasInstance) shop = MoneyManager.Instance;
         if (publishPayroll)
         {
             publish();
@@ -289,6 +293,7 @@ internal sealed class StaffController : IDisposable
         authority = null;
         hostRoom = null;
         Roster = null;
+        funds = new StaffFunds(new ShopLedger());
         publishPayroll = false;
         sequence = nextPose = nextSpawn = 0;
         if (client != null && handler != null) client.remove_EventReceived(handler);

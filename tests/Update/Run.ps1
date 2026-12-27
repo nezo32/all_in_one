@@ -23,11 +23,13 @@ $params = @{ GamePath = $game; BackupRoot = $backups }
 $plugins = 'AllInOne.Mod.dll', 'AllInOne.Core.dll'
 $mod = $plugins[0]
 $core = $plugins[1]
+$sidecar = "AllInOne/$('A' * 64).aio"
 $originals = @(
     'Supermarket Simulator.exe', 'UnityPlayer.dll', 'GameAssembly.dll',
     'Supermarket Simulator_Data/il2cpp_data/Metadata/global-metadata.dat',
     'winhttp.dll', 'BepInEx/core/BepInEx.Core.dll', 'BepInEx/core/BepInEx.Unity.IL2CPP.dll',
-    'BepInEx/config/settings.cfg', 'BepInEx/plugins/Other.dll', 'slot.sav'
+    'BepInEx/config/settings.cfg', 'BepInEx/plugins/Other.dll', 'slot.sav',
+    $sidecar, "$sidecar.bak", "$relative/legacy.aio"
 )
 
 function Assert-True([bool] $Test, [string] $Description) {
@@ -82,6 +84,7 @@ try {
         $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName("$game/$name"))
         [IO.File]::WriteAllText("$game/$name", "Fixture $name")
     }
+    $prior = @{}
     foreach ($dll in $plugins) {
         [IO.File]::Copy("$ReleasePath/$dll", "$release/$dll")
         if ($PreviousPath) { [IO.File]::Copy("$PreviousPath/$dll", "$target/$dll") }
@@ -90,8 +93,12 @@ try {
             [IO.File]::Copy("$release/$dll", "$target/$dll")
             [IO.File]::AppendAllText("$target/$dll", 'prior')
         }
-        Assert-True ((Get-FileHash "$target/$dll").Hash -ne (Get-FileHash "$release/$dll").Hash) "distinct $dll"
+        $prior[$dll] = (Get-FileHash -LiteralPath "$target/$dll").Hash
+        Assert-True ($prior[$dll] -ne (Get-FileHash -LiteralPath "$release/$dll").Hash) "distinct $dll"
     }
+    $from = [Diagnostics.FileVersionInfo]::GetVersionInfo("$target/$mod").ProductVersion
+    $to = [Diagnostics.FileVersionInfo]::GetVersionInfo("$release/$mod").ProductVersion
+    Write-Host "Testing update $from -> $to (synthetic previous pair: $(!$PreviousPath))"
     $initial = Get-GameFiles
     $unchanged = Get-GameFiles -ExcludePair
     $steam = @('"appid" "2670630"', '"buildid" "27571183"', '"installdir" "Supermarket Simulator"')
@@ -145,10 +152,13 @@ try {
     $update = & $script @params
     $read = @{ GamePath = $game; ManifestHash = $update.ManifestHash }
     $backup = $update.Backup
+    $entries = @(Get-ChildItem -LiteralPath $backup -Force -Recurse -Name)
+    Assert-True (!(Compare-Object ($plugins + 'manifest.json') $entries -CaseSensitive)) 'backup contains only plugin pair and manifest'
     foreach ($dll in $plugins) {
+        Assert-True ((Get-FileHash -LiteralPath "$backup/$dll").Hash -eq $prior[$dll]) "preserved previous $dll"
         Assert-True ((Get-FileHash "$target/$dll").Hash -eq (Get-FileHash "$release/$dll").Hash) "updated $dll"
     }
-    Assert-True ((Get-GameFiles -ExcludePair) -eq $unchanged) 'originals, settings, foreign plugin and save untouched'
+    Assert-True ((Get-GameFiles -ExcludePair) -eq $unchanged) 'originals, settings, foreign plugin, native save and sidecars untouched'
     $first = Get-GameFiles
     $verified = & $script @read -Verify $backup
     Assert-True ($verified.Action -eq 'Verify') 'verify installed pair'
@@ -171,7 +181,9 @@ try {
     Assert-Rejected { & $script @read -Rollback $backup } 'Unexpected installed file'
     [IO.File]::Copy("$ReleasePath/$core", "$target/$core", $true)
     Assert-True ((Get-GameFiles) -eq $first) 'snapshot and both files checked before rollback'
-    [IO.File]::WriteAllText("$game/BepInEx/config/settings.cfg", 'user edit')
+    $edits = 'BepInEx/config/settings.cfg', 'slot.sav', $sidecar, "$sidecar.bak"
+    foreach ($file in $edits) { [IO.File]::WriteAllText("$game/$file", "user edit $file") }
+    $edited = Get-GameFiles -ExcludePair
     [IO.File]::Delete($sums)
     foreach ($dll in $plugins) { [IO.File]::Delete("$release/$dll") }
     $lock = [IO.File]::Open("$target/$core", 'Open', 'Read', 'Read')
@@ -180,9 +192,8 @@ try {
     Assert-Rejected { & $script @read -Verify $backup } 'SHA-256 mismatch'
     $null = & $script @read -Rollback $backup
     $null = & $script @read -Rollback $backup
-    $settings = 'BepInEx/config/settings.cfg'
-    Assert-True ([IO.File]::ReadAllText("$game/$settings") -eq 'user edit') 'settings edited after update survive rollback'
-    [IO.File]::WriteAllText("$game/$settings", "Fixture $settings")
+    Assert-True ((Get-GameFiles -ExcludePair) -eq $edited) 'settings, save and sidecars edited after update survive rollback'
+    foreach ($file in $edits) { [IO.File]::WriteAllText("$game/$file", "Fixture $file") }
     Assert-True ((Get-GameFiles) -eq $initial) 'resume interrupted rollback and repeat without package dependency'
 }
 finally {

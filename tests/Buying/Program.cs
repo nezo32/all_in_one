@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using AllInOne.Core.Employees;
+using AllInOne.Core.Persistence;
 using AllInOne.Core.Session;
 using AllInOne.Mod.Buying;
 using AllInOne.Mod.Staff;
@@ -13,6 +14,8 @@ Run("Confirm once, native debit and reentrant callback", Confirm);
 Run("Partial delivery, delayed or ambiguous debit and balance precision", Failure);
 Run("Immutable scans, duplicate product and shared daily ledger", Rescan);
 Run("Delayed native request, wrong debit and cross-worker lockout", Delayed);
+Run("Loaded shipment, transit, invoice history and daily spending", Loaded);
+Run("Save during partial delivery or pending payment blocks retries", Pending);
 
 static void Run(string test, Action check)
 {
@@ -248,5 +251,96 @@ static void Failure()
         try { Check(!Attempt()); }
         catch (ApplicationException) when (fault is 2 or 3) { }
         Check(shop.Uncertain && !Attempt() && deliveries == 1 && charges == (fault >= 3 ? 1 : 0));
+    }
+}
+
+static SessionHost Open(ShopState? saved) => SessionHost.Restore(saved,
+    (_, _) => throw new InvalidOperationException("Unexpected staff action"));
+
+static void Loaded()
+{
+    var host = Open(new ShopState { DailyBudget = 300, MinimumBalance = 100,
+        Roster = new RosterSnapshot(true, false, null, null) });
+    var shop = new Procurement(host.Roster);
+    var missing = new[] { new ProductStock(8, 1, 10, 100) };
+    float balance = 10;
+    int debits = 0;
+    PurchaseOrder? receipt = null;
+    bool Submit(PurchaseOrder order)
+    {
+        receipt = order;
+        return shop.Settle(order, 100, balance, () => balance, () => true, amount =>
+        {
+            debits++;
+            StaffFunds.Observe(-amount, false, true);
+            balance -= amount;
+        });
+    }
+    Check(shop.TryOrder(host.Snapshot(), 7, 1000, 0, missing, Rates(), Submit));
+    var saved = new ShopState { PickerUncertain = true };
+    saved.Racks.Add(("left", "right"));
+    host.Capture(saved);
+    Check(saved.Day == 7 && saved.Spent == 150 && !saved.Uncertain &&
+        saved.Placed.SetEquals(new[] { receipt!.OrderId }) && saved.Invoices.SetEquals(saved.Placed));
+    var loaded = Open(saved);
+    shop = new Procurement(loaded.Roster);
+    saved.Invoices.Clear();
+    saved.Placed.Clear();
+    Check(!Submit(receipt!) && debits == 1);
+    var stock = new EmployeeStock();
+    stock.Set(missing[0]);
+    Check(!new Buyer(loaded.Roster, stock).TryPurchase(receipt!.OrderId, 7, 850, 300, 100, Unexpected));
+    var boxes = new BoxInventory();
+    foreach (var area in new[] { Transit, Unloading, Warehouse })
+    {
+        boxes.Observe(123, 8, 10, area);
+        var observed = new[] { boxes.Product(8, 1, 10, 100, 0) };
+        Check(!shop.TryOrder(loaded.Snapshot(), 7, 850, 0, observed, Rates(), Unexpected));
+    }
+    Check(!shop.TryOrder(State(loaded.Roster, 149), 7, 850, 0, missing, Rates(), Unexpected));
+    Check(!shop.TryOrder(State(loaded.Roster, 299), 7, 850, 0, missing, Rates(), Unexpected));
+    Check(shop.TryOrder(loaded.Snapshot(), 7, 850, 0, missing, Rates(), Submit));
+    Check(!shop.TryOrder(loaded.Snapshot(), 7, 700, 0, missing, Rates(), Unexpected));
+    Check(saved.Spent == 150 && saved.Invoices.Count == 0 && saved.Placed.Count == 0);
+    loaded.Capture(saved);
+    Check(saved.Spent == 300 && saved.Invoices.Count == 2 && saved.Placed.SetEquals(saved.Invoices));
+    Check(saved.PickerUncertain && saved.Racks.Count == 1);
+    Check(shop.TryOrder(loaded.Snapshot(), 8, 700, 0, missing, Rates(), Submit));
+    Check(debits == 3 && balance == 5.5f);
+    loaded.Capture(saved);
+    Check(saved.Day == 8 && saved.Spent == 150 && saved.Invoices.Count == 3);
+}
+
+static void Pending()
+{
+    foreach (bool delivered in new[] { false, true })
+    {
+        var host = Open(new ShopState { DailyBudget = 300, Roster = new RosterSnapshot(true, false, null, null) });
+        var shop = new Procurement(host.Roster);
+        var missing = new[] { new ProductStock(8, 1, 10, 100) };
+        var nested = new ShopState();
+        var failed = new ShopState();
+        int deliveries = 0, debits = 0;
+        Check(!shop.TryOrder(host.Snapshot(), 7, 1000, 0, missing, Rates(), order =>
+            shop.Settle(order, 0, 10, () => 10, () =>
+            {
+                deliveries++;
+                host.Capture(nested);
+                return delivered;
+            }, _ => debits++)));
+        host.Capture(failed);
+        foreach (var checkpoint in new[] { nested, failed })
+        {
+            var reload = Open(checkpoint);
+            var buyer = new Procurement(reload.Roster);
+            Check(buyer.Uncertain && !buyer.TryOrder(reload.Snapshot(), 8, 1000, 0, missing, Rates(), Unexpected));
+            Check(!reload.TryPay(EmployeeRole.Buyer, 8, 5, _ => throw new Exception()));
+            Check(!reload.Roster.TryHire(EmployeeRole.Picker, "blocked"));
+            Check(reload.Roster.TryFire(EmployeeRole.Buyer, "allowed"));
+        }
+        Check(deliveries == 1 && debits == (delivered ? 1 : 0));
+        var clean = Open(null);
+        clean.Capture(failed);
+        Check(!failed.Uncertain && failed.Day == null && failed.Spent == 0 && !failed.Roster.BuyerHired);
     }
 }

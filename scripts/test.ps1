@@ -1,12 +1,26 @@
 #Requires -Version 7.3
 [CmdletBinding()]
-param([string] $PackagePath, [string] $LoaderZip)
+param(
+    [string] $PackagePath,
+    [string] $LoaderZip,
+    [string] $ArtifactsPath = "$PSScriptRoot/../artifacts",
+    [string[]] $PreviousPath
+)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetDirectoryName($PSScriptRoot)
-$artifacts = Join-Path $repo 'artifacts'
+$artifacts = [IO.Path]::GetFullPath($ArtifactsPath, $PWD.ProviderPath)
 if ($LoaderZip) { $LoaderZip = (Resolve-Path -LiteralPath $LoaderZip).ProviderPath }
+$buildRoot = if ($PackagePath) { 'verification' } else { 'build' }
+foreach ($previous in $PreviousPath) {
+    $source = (Resolve-Path -LiteralPath $previous).ProviderPath
+    foreach ($output in $buildRoot, 'tests', 'missing-game') {
+        if ($source.StartsWith("$(Join-Path $artifacts $output)\", [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Previous binaries would be at risk of replacement. Choose a separate -ArtifactsPath.'
+        }
+    }
+}
 if ($PackagePath) {
     $package = (Resolve-Path -LiteralPath $PackagePath).ProviderPath
     $verify = Join-Path $artifacts 'verification'
@@ -20,7 +34,7 @@ if ($PackagePath) {
     Write-Host 'PASS independent rebuild matches candidate'
 }
 else {
-    $result = & "$PSScriptRoot/package.ps1"
+    $result = & "$PSScriptRoot/package.ps1" -OutputDirectory $artifacts
     $package = $result.Package
 }
 
@@ -42,11 +56,11 @@ function Invoke-ManagedTest([string] $Project, [switch] $MissingGame) {
 }
 
 foreach ($project in 'Buying', 'Delivery', 'Employees', 'LimitBindings', 'Logistics', 'Network',
-                     'Picking', 'Racks', 'Runtime', 'Session', 'Staff', 'UI') {
+                     'Persistence', 'Picking', 'Racks', 'Runtime', 'SaveBinding', 'Session', 'Staff', 'UI') {
     Invoke-ManagedTest $project
 }
 Invoke-ManagedTest LimitBindings -MissingGame
 python -B -X utf8 -m unittest discover -s "$repo/tests" -p 'test_*.py'
 if ($LASTEXITCODE) { throw "Python tests failed ($LASTEXITCODE)." }
-& "$repo/tests/Packaging/Run.ps1" -PackagePath $package -ReleasePath $result.Release -LoaderZip $LoaderZip
+& "$repo/tests/Packaging/Run.ps1" -PackagePath $package -ReleasePath $result.Release -LoaderZip $LoaderZip -PreviousPath $PreviousPath
 Write-Host "PASS All In One $($result.SHA256)"

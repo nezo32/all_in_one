@@ -11,6 +11,9 @@ internal sealed class LimitAdapter : IDisposable
     private readonly LimitBindings game;
     private readonly Action<string> report;
     private static LimitAdapter? active;
+    // Synchronous only. Never retain the game's cart in the adapter.
+    internal static event Action<object, int, int>? AdditionRejected;
+    private Func<bool>? canPurchase;
     private OrderLimits limits;
     private bool missingStreetReported, bindingFaultReported;
     [ThreadStatic] private static int nonProductDepth;
@@ -64,6 +67,9 @@ internal sealed class LimitAdapter : IDisposable
         return true;
     }
 
+    // Check at each native entry point, including a response delivered before the next Update.
+    public void SetPurchaseGuard(Func<bool>? guard) => canPurchase = guard;
+
     public void Dispose()
     {
         if (active == this) active = null;
@@ -101,7 +107,7 @@ internal sealed class LimitAdapter : IDisposable
 
     private bool OnCheckFailure(Exception error)
     {
-        bool useStock = limits.OrderLimit == 0 && limits.ZoneLimit == 0;
+        bool useStock = canPurchase == null && limits.OrderLimit == 0 && limits.ZoneLimit == 0;
         if (useStock && active == this) active = null;
         if (bindingFaultReported) return useStock;
         bindingFaultReported = true;
@@ -165,10 +171,17 @@ internal sealed class LimitAdapter : IDisposable
             if (addition != null)
             {
                 int incoming = (int)game.Quantity.GetValue(addition)!;
-                if (incoming <= 0 || incoming > int.MaxValue - total ||
-                    !limits.AllowsOrder(products + incoming)) return false;
+                if (incoming <= 0) return false;
+                if (limits.OrderLimit > 0 && incoming > limits.OrderLimit - products)
+                {
+                    try { AdditionRejected?.Invoke(cart, products, limits.OrderLimit); }
+                    catch (Exception) { /* Presentation cannot change a purchase decision. */ }
+                    return false;
+                }
+                if (incoming > int.MaxValue - total) return false;
             }
-            if (purchase && (!limits.AllowsOrder(products) || ZoneAllows(products) == false)) return false;
+            if (purchase && (canPurchase?.Invoke() == false || !limits.AllowsOrder(products) ||
+                ZoneAllows(products) == false)) return false;
 
             // CartMaxed compares all entries. Only product boxes consume F1a.
             int cap = limits.OrderLimit == 0 ? int.MaxValue : limits.OrderLimit;

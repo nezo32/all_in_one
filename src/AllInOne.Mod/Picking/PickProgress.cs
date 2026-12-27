@@ -14,10 +14,19 @@ internal sealed class PickProgress
     public OnlineOrder Order { get; }
     public int Count { get; private set; }
 
-    public PickProgress(EmployeeRoster roster, string id, IReadOnlyDictionary<int, int> requested)
+    public PickProgress(EmployeeRoster roster, string id, IReadOnlyDictionary<int, int> requested,
+        IReadOnlyDictionary<int, int>? sealedContents = null)
     {
         picker = new OnlinePicker(roster, stock);
-        if (!picker.TryAccept(id, requested, _ => true)) throw new InvalidOperationException();
+        if (sealedContents == null)
+        {
+            if (!picker.TryAccept(id, requested, _ => true)) throw new InvalidOperationException();
+        }
+        else
+        {
+            if (!picker.TryResumePacked(id, requested, sealedContents)) throw new InvalidOperationException();
+            foreach (int units in sealedContents.Values) Count = checked(Count + units);
+        }
         Order = picker[id];
     }
 

@@ -97,9 +97,8 @@ public sealed class Buyer
 
         if (lines.Count == 0) return false;
         var order = new PurchaseOrder(orderId, lines, boxes, cost);
-        if (!roster.Confirm(() => placeOrder(order))) return false;
+        if (!ledger.TryPlace(orderId, () => roster.Confirm(() => placeOrder(order)))) return false;
 
-        ledger.Placed.Add(orderId);
         ledger.Spent += cost;
         foreach (var line in lines)
             stock[line.ProductId].Adjust(StockArea.Transit, line.Units);

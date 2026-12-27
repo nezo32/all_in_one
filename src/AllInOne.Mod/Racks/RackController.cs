@@ -3,6 +3,7 @@ extern alias unity;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using AllInOne.Core.Persistence;
 using AllInOne.Mod.Network;
 using ExitGames.Client.Photon;
 using Il2CppInterop.Runtime.InteropTypes.Arrays;
@@ -21,16 +22,54 @@ internal sealed class RackController : IDisposable
     private const byte EventCode = 174;
     private readonly Action<string> log;
     private readonly Dictionary<RackPair, RackFrame> frames = new();
-    private RackPairs pairs = new();
+    private RackLayout layout = new();
+    private RackPairs pairs => layout.Pairs;
     private LoadBalancingClient? client;
     private Il2CppSystem.Action<EventData>? handler;
     private Room? room;
-    private int master;
+    private int master, lastRevision;
     private long nextScan, nextSync;
-    private bool disposed, failed, offline;
+    private bool disposed, failed, offline, owner;
     public int Count => frames.Count;
 
     public RackController(Action<string> log) => this.log = log;
+
+    public void Restore(ShopState state)
+    {
+        if (disposed || !PhotonAuthority.IsLocalMaster)
+            throw new InvalidOperationException("Only the shop owner can restore XL racks.");
+        Reset();
+        layout = new RackLayout(state, lastRevision);
+        owner = true;
+        // Bind immediately. The first Update may follow a save request.
+        Attach(PhotonNetwork.CurrentRoom, PhotonAuthority.IsOfflineRoom,
+            PhotonAuthority.IsOfflineRoom ? PhotonAuthority.OfflineActor : PhotonNetwork.MasterClient.ActorNumber);
+    }
+
+    public void Capture(ShopState state)
+    {
+        if (disposed || !owner || room == null || !PhotonAuthority.IsLocalMaster ||
+            room.Pointer != PhotonNetwork.CurrentRoom?.Pointer || offline != PhotonAuthority.IsOfflineRoom ||
+            (!offline && (master != PhotonNetwork.MasterClient?.ActorNumber ||
+                          client?.Pointer != PhotonNetwork.NetworkingClient?.Pointer)))
+            throw new InvalidOperationException("XL rack authority changed.");
+        // A native save may occur between two scans, including immediately after a move.
+        RefreshChoices();
+        layout.Capture(state);
+    }
+
+    private void Attach(Room current, bool local, int host)
+    {
+        room = current;
+        client = local ? null : PhotonNetwork.NetworkingClient;
+        master = host;
+        offline = local;
+        if (client != null)
+        {
+            handler = new Action<EventData>(OnEvent);
+            client.add_EventReceived(handler);
+        }
+    }
 
     public void Update()
     {
@@ -45,26 +84,21 @@ internal sealed class RackController : IDisposable
             if (current?.Pointer != room?.Pointer || local != offline ||
                 (room != null && source?.Pointer != client?.Pointer))
             {
-                Leave();
-                if (current == null || (!local && source == null) || host <= 0) return;
-                room = current;
-                client = source;
-                master = host;
-                offline = local;
-                if (client != null)
-                {
-                    handler = new Action<EventData>(OnEvent);
-                    client.add_EventReceived(handler);
-                }
+                Reset();
+                // Only Restore can activate a host. A new room or transport
+                // must not turn an unbound client into a shop owner.
+                if (current == null || local || source == null || host <= 0 || PhotonAuthority.IsLocalMaster) return;
+                Attach(current, local, host);
             }
             if (room == null || failed || host <= 0) return;
             if (!local && (PhotonNetwork.LocalPlayer?.ActorNumber is not > 0 ||
                 (PhotonNetwork.LocalPlayer.ActorNumber == host) != PhotonAuthority.IsLocalMaster)) return;
-            if (master != host)
+            if (master != host || owner != PhotonAuthority.IsLocalMaster)
             {
-                master = host;
-                pairs.ChangeMaster(PhotonAuthority.IsLocalMaster);
-                nextScan = nextSync = 0;
+                failed = true;
+                ClearFrames();
+                log("XL frames paused after a change of host.");
+                return;
             }
 
             long now = Environment.TickCount64;
@@ -127,21 +161,29 @@ internal sealed class RackController : IDisposable
 
     private void Apply(ReadOnlySpan<byte> request)
     {
-        if (!pairs.Apply(request, p => RackSection.Resolve(p, out _, out _))) return;
+        if (!layout.Apply(request, RackSection.Scan, p => RackSection.Inspect(p, out _, out _) == true)) return;
         nextScan = nextSync = 0;
+    }
+
+    private void RefreshChoices()
+    {
+        if (!layout.HasChoices || RackSection.Scan() is not { } index) return;
+        int revision = pairs.Revision;
+        layout.Reconcile(index, p => RackSection.Inspect(p, out _, out _));
+        if (revision != pairs.Revision) nextSync = 0;
     }
 
     private void Reconcile()
     {
+        if (PhotonAuthority.IsLocalMaster) RefreshChoices();
         foreach (var pair in frames.Keys.ToArray())
             if (!pairs.Contains(pair)) RemoveFrame(pair);
         foreach (var pair in pairs.All.ToArray())
         {
-            if (!RackSection.Resolve(pair, out var left, out var right))
+            if (RackSection.Inspect(pair, out var left, out var right) != true)
             {
                 RemoveFrame(pair);
                 // A client may still be materializing both native sections on reconnect.
-                if (PhotonAuthority.IsLocalMaster && pairs.Remove(pair)) nextSync = 0;
                 continue;
             }
             if (frames.TryGetValue(pair, out var frame) && frame.Matches(left, right)) continue;
@@ -177,7 +219,8 @@ internal sealed class RackController : IDisposable
                 member.ActorNumber != ev.Sender) return;
             var data = ev.CustomData?.TryCast<Il2CppStructArray<byte>>();
             if (data is not { Length: >= 9 and <= RackPairs.MaxLength }) return;
-            if (PhotonAuthority.IsLocalMaster) Apply(data.AsSpan());
+            if (owner != PhotonAuthority.IsLocalMaster) return;
+            if (owner) Apply(data.AsSpan());
             else if (ev.Sender == master && pairs.Restore(data.AsSpan())) nextScan = 0;
         }
         catch (Exception error)
@@ -192,7 +235,7 @@ internal sealed class RackController : IDisposable
         frames.Clear();
     }
 
-    private void Leave()
+    public void Reset()
     {
         if (client != null && handler != null) client.remove_EventReceived(handler);
         handler = null;
@@ -201,7 +244,9 @@ internal sealed class RackController : IDisposable
         master = 0;
         nextScan = nextSync = 0;
         failed = offline = false;
-        pairs = new RackPairs();
+        if (owner) lastRevision = Math.Max(lastRevision, pairs.Revision);
+        owner = false;
+        layout = new RackLayout();
         ClearFrames();
     }
 
@@ -209,6 +254,6 @@ internal sealed class RackController : IDisposable
     {
         if (disposed) return;
         disposed = true;
-        Leave();
+        Reset();
     }
 }

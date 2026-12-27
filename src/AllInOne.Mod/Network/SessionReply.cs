@@ -8,7 +8,7 @@ namespace AllInOne.Mod.Network;
 internal static class SessionReply
 {
     private const int Header = 5, IdSize = 16;
-    private const byte Receipt = 4, Read = 5;
+    private const byte Receipt = 4, Read = 5, Paused = 6;
     private const int Payload = Header + IdSize + 1;
 
     public static byte[] Request(Guid nonce)
@@ -25,6 +25,23 @@ internal static class SessionReply
         if (bytes.Length != Header + IdSize || !SessionCodec.IsSnapshotRequest(bytes[..Header])) return false;
         nonce = new Guid(bytes.AsSpan(Header));
         return nonce != Guid.Empty;
+    }
+
+    // Invalidate only this session, never the next shop a client might have joined.
+    public static byte[] Pause(Guid sessionId)
+    {
+        var bytes = Request(sessionId);
+        bytes[4] = Paused;
+        return bytes;
+    }
+
+    public static bool TryPause(byte[] bytes, out Guid sessionId)
+    {
+        sessionId = default;
+        if (bytes.Length != Header + IdSize || bytes[0] != 'A' || bytes[1] != 'I' || bytes[2] != 'O' ||
+            bytes[3] != SessionCodec.ProtocolVersion || bytes[4] != Paused) return false;
+        sessionId = new Guid(bytes.AsSpan(Header));
+        return sessionId != Guid.Empty;
     }
 
     public static byte[] Encode(Guid id, CommandResult? result, SessionSnapshot state)

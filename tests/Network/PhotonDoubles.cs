@@ -36,7 +36,7 @@ namespace ExitGames.Client.Photon
 
 namespace Photon.Realtime
 {
-    internal sealed record Player(int ActorNumber, bool IsInactive = false);
+    internal sealed record Player(int ActorNumber, bool IsInactive = false, bool HasRejoined = false);
     internal sealed class Room(int id)
     {
         public IntPtr Pointer => id;
@@ -65,6 +65,7 @@ namespace Photon.Pun
     internal static class PhotonNetwork
     {
         public static bool InRoom, OfflineMode, IsMasterClient;
+        public static bool RefuseNextEvent { get; set; }
         public static Player? LocalPlayer, MasterClient;
         public static LoadBalancingClient? NetworkingClient;
         public static Room? CurrentRoom;
@@ -73,6 +74,11 @@ namespace Photon.Pun
         public static bool RaiseEvent(byte code, Il2CppSystem.Object data, RaiseEventOptions options,
             SendOptions reliability)
         {
+            if (RefuseNextEvent)
+            {
+                RefuseNextEvent = false;
+                return false;
+            }
             var bytes = data.Cast<Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppStructArray<byte>>();
             Sent.Add((code, options, bytes.AsSpan().ToArray()));
             return true;

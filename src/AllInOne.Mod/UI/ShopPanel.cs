@@ -24,6 +24,8 @@ internal sealed partial class ShopPanel : IDisposable
     private readonly PanelInput input = new();
     private readonly CartNotice cart = new();
     private readonly Action<string> log;
+    private readonly Func<string?> notice;
+    private readonly Func<int?> reviewOrder;
     private ComputerInteraction? interaction;
     private Computer? computer;
     private HiringTab? hiring;
@@ -38,10 +40,12 @@ internal sealed partial class ShopPanel : IDisposable
     private string status = "";
     private Quote? buyer, picker;
 
-    public ShopPanel(PhotonBridge bridge, Action<string> log)
+    public ShopPanel(PhotonBridge bridge, Action<string> log, Func<string?> notice, Func<int?> reviewOrder)
     {
         this.bridge = bridge;
         this.log = log;
+        this.notice = notice;
+        this.reviewOrder = reviewOrder;
         if (active != null) throw new InvalidOperationException("Shop panel already attached.");
         editor = new ShopEditor(bridge, QuoteFor);
         bridge.Reset += Reset;
@@ -73,12 +77,15 @@ internal sealed partial class ShopPanel : IDisposable
     private void Reset()
     {
         input.Reset();
+        // Defer Unity teardown to the panel update rather than the network callback.
+        cart.Reset();
         updateValidation = null;
         focusRow = 0;
         dirty = true;
     }
 
     private bool TryActivate() => !dirty && host && anchor && input.TryActivate(bridge.Current, Time.frameCount);
+    private PanelNotices ReadNotices() => new(bridge.Current.HasValue, notice(), reviewOrder());
 
     private bool FindManagement(Computer current)
     {
@@ -146,7 +153,7 @@ internal sealed partial class ShopPanel : IDisposable
             Detach();
             computer = current;
         }
-        cart.Update(current, bridge.Current, log);
+        cart.Update(current, bridge.HasFreshSnapshot ? bridge.Current : null, log);
         if (!FindManagement(current)) return;
         if (!host!.gameObject.activeInHierarchy || host.rect.width < 1 || host.rect.height < 1)
         {
@@ -181,6 +188,7 @@ internal sealed partial class ShopPanel : IDisposable
             return;
         }
         if (!open) return;
+        view.ShowNotices(ReadNotices());
         updateValidation?.Invoke();
         view.UpdateFocus();
         if (keys == null) return;

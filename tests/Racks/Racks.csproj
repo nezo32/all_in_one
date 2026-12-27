@@ -6,6 +6,8 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
   <ItemGroup>
+    <ProjectReference Include="../../src/AllInOne.Core/AllInOne.Core.csproj" />
     <Compile Include="../../src/AllInOne.Mod/Racks/RackPairs.cs" />
+    <Compile Include="../../src/AllInOne.Mod/Racks/RackLayout.cs" />
   </ItemGroup>
 </Project>

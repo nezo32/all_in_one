@@ -37,6 +37,14 @@ internal sealed class PanelInput
     }
 }
 
+internal readonly record struct PanelNotices(bool HasSnapshot, string? Notice, int? Order)
+{
+    public string? Shop => Notice ?? (HasSnapshot ? null : "Синхронизация… Проверьте, что у всех одна версия мода.");
+    public string? Review => Order is int id ? $"Заказ №{id}. Вручную сверьте пакет и статус доставки." : null;
+    public int ShopHeight => Shop == null ? 0 : 48;
+    public int Height => ShopHeight + (Order.HasValue ? 48 : 0);
+}
+
 internal static class PanelLayout
 {
     public const float DraftInset = 68;

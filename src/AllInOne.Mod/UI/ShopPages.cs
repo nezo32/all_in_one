@@ -53,6 +53,7 @@ internal sealed partial class ShopPanel
         ui.ActionButton("Закупки", w - 335, 23, 152, 51, () => Open(false), selecting,
             !staff ? Primary : Muted);
         var close = ui.ActionButton("Назад · Esc", w - 171, 23, 148, 51, Back, true, Muted);
+        ui.ShowNotices(ReadNotices());
         Selectable? focus = null;
         if (bridge.Current is { } state)
         {
@@ -61,7 +62,6 @@ internal sealed partial class ShopPanel
             else if (staff) focus = Employees(ui, state);
             else focus = Settings(ui, state);
         }
-        else ui.Label("Синхронизация…", 28, 135, w - 56, 75, 28, true);
 
         ui.Box(0, h - 70, w, 70, Color.white);
         ui.Label(status.Length != 0 ? status : "Tab · выбор     Enter · действие     Esc · назад",
@@ -79,7 +79,7 @@ internal sealed partial class ShopPanel
     {
         var w = ui.Width;
         Selectable? focus = null;
-        ui.BeginList(98, ui.Height - 168, 430);
+        ui.BeginList(430);
         for (int i = 0; i < 2; ++i)
         {
             var role = i == 0 ? EmployeeRole.Buyer : EmployeeRole.Picker;
@@ -110,7 +110,7 @@ internal sealed partial class ShopPanel
     {
         bool fire = ShopEditor.Hired(state, role);
         float w = ui.Width;
-        ui.BeginList(98, ui.Height - 168, 430);
+        ui.BeginList(430);
         ui.Box(20, 18, w - 40, 396, Color.white);
         ui.Label((fire ? "Увольнение" : "Наём") + " · " + Name(role), 48, 34, w - 96, 63,
             30, true, fire ? Danger : Ink);
@@ -137,7 +137,7 @@ internal sealed partial class ShopPanel
     {
         float w = ui.Width, y = 7;
         bool editing = editor.Editing.HasValue && !editor.Busy;
-        ui.BeginList(98, ui.Height - 168, editing ? 690 : 480);
+        ui.BeginList(editing ? 690 : 480);
         Selectable? focus = null;
         for (int i = 0; i < Rows.Length; ++i)
         {

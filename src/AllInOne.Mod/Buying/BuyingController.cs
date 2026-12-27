@@ -19,6 +19,7 @@ internal sealed class BuyingController : IDisposable
     private readonly Action<EmployeeRole, bool> work;
     private readonly Action<EmployeeRole> stop;
     private readonly Action<string> log;
+    private readonly Func<bool>? canAct;
     private readonly IntPtr? room = PhotonNetwork.CurrentRoom?.Pointer;
     private enum Stage { Idle, Inspect, Order }
     private Stage stage;
@@ -27,16 +28,18 @@ internal sealed class BuyingController : IDisposable
     private bool disposed, reported;
 
     public BuyingController(EmployeeRoster roster, Func<EmployeeRole, Vector3, bool> moveTo,
-        Action<EmployeeRole, bool> work, Action<EmployeeRole> stop, Action<string> log)
+        Action<EmployeeRole, bool> work, Action<EmployeeRole> stop, Action<string> log, Func<bool>? canAct = null)
     {
         purchases = new Procurement(roster);
         this.moveTo = moveTo;
         this.work = work;
         this.stop = stop;
         this.log = log;
+        this.canAct = canAct;
     }
 
-    private bool Host => PhotonAuthority.IsLocalMaster && room == PhotonNetwork.CurrentRoom?.Pointer;
+    private bool Host => (canAct?.Invoke() ?? true) && PhotonAuthority.IsLocalMaster &&
+        room == PhotonNetwork.CurrentRoom?.Pointer;
 
     public void Update(SessionSnapshot snapshot)
     {
@@ -98,7 +101,9 @@ internal sealed class BuyingController : IDisposable
     private static bool MarketOpen(out MarketShoppingCart cart)
     {
         cart = null!;
-        if (!CartManager.HasInstance || !DayCycleManager.HasInstance || DayCycleManager.Instance.EndOfDay)
+        // During load the managers can precede the local player and the restored inventory.
+        if (!PlayerManager.HasInstance || !PlayerManager.Instance.LocalPlayer ||
+            !CartManager.HasInstance || !DayCycleManager.HasInstance || DayCycleManager.Instance.EndOfDay)
             return false;
         cart = CartManager.Instance.MarketShoppingCart;
         if (!cart || cart.TooLateToOrderGoods || cart.CloseMarket || !cart.m_canPurchase) return false;

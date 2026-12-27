@@ -56,6 +56,31 @@ class PipelineJourney(unittest.TestCase):
         (self.root / ".codex/agents/designer.toml").unlink()
         self.assert_refused_without_changes("attempt", key, "U2", "designer", "Проверка")
 
+    def test_game_designer_stages_and_local_profile(self):
+        key = self.cli("task", "gameplay", "Магазин", "Сохранить прогресс", "кооператив", "--standard")
+        self.cli("status", key, "ACTIVE")
+        workers = self.root / ".plan/tasks" / key / "workers"
+        self.cli("attempt", key, "U1", "designer", "Интерфейс")
+        ui = workers / "U1-1/ASSIGNMENT.md"
+        original = ui.read_bytes()
+        self.assertNotIn("хост", original.decode("utf-8"))
+
+        for unit, goal in (("U2", "Сценарии игрока"), ("U3", "Независимая приёмка")):
+            output = self.cli("attempt", key, unit, "game_designer", goal)
+            assignment = workers / f"{unit}-1/ASSIGNMENT.md"
+            self.assertEqual(self.root / output, assignment)
+            content = assignment.read_text(encoding="utf-8")
+            self.assertIn(f"# {unit}-1 · game_designer", content)
+            self.assertIn(goal, content)
+            self.assertIn("хоста и клиента", content)
+            self.assertIn("OPEN или BLOCKED", content)
+            self.assertIn("PROGRESS.md", content)
+
+        (self.root / ".codex/agents/game_designer.toml").unlink()
+        self.assert_refused_without_changes("attempt", key, "U3", "game_designer", "Перепроверить")
+        self.cli("validate", key)
+        self.assertEqual(original, ui.read_bytes())
+
     def test_conflicting_records(self):
         key = self.cli("task", "conflict", "Задача", "Сохранить записи", "индекс")
         self.cli("status", key, "ACTIVE")

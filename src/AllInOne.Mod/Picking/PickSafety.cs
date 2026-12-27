@@ -1,6 +1,4 @@
 using System;
-using System.Collections.Generic;
-using System.Runtime.CompilerServices;
 using AllInOne.Core.Employees;
 
 namespace AllInOne.Mod.Picking;
@@ -9,10 +7,9 @@ namespace AllInOne.Mod.Picking;
 // loaded shop must not refill a second bag for an already touched order.
 internal readonly record struct PickTicket(int Id, int Day, float Time)
 {
-    private static readonly ConditionalWeakTable<ShopLedger, HashSet<PickTicket>> History = new();
-
-    public bool Touched(ShopLedger shop) => History.GetOrCreateValue(shop).Contains(this);
-    public void Mark(ShopLedger shop) => History.GetOrCreateValue(shop).Add(this);
+    public bool Valid => Day >= 0 && float.IsFinite(Time);
+    public bool Touched(ShopLedger shop) => PickHistory.For(shop).Touched(this);
+    public void Mark(ShopLedger shop) => PickHistory.For(shop).Mark(this);
 }
 
 internal sealed class PickReservation

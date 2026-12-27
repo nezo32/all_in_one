@@ -12,6 +12,10 @@ work, preserve independence and exploit meaningful parallelism.
 - Designer — define user flows and original visual direction, then evaluate the
   running UI and verify design corrections. Assign a designer for every task
   that creates or changes UI. Scale research and checks to the affected flows.
+- Game designer (`game_designer`) — define mechanics and player expectations
+  before implementation, including changes to saved progress. Assign a separate
+  independent game designer to assess the playable build. Include both roles
+  when a mechanic also changes the UI.
 - Developer / domain specialist — produce the assigned result and self-check it.
 - Infrastructure engineer — prepare environments, dependencies and CI.
 - Technical writer — produce or update user and operator documentation.
@@ -166,6 +170,20 @@ designer the running build or a way to start it and agree on browser checks and
 evidence. If the runtime exposes only `architect` among the two design roles, keep
 `designer` in the assignment and record the fallback under the root model rules.
 
+For `game_designer`, specify the stage, affected mechanics in [SPEC](../../../../docs/SPEC.md),
+test store, allowed actions and acceptance IDs. Before implementation, require
+reproducible scenarios describing the player's goal, initial state, actions,
+visible feedback, waiting time, failure and recovery. Include boundary cases
+and interactions between mechanics. Track changes in money, stock, orders,
+staff and settings. Give developers and QA the expected outcomes.
+
+Cover a full store lifecycle. Save during unfinished work, reload, restart,
+roll back, switch slots and create a new store in the same slot. Check older
+and damaged data and reopening the store without the mod on authorized test
+copies. Look for lost or duplicated progress and unintended state transfers.
+Compare solo play with host and client actions, concurrent operations, late
+join and reconnect. Record relevant starting and ending values on both sides.
+
 The worker reads the assignment and relevant project state, flags mismatches
 before risky writes, performs only assigned work and verifies the result.
 Record milestones, changes of direction and blockers. Notify the lead promptly
@@ -239,6 +257,15 @@ Apply the relevant steps per unit. Scale depth to impact and reversibility.
    earlier evidence only when its applicability is documented. Rerun required
    final checks against the exact delivery candidate.
 
+For gameplay acceptance, assign a new `game_designer` who did not design,
+implement or integrate the change. Provide the scenarios from section 7 and
+the exact playable candidate. Record the game version, mod artifact digest,
+steps, expected and observed player experience, evidence from both peers for
+co-op, and severity of discrepancies. Repeat affected journeys after fixes.
+Code inspection, automated tests and a solo session cannot establish co-op
+PASS. Leave unobserved gameplay criteria OPEN or BLOCKED. Independent QA and
+review remain required.
+
 ## 10. BROWSER VERIFICATION
 
 For browser-visible behavior, use Playwright MCP when available and allowed,
@@ -271,6 +298,10 @@ Before release, confirm the target, verified artifact identity, configuration,
 dependencies, migration safety, rollback or recovery procedure and success
 signals. Delegate release once required checks pass. Verify the running version,
 health and critical workflows, including browser smoke tests where relevant.
+
+Before releasing the mod, require independent player acceptance of every
+mechanic in SPEC on the release candidate per section 9. Record unresolved
+checks when preparing a candidate. Keep the release pending until they pass.
 
 Record environment, safe URL, artifact ID, time, actions and evidence. Distinguish
 NOT_REQUESTED, PENDING, READY, DEPLOYED, VERIFIED, FAILED and ROLLED_BACK.

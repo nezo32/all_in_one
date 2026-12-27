@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using AllInOne.Core.Employees;
+using AllInOne.Core.Persistence;
 using AllInOne.Mod.Picking;
 using static AllInOne.Core.Employees.PickerAction;
 
@@ -184,3 +185,116 @@ foreach (string scenario in new[] { "ok", "add refused", "add throws", "withdraw
     Check(rack + bag == (scenario == "concurrent stock change" ? 5 : 4));
 }
 Console.WriteLine("PASS rack and bag conservation across refusals, exceptions and concurrent changes");
+
+var key = new SaveKey("test-shop", new byte[32]);
+ShopState Snapshot(PickHistory history)
+{
+    var state = new ShopState();
+    history.Capture(state);
+    Check(SaveCodec.Decode(key, SaveCodec.Encode(key, state), out var copy) == SaveRead.Loaded);
+    return copy!;
+}
+
+PickHistory Loaded(ShopState state)
+{
+    var result = PickHistory.For(new ShopLedger());
+    result.Restore(state);
+    return result;
+}
+
+var journal = PickHistory.For(new ShopLedger());
+var parcel = new PickTicket(21, 10, 14.25f);
+var lines = new Dictionary<int, int> { [3] = 2, [4] = 1 };
+var interrupted = new PickProgress(roster, "21", lines);
+Check(!journal.Attempt(parcel, () => false) && !journal.Touched(parcel));
+ShopState? during = null;
+Check(interrupted.Advance(_ => (2, 0), _ => journal.Attempt(parcel, () =>
+{
+    during = Snapshot(journal);
+    return true;
+})));
+Check(Loaded(during!).Pending(parcel)?.Stage == PickStage.Review);
+journal.Record(parcel, PickCheckpoint.Read(interrupted));
+var partial = Snapshot(journal);
+var restored = Loaded(partial);
+var loose = restored.Pending(parcel)!;
+Check(loose.Stage == PickStage.Loose && loose.Lines[3] == (2, 1) && loose.Lines[4] == (1, 0));
+Check(!loose.CanResume(lines, lines));
+Check(!restored.Touched(parcel with { Day = 11 }) && !restored.Touched(parcel with { Time = 15 }));
+Check(restored.Touched(parcel) && !restored.Touched(parcel with { Id = 22 }));
+restored.BeginScan();
+restored.Review(parcel);
+Check(restored.ReviewOrder == parcel.Id);
+restored.BeginScan(); // completed manually or expired, no longer in the live list
+restored.Review(parcel with { Day = 11 });
+Check(restored.ReviewOrder == null && restored.Touched(parcel));
+restored.Restore(new ShopState());
+Check(!restored.Touched(parcel) && restored.Pending(parcel) == null);
+Console.WriteLine("PASS save inside withdrawal, staged quantity, manual review, expiry, reused ID and new shop");
+
+Check(interrupted.Advance(_ => (1, 0), s => s.Action == TakeFromShelf));
+Check(interrupted.Advance(_ => (0, 1), s => s.Action == TakeFromWarehouse));
+Check(interrupted.Advance(_ => (0, 0), s => s.Action == Pack));
+journal.Record(parcel, PickCheckpoint.Read(interrupted));
+var packed = Snapshot(journal);
+var secondShop = Loaded(packed);
+var sealedBag = secondShop.Pending(parcel)!;
+var wrong = new Dictionary<int, int> { [3] = 1, [4] = 2 };
+Check(sealedBag.CanResume(lines, lines));
+Check(!sealedBag.CanResume(lines, wrong) && !sealedBag.CanResume(wrong, lines));
+var resume = new PickProgress(roster, "21", lines, lines);
+Check(resume.Count == 3 && resume.Order.Status == OnlineOrderStatus.Packed);
+int sends = 0;
+(long, long) NoStock(int id) => throw new InvalidOperationException("Repeated collection");
+Check(!resume.Advance(NoStock, step => { Check(step.Action == HandOff); return false; }));
+Check(resume.Advance(NoStock, step =>
+{
+    Check(step.Action == HandOff);
+    secondShop.Mark(parcel);
+    during = Snapshot(secondShop);
+    ++sends;
+    secondShop.Complete(parcel);
+    return true;
+}));
+Check(!resume.Advance(NoStock, Never) && sends == 1);
+Check(Loaded(during!).Pending(parcel)?.Stage == PickStage.Review);
+var done = Loaded(Snapshot(secondShop));
+Check(done.Touched(parcel) && done.Pending(parcel) == null);
+Check(Loaded(partial).Pending(parcel)?.Stage == PickStage.Loose);
+Console.WriteLine("PASS exact sealed manifest, courier wait, single handoff, uncertain receipt and rollback");
+
+foreach (int length in new[] { 1, 4, 6, packed.PickerState.Length - 1, packed.PickerState.Length + 1 })
+{
+    var broken = Snapshot(journal);
+    var bytes = broken.PickerState;
+    Array.Resize(ref bytes, length);
+    broken.PickerState = bytes;
+    var failed = Loaded(broken);
+    Check(failed.Touched(parcel) && Loaded(Snapshot(failed)).Pending(parcel)?.Stage == PickStage.Review);
+    failed.Review(parcel);
+    Check(failed.ReviewOrder == parcel.Id);
+}
+var disputed = Snapshot(journal);
+disputed.PickerUncertain = true;
+Check(Loaded(disputed).Pending(parcel)?.Stage == PickStage.Review);
+var invalid = Snapshot(journal);
+invalid.PickerState[^1] = 127; // impossible collected quantity
+Check(Loaded(invalid).Pending(parcel)?.Stage == PickStage.Review);
+var fresh = new PickTicket(22, 10, 15);
+try { journal.Attempt(fresh, () => throw new TimeoutException()); }
+catch (TimeoutException) { }
+Check(Loaded(Snapshot(journal)).Pending(fresh)?.Stage == PickStage.Review);
+Check(Loaded(Snapshot(journal)).Pending(parcel)?.Stage == PickStage.Sealed);
+Console.WriteLine("PASS damaged detail, disputed action, verified unrelated order remains resumable");
+
+var huge = new ShopState();
+for (int i = 0; i < 65536; ++i) huge.Tickets.Add((i, 12, 10));
+huge.PickerUncertain = true;
+var full = Loaded(huge);
+var fallback = Snapshot(full);
+Check(fallback.PickerUncertain && fallback.PickerState.Length == 0 && fallback.Tickets.Count == 65536);
+bool attempted = false;
+try { full.Attempt(new PickTicket(1, 13, 10), () => attempted = true); }
+catch (InvalidOperationException) { }
+Check(!attempted && Snapshot(full).Tickets.Count == 65536);
+Console.WriteLine("PASS oversized optional progress preserves tickets, full history cannot withdraw");

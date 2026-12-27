@@ -30,8 +30,10 @@ internal sealed class PanelView : IDisposable
     private RectTransform parent;
     private RectTransform? content;
     private ScrollRect? scroll;
+    private TMP_Text? shopNotice, reviewNotice;
+    private PanelNotices? notices;
     private float? draft;
-    private float viewportHeight;
+    private float viewportHeight, listExtent;
     private int selected = -1;
     private bool disposed;
 
@@ -94,12 +96,36 @@ internal sealed class PanelView : IDisposable
         return label;
     }
 
-    public void BeginList(float y, float h, float extent)
+    // Resize only the viewport. Rebuilding the controls would discard caret, focus and scroll.
+    public void ShowNotices(PanelNotices value)
     {
+        if (notices == value) return;
+        bool resize = notices?.Height != value.Height;
+        notices = value;
+        shopNotice ??= Label("", 28, 98, Width - 56, 48, 20, false, Danger);
+        reviewNotice ??= Label("", 28, 98, Width - 56, 48, 20, false, Danger);
+        shopNotice.text = value.Shop ?? "";
+        shopNotice.color = value.Notice == null ? Ink : Danger;
+        reviewNotice.text = value.Review ?? "";
+        reviewNotice.rectTransform.anchoredPosition = new Vector2(28, -98 - value.ShopHeight);
+        if (!resize || scroll == null) return;
+        float previousHeight = viewportHeight;
+        viewportHeight = Height - 168 - value.Height;
+        var viewport = scroll.viewport;
+        viewport.anchoredPosition = new Vector2(0, -98 - value.Height);
+        viewport.sizeDelta = new Vector2(Width, viewportHeight);
+        content!.sizeDelta = new Vector2(Width, Math.Max(viewportHeight, listExtent));
+        if (viewportHeight < previousHeight) RevealSelection(previousHeight);
+    }
+
+    public void BeginList(float extent)
+    {
+        float y = 98 + (notices?.Height ?? 0), h = Height - 70 - y;
         var viewport = Box(0, y, Width, h, Paper);
         viewport.gameObject.AddComponent<RectMask2D>();
         scroll = viewport.gameObject.AddComponent<ScrollRect>();
         viewportHeight = h;
+        listExtent = extent;
         content = Node(viewport.rectTransform, "Rows", 0, 0, Width, Math.Max(h, extent));
         scroll.horizontal = false;
         scroll.vertical = true;
@@ -189,13 +215,22 @@ internal sealed class PanelView : IDisposable
         if (selected >= 0) controls[selected].Border.enabled = false;
         selected = index;
         if (index < 0) return;
-        var item = controls[index];
-        item.Border.enabled = true;
+        controls[index].Border.enabled = true;
+        RevealSelection();
+    }
+
+    private void RevealSelection(float? previousHeight = null)
+    {
+        if (selected < 0) return;
+        var item = controls[selected];
         if (!content || item.Control.transform.parent != content) return;
         var row = item.Control.GetComponent<RectTransform>();
         var pos = content!.anchoredPosition;
+        // Keep the user's manual scroll if they already moved away from the selection.
+        float top = -row.anchoredPosition.y;
+        if (previousHeight is float h && (top + row.rect.height <= pos.y || top >= pos.y + h)) return;
         pos.y = PanelLayout.Scroll(pos.y, viewportHeight, content.rect.height,
-            -row.anchoredPosition.y, row.rect.height, draft);
+            top, row.rect.height, draft);
         scroll!.StopMovement();
         content.anchoredPosition = pos;
     }

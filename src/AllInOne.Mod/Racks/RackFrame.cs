@@ -63,14 +63,32 @@ internal readonly record struct RackSection(int View, RackSize Size, Vector3 Cen
             Vector3.Dot(gap, Vector3.Cross(Side, Vector3.up)), Vector3.Dot(Side, other.Side));
     }
 
-    public static bool Resolve(RackPair pair, out RackSection first, out RackSection second)
+    public static RackIndex? Scan()
+    {
+        if (!RackManager.HasInstance || RackManager.Instance.m_Racks is not { } racks) return null;
+        var index = new RackIndex();
+        for (int i = 0; i < racks.Count; i++)
+        {
+            var rack = racks[i];
+            if (!rack || !rack.isActiveAndEnabled || rack.IsPlacingMode || !rack.OwnNetworkRack ||
+                rack.OwnNetworkRack.ViewId <= 0 || rack.m_RackSlots is not { Length: > 0 } slots) continue;
+            var root = rack.transform;
+            var p = root.position;
+            var f = root.forward;
+            var key = RackAnchor.Placement(rack.ID, slots.Length, p.x, p.y, p.z, f.x, f.z);
+            if (key != null) index.Add(new RackAnchor(key, rack.OwnNetworkRack.ViewId, rack.GetInstanceID()));
+        }
+        return index;
+    }
+
+    public static bool? Inspect(RackPair pair, out RackSection first, out RackSection second)
     {
         first = second = default;
         var left = PhotonView.Find(pair.Left);
         var right = PhotonView.Find(pair.Right);
-        return left && right && Read(left.GetComponentInChildren<Rack>(), out first) &&
-            Read(right.GetComponentInChildren<Rack>(), out second) && first.View == pair.Left &&
-            second.View == pair.Right && first.Fits(second);
+        if (!left || !right || !Read(left.GetComponentInChildren<Rack>(), out first) ||
+            !Read(right.GetComponentInChildren<Rack>(), out second)) return null;
+        return first.View == pair.Left && second.View == pair.Right && first.Fits(second);
     }
 }
 

@@ -17,15 +17,28 @@ internal sealed class PhotonBridge : SessionChannel, IDisposable
     private Room? room;
     private int local, master;
     private bool offline, suspended, disposed;
+    private Guid pausedSession;
+    private long nextPause;
+    private int pauseAttempts;
 
     public PhotonBridge(Func<SessionHost> createHost,
-        Func<(int Order, int Unloading, long Budget, long Minimum)> defaults, Action<string> log)
-        : base(createHost, defaults, () => Environment.TickCount64)
+        Func<(int Order, int Unloading, long Budget, long Minimum)> defaults, Action<string> log,
+        Func<long>? clock = null)
+        : base(createHost, defaults, clock ?? (() => Environment.TickCount64))
     {
         this.log = log;
     }
 
-    public void Update()
+    public bool ActiveHost => IsHost && Connected;
+    public bool Suspended => suspended;
+    public event Action? RoomLeft;
+
+    // A promoted client may reconnect with a new room wrapper and no local history.
+    // Allow only the initial actor of a fresh online room to bind a local save.
+    private static bool OriginalMaster => PhotonNetwork.MasterClient is
+        { ActorNumber: 1, HasRejoined: false, IsInactive: false };
+
+    public void Update(Func<bool> prepareHost)
     {
         if (disposed) return;
         var current = PhotonNetwork.InRoom ? PhotonNetwork.CurrentRoom : null;
@@ -51,7 +64,7 @@ internal sealed class PhotonBridge : SessionChannel, IDisposable
             return;
         }
         if (room != null && (!ready || offline != solo || local != actor || master != authority ||
-            (IsHost && client?.Pointer != source?.Pointer)))
+            (local == master && client?.Pointer != source?.Pointer)))
         {
             // A replacement client must not bypass migration checks or restart native actions.
             Suspend("Room authority changed. Rejoin after reconciling the shop.");
@@ -60,12 +73,17 @@ internal sealed class PhotonBridge : SessionChannel, IDisposable
         if (!ready) return;
         if (room == null || client?.Pointer != source?.Pointer)
         {
-            Disconnect();
+            Detach();
             room = current;
             client = source;
             offline = solo;
             local = actor;
             master = authority;
+            if (!solo && !OriginalMaster)
+            {
+                Suspend("Shop owner unconfirmed. The original host must open a new room.");
+                return;
+            }
             try
             {
                 if (client != null)
@@ -73,7 +91,7 @@ internal sealed class PhotonBridge : SessionChannel, IDisposable
                     handler = new Action<EventData>(OnEvent);
                     client.add_EventReceived(handler);
                 }
-                Enter(local, master);
+                if (local != master) Enter(local, master);
             }
             catch (Exception error)
             {
@@ -81,7 +99,50 @@ internal sealed class PhotonBridge : SessionChannel, IDisposable
                 return;
             }
         }
-        try { Tick(); }
+        try
+        {
+            if (!Connected)
+            {
+                Suspend("Shop authority lost. The original host must reopen the shop.");
+                return;
+            }
+            if (local == master)
+            {
+                // Bind and restore before dispatching even the first queued command.
+                // A reload can replace the session without replacing the Photon room.
+                bool prepared = prepareHost();
+                if (!Connected)
+                {
+                    Suspend("Shop authority changed during restore. The original host must reopen the shop.");
+                    return;
+                }
+                if (!prepared)
+                {
+                    if (!offline && Current is { } previous)
+                    {
+                        pausedSession = previous.SessionId;
+                        nextPause = Now;
+                        pauseAttempts = 3;
+                    }
+                    Leave();
+                    // Bound retries even when Photon cannot queue the event.
+                    // Clients also expire their copy independently of this notification.
+                    if (pauseAttempts > 0 && Now >= nextPause)
+                    {
+                        pauseAttempts--;
+                        nextPause = Now + (Send(0, SessionReply.Pause(pausedSession)) ? 3000 : 1000);
+                    }
+                    return;
+                }
+                pauseAttempts = 0;
+                if (Host == null)
+                {
+                    Enter(local, master);
+                    Publish();
+                }
+            }
+            Tick();
+        }
         catch (Exception error)
         {
             Suspend($"Session paused after an uncertain operation ({error.GetType().Name}).");
@@ -93,7 +154,7 @@ internal sealed class PhotonBridge : SessionChannel, IDisposable
 
     protected override bool Connected => !disposed && !suspended && room != null && PhotonNetwork.InRoom &&
         room.Pointer == PhotonNetwork.CurrentRoom?.Pointer && offline == PhotonNetwork.OfflineMode &&
-        (offline || (client != null && client.Pointer == PhotonNetwork.NetworkingClient?.Pointer &&
+        (offline || (OriginalMaster && client != null && client.Pointer == PhotonNetwork.NetworkingClient?.Pointer &&
             master == PhotonNetwork.MasterClient?.ActorNumber && local == PhotonNetwork.LocalPlayer?.ActorNumber &&
             PhotonNetwork.IsMasterClient == (local == master)));
 
@@ -135,6 +196,7 @@ internal sealed class PhotonBridge : SessionChannel, IDisposable
 
     private void Detach()
     {
+        pauseAttempts = 0;
         if (client != null && handler != null) client.remove_EventReceived(handler);
         handler = null;
         client = null;
@@ -143,9 +205,11 @@ internal sealed class PhotonBridge : SessionChannel, IDisposable
 
     private void Disconnect()
     {
+        if (room == null) return;
         Detach();
         room = null;
         suspended = false;
+        RoomLeft?.Invoke();
     }
 
     public void Dispose()
