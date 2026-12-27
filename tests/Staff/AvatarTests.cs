@@ -28,8 +28,210 @@ internal static class AvatarTests
     {
         Stations();
         Model();
+        foreach (var role in new[] { Buyer, Picker })
+            foreach (bool host in new[] { true, false })
+                PartialModel(role, host);
         Session();
+        Recovery();
         LabelTests.Run();
+    }
+
+    private static void PartialModel(EmployeeRole role, bool host)
+    {
+        var template = new Clerk();
+        var skin = template.gameObject.GetComponentInChildren<SkinnedMeshRenderer>(true);
+        var rig = template.m_Animation.m_Animator;
+        if (role == Picker)
+        {
+            rig.Head = skin.bones[3];
+            rig.Joints[HumanBodyBones.Spine] = skin.bones[2];
+            rig.Joints[HumanBodyBones.LeftUpperArm] = skin.bones[4];
+            rig.Joints[HumanBodyBones.RightUpperArm] = skin.bones[5];
+            rig.Joints[HumanBodyBones.LeftUpperLeg] = skin.bones[6];
+            rig.Joints[HumanBodyBones.RightUpperLeg] = skin.bones[7];
+        }
+        SkinnedMeshRenderer Part(string name, int count, Transform[] bones)
+        {
+            var item = new GameObject(name);
+            item.transform.SetParent(template.transform, false);
+            var part = item.AddComponent<SkinnedMeshRenderer>();
+            part.sharedMesh = new Mesh { vertexCount = count };
+            part.bones = bones;
+            return part;
+        }
+        var hat = Part("cap", 3, []);
+        skin.enabled = false;
+        StaffAvatar Spawn() => new(role, template, new(1, 0, 1), host, _ => { });
+        SkinnedMeshRenderer[] Live() => AvatarFixture.Root(role).GetComponentsInChildren<SkinnedMeshRenderer>(true)
+            .Where(s => s.enabled && s.gameObject.activeInHierarchy && !s.forceRenderingOff).ToArray();
+        using (var avatar = Spawn())
+        {
+            var body = Live().Single(s => s.sharedMesh == skin.sharedMesh);
+            Check(avatar.Alive && !body.isVisible && !skin.enabled && Live().Length == 2);
+            body.enabled = false;
+            Check(!avatar.Alive && Live().Single().sharedMesh == hat.sharedMesh);
+        }
+        hat.sharedMesh.vertexCount = 20000;
+        hat.bones = skin.bones;
+        var original = skin.sharedMesh;
+        var full = skin.localBounds;
+        var small = new Bounds(new(-.1f, 1.15f, -.1f), new(.1f, 1.8f, .1f));
+        foreach (var bounds in new[] { small, default })
+        {
+            hat.bounds = bounds;
+            using (var avatar = Spawn())
+                Check(avatar.Alive && Live().Any(s => s.sharedMesh == original));
+            skin.sharedMesh = null!;
+            try
+            {
+                using var invalid = Spawn();
+                throw new Exception("A shared bone palette alone cannot establish a body.");
+            }
+            catch (InvalidOperationException) { Check(AvatarFixture.Live == 0); }
+            skin.sharedMesh = original;
+        }
+        // Inactive prefabs may have no world bounds. Local skinned bounds are
+        // in root-bone space, while Mesh.bounds uses the renderer's transform.
+        skin.localBounds = default;
+        skin.sharedMesh.bounds = new(new(-50, 0, -30), new(50, 175, 30));
+        skin.transform.localScale = new(.01f, .01f, .01f);
+        hat.rootBone = skin.bones[3];
+        hat.rootBone.localScale = new(.1f, .1f, .1f);
+        hat.localBounds = full;
+        using (var avatar = Spawn())
+            Check(avatar.Alive && Live().Any(s => s.sharedMesh == original));
+        skin.transform.localScale = Vector3.one;
+        skin.sharedMesh.bounds = default;
+        skin.localBounds = full;
+        hat.rootBone.localScale = Vector3.one;
+        hat.bounds = small;
+        var costume = Part("alternate", 30000, skin.bones);
+        costume.bounds = full;
+        costume.gameObject.SetActive(false);
+        skin.enabled = true;
+        using (var avatar = Spawn())
+        {
+            var body = Live().Single(s => s.sharedMesh == skin.sharedMesh);
+            Check(avatar.Alive && Live().Length == 2 && !costume.gameObject.activeSelf);
+            body.bones[5].gameObject.SetActive(false);
+            Time.time += .5f;
+            Check(!avatar.Alive);
+            body.bones[5].gameObject.SetActive(true);
+            body.bones = [];
+            Check(!avatar.Alive);
+        }
+        var legs = Part("legs", 1500, skin.bones);
+        skin.bounds = new(new(-.4f, .8f, -.3f), new(.4f, 1.75f, .3f));
+        legs.bounds = new(new(-.4f, 0, -.3f), new(.4f, .9f, .3f));
+        using (var avatar = Spawn())
+            Check(avatar.Alive && Live().Length == 3 && !Live().Any(s => s.sharedMesh == costume.sharedMesh));
+        skin.bounds = default;
+        legs.forceRenderingOff = true;
+        legs.bones = skin.bones[6..];
+        hat.bones = [skin.bones[3]];
+        skin.sharedMesh = costume.sharedMesh = null!;
+        try
+        {
+            using var invalid = Spawn();
+            throw new Exception("A head accessory alone cannot be a clerk.");
+        }
+        catch (InvalidOperationException) { Check(AvatarFixture.Live == 0); }
+        skin.sharedMesh = new Mesh { vertexCount = 5000 };
+        skin.bones = skin.bones[..6];
+        using (var avatar = Spawn())
+        {
+            var bottom = Live().Single(s => s.sharedMesh == legs.sharedMesh);
+            Check(avatar.Alive && legs.forceRenderingOff);
+            bottom.sharedMesh = hat.sharedMesh;
+            Check(!avatar.Alive);
+        }
+        Transform Opaque(int n, float x, float y)
+        {
+            var node = new GameObject($"j{n}").transform;
+            node.SetParent(template.transform, false);
+            node.position = new(x, y, 0);
+            return node;
+        }
+        rig.Uninitialized = true;
+        legs.sharedMesh = null!;
+        costume.sharedMesh = new Mesh { vertexCount = 30000 };
+        costume.bones = [null!]; // A broken inactive skin cannot veto another valid outfit.
+        skin.bones = [Opaque(1, 0, 1), Opaque(2, 0, 1.6f), Opaque(3, -.45f, 1.3f),
+            Opaque(4, .45f, 1.3f), Opaque(5, -.18f, .2f), Opaque(6, .18f, .2f)];
+        skin.bounds = new(new(-.5f, 0, -.3f), new(.5f, 1.75f, .3f));
+        hat.bones = skin.bones;
+        hat.bounds = new(new(-.1f, 1.6f, -.1f), new(.1f, 1.8f, .1f));
+        foreach (bool enabled in new[] { true, false })
+        {
+            skin.enabled = enabled;
+            using var avatar = Spawn();
+            Check(avatar.Alive && Live().Length == 2 && Live().Any(s => s.sharedMesh == skin.sharedMesh));
+        }
+        skin.sharedMesh = null!;
+        try
+        {
+            using var invalid = Spawn();
+            throw new Exception("A cap with an entire bone palette is still a cap.");
+        }
+        catch (InvalidOperationException) { Check(AvatarFixture.Live == 0); }
+        Console.WriteLine($"PASS {role} host={host} cap-only repair, inactive alternate, missing body, joints, multipart and opaque rigs");
+    }
+
+    private static void Recovery()
+    {
+        int charges = MoneyManager.Instance.Transitions;
+        PhotonNetwork.IsMasterClient = true;
+        PhotonNetwork.LocalPlayer = PhotonNetwork.MasterClient;
+        using var staff = new StaffController(_ => { });
+        var host = staff.CreateHost(new ShopState { Roster = new(true, true, null, null) });
+        var snapshot = host.Snapshot();
+        staff.Apply(snapshot);
+        void Tick() => staff.Update(host, () => throw new Exception("Unexpected payroll update."));
+        var retries = (long[])typeof(StaffController).GetField("nextSpawn",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(staff)!;
+        Tick();
+        foreach (var role in new[] { Buyer, Picker })
+        {
+            var employee = AvatarFixture.Root(role);
+            var template = IDManager.Instance.m_Restockers[(int)role].RestockerPrefab;
+            var skin = template.gameObject.GetComponentInChildren<SkinnedMeshRenderer>(true);
+            var transit = new Vector3(77 + (int)role, 0, 13);
+            employee.transform.position = transit;
+            employee.transform.rotation = new Quaternion(78);
+            Check(staff.MoveTo(role, transit));
+            staff.Work(role, true);
+            staff.SetActivity(role, "Иду к полке");
+            Tick();
+            employee.GetComponentInChildren<SkinnedMeshRenderer>(true).enabled = false;
+            template.Destroyed = true;
+            Tick();
+            Check(employee.Destroyed && AvatarFixture.Live == 1 && StaffController.Activity(role) == StaffStatus.Missing);
+            Check(retries[(int)role] > Environment.TickCount64);
+            template.Destroyed = false;
+            var mesh = skin.sharedMesh;
+            skin.sharedMesh = null!;
+            retries[(int)role] = 0;
+            Tick();
+            Check(AvatarFixture.Live == 1 && StaffController.Activity(role) == StaffStatus.Missing);
+            skin.sharedMesh = mesh;
+            retries[(int)role] = 0;
+            Tick();
+            var restored = AvatarFixture.Root(role);
+            Check(restored.transform.position == transit && restored.transform.rotation.Yaw == 78 &&
+                restored.GetComponent<Animator>().carrying && restored.GetComponent<Animator>().work == 0 &&
+                !restored.Agent.hasPath && StaffController.Activity(role) == "Иду к полке");
+            restored.Agent.isOnNavMesh = false;
+            restored.transform.position = new(float.NaN, 0, 0);
+            Tick();
+            Check(restored.Destroyed && AvatarFixture.Root(role).transform.position == transit);
+            Check(host.Snapshot().Equals(snapshot) && AvatarFixture.Live == 2 && MoneyManager.Instance.Transitions == charges);
+        }
+        var next = staff.CreateHost(new ShopState { Roster = snapshot.Roster });
+        staff.Apply(next.Snapshot());
+        staff.Update(next, () => { });
+        foreach (var role in new[] { Buyer, Picker })
+            Check(AvatarFixture.Root(role).transform.position.x < 70 && !AvatarFixture.Root(role).GetComponent<Animator>().carrying);
+        Console.WriteLine("PASS both roles keep position, facing, task and balance across missing template, bad mesh and lost NavMesh, fresh shop resets");
     }
 
     private static void Stations()
@@ -104,7 +306,7 @@ internal static class AvatarTests
         var root = AvatarFixture.Root(Buyer);
         var body = root.GetComponentInChildren<SkinnedMeshRenderer>(true);
         Check(!body.isVisible && avatar.Alive && body.updateWhenOffscreen && body.sharedMesh == skin.sharedMesh &&
-            body.receiveShadows && body.shadowCastingMode == ShadowCastingMode.On && body.localBounds == 9 &&
+            body.receiveShadows && body.shadowCastingMode == ShadowCastingMode.On && body.localBounds == skin.localBounds &&
             body.GetBlendShapeWeight(0) == 23 && body.rootBone == root.transform && body.bones[0] == root.transform &&
             body.bones[1] != template.m_BoxHolder);
         Check(root.GetComponentsInChildren<MeshRenderer>(true).Single().gameObject.name == "cap");

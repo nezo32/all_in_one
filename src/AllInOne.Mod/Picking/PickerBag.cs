@@ -12,11 +12,14 @@ namespace AllInOne.Mod.Picking;
 
 internal sealed class PickerBag
 {
-    private readonly string worker;
+    private static string NewWorker() => "aio-picker-" + Guid.NewGuid().ToString("N");
+    private string worker = NewWorker();
+    private bool registered;
     private readonly Func<bool> canAct;
     private readonly ShopLedger shop;
     private PickHistory History => PickHistory.For(shop);
     private readonly NetworkOrderManager? network;
+    private readonly ShopSession room;
     private readonly bool native;
     private readonly int? slot;
     private OrderPaperBag? bag;
@@ -34,17 +37,20 @@ internal sealed class PickerBag
     public bool CurrentNetwork => native || (network && NetworkOrderManager.HasInstance && network == NetworkOrderManager.Instance);
     public bool CanAct() => canAct() && CurrentNetwork;
     public bool Retired { get; private set; }
+    public bool CanRetryHandoff => !Retired && !handover.Started &&
+        Progress.Order.Status == OnlineOrderStatus.Packed && History.Pending(Ticket)?.Stage == PickStage.Sealed;
     public long RetryAfter { get; set; }
     public string? Blocked { get; set; }
     public const string Unconfirmed = "Резерв не подтверждён";
+    public const string Releasing = "Жду снятия прежнего резерва";
 
-    public PickerBag(EmployeeRoster roster, string worker, Func<bool> canAct, OrderListData order, Dictionary<int, int> items,
+    public PickerBag(EmployeeRoster roster, Func<bool> canAct, OrderListData order, Dictionary<int, int> items,
         OrderPaperBag? restored = null)
     {
-        this.worker = worker;
         this.canAct = canAct;
         shop = roster.Ledger;
-        native = PhotonAuthority.Current.Native;
+        room = PhotonAuthority.Current;
+        native = room.Native;
         slot = native ? null : PickRecovery.CurrentSlot();
         network = NetworkOrderManager.HasInstance ? NetworkOrderManager.Instance : null;
         Order = order;
@@ -67,7 +73,7 @@ internal sealed class PickerBag
         for (int i = 0; i < bags.Count; ++i)
         {
             var candidate = bags[i];
-            if (!candidate || !candidate.IsTagAttached || candidate.OrderData?.ID != order.ID) continue;
+            if (!candidate || !candidate.IsTagAttached || !SameTicket(order, candidate.OrderData)) continue;
             if (found || candidate.OrderData.Pointer != order.Pointer ||
                 !candidate.NetworkOrderPaperBag || candidate.NetworkOrderPaperBag.HasHolder ||
                 OnlineOrderPaperBagContainer.IsCarried(candidate) ||
@@ -78,20 +84,26 @@ internal sealed class PickerBag
         return found;
     }
 
-    private bool WithCourier(int id)
+    // A previous day's label or parcel may still exist after the order
+    // number is reused. A different object for this same ticket is ambiguous.
+    private static bool SameTicket(OrderListData order, OrderListData? other) =>
+        other != null && other.ID == order.ID &&
+        other.OrderDay == order.OrderDay && other.OrderTime == order.OrderTime;
+
+    private bool WithCourier()
     {
-        if (CourierManager.Instance.IsClaimedByCourier(id)) return true;
+        if (CourierManager.Instance.IsClaimedByCourier(Ticket.Id)) return true;
         var couriers = EmployeeManager.Instance.ActiveCouriers;
         for (int i = 0; i < couriers.Count; ++i)
         {
             var courier = couriers[i];
             if (!courier) continue;
-            if (courier.ClaimedOrder?.ID == id || courier.ActiveParcel?.Order?.ID == id ||
+            if (SameTicket(Order, courier.ClaimedOrder) || SameTicket(Order, courier.ActiveParcel?.Order) ||
                 (bag && courier.CurrentBag?.Pointer == bag!.Pointer)) return true;
             var parcels = courier.m_Parcels;
             if (parcels == null) continue;
             for (int j = 0; j < parcels.Count; ++j)
-                if (parcels[j]?.Order?.ID == id) return true;
+                if (SameTicket(Order, parcels[j]?.Order)) return true;
         }
         return false;
     }
@@ -109,9 +121,11 @@ internal sealed class PickerBag
         if (!CanAct() || !OrderManager.HasInstance || !OrderManager.Instance.m_Initialized ||
             Order.IsExpired || Ticket != new PickTicket(Order.ID, Order.OrderDay, Order.OrderTime) ||
             OrderManager.Instance.GetOrder(Ticket.Id)?.Pointer != Order.Pointer) return "Заказ изменился";
-        if (WithCourier(Order.ID)) return "Заказ уже у курьера";
+        if (WithCourier()) return "Заказ уже у курьера";
         bool claimed = (network && network!.IsBeingWorkedOn(Order.ID, worker, out _)) ||
             CourierManager.Instance.m_PlayerClaimedOrders?.Contains(Order.ID) == true;
+        if (claimed && network && PickRecovery.AwaitingEcho && PickRecovery.Releasing(network!, room, Ticket))
+            return Releasing;
         if (!reservation.Available(claimed, PhotonAuthority.IsOfflineRoom, SoleWorker))
             return claimed ? "Заказ занят" : Unconfirmed;
         if (bag is not null && (!bag || !bag.NetworkOrderPaperBag ||
@@ -132,10 +146,12 @@ internal sealed class PickerBag
 
     // Gravity may settle a dropped bag on the floor. A bag moved across
     // the shop, put on a counter or taken by a player is no longer ours.
-    private bool AtLastPosition()
+    private bool AtLastPosition() => AtPosition(bag!, parked);
+
+    internal static bool AtPosition(OrderPaperBag bag, Vector3? parked)
     {
         if (parked is not Vector3 previous) return true;
-        var current = bag!.transform.position;
+        var current = bag.transform.position;
         float dx = current.x - previous.x, dz = current.z - previous.z;
         return dx * dx + dz * dz <= .25f * .25f &&
             current.y >= previous.y - 1.9f && current.y <= previous.y + .25f;
@@ -191,27 +207,40 @@ internal sealed class PickerBag
     private bool HoldsBag() => CanAct() && ExpectedTag &&
         bag!.NetworkOrderPaperBag && bag.NetworkOrderPaperBag.m_Holder == worker;
 
-    private bool SoleWorker() => network?.m_WorkInfo != null &&
-        network.m_WorkInfo.TryGetValue(Order.ID, out var workers) &&
-        workers != null && workers.Count == 1 && workers.Contains(worker);
-
-    public bool Reserve(long now) => reservation.Reserve(() =>
+    private bool SoleWorker()
     {
-        if (!native) network!.RegisterWorking(worker, Order.ID);
-    }, now);
+        if (network?.m_WorkInfo == null || !network.m_WorkInfo.TryGetValue(Ticket.Id, out var workers) ||
+            workers == null || workers.Count != 1 || !workers.Contains(worker)) return false;
+        registered = true;
+        return true;
+    }
+
+    public bool Reserve(long now)
+    {
+        if (!reservation.Requested && CanRetryHandoff) VerifySealed(History.Pending(Ticket));
+        return reservation.Reserve(() =>
+        {
+            if (native) return;
+            network!.RegisterWorking(worker, Ticket.Id);
+            if (CanAct()) SoleWorker(); // The host may already have applied its registration locally.
+        }, now);
+    }
     public bool AwaitingConfirmation(long now) => reservation.AwaitingConfirmation(now);
 
-    public void Interrupt(ShopSession room)
+    public void Interrupt()
     {
         if (room.Native) return; // No network registration to clean up in a later room.
         bool disputed = Ticket.Touched(shop) && Progress.Order.Status != OnlineOrderStatus.HandedOff;
-        if (reservation.Requested || disputed)
-            new PickRecovery(room, slot, worker, Ticket, disputed).Remember();
+        if (!reservation.Requested && !disputed) return;
+        var seal = CanRetryHandoff && bag is not null
+            ? new InterruptedSeal(bag.Pointer, parked, History.Pending(Ticket)!) : null;
+        new PickRecovery(room, slot, worker, Ticket, Order.Pointer, disputed, registered, seal)
+            .Remember(reservation.Requested);
     }
 
-    public void ReleaseReservation()
+    public void ReleaseReservation(bool timedOut = false)
     {
-        if (!canAct() || !reservation.Release()) return;
+        if (!canAct() || !reservation.Release(timedOut)) return;
         try
         {
             if (CurrentNetwork && !handover.Started && Progress.Count == 0 && bag && !bag!.HasProduct && !bag.IsTagAttached &&
@@ -225,9 +254,15 @@ internal sealed class PickerBag
         }
         finally
         {
-            if (!native && CanAct()) network!.UnregisterWorking(worker, Ticket.Id);
-            else if (!native && canAct() && NetworkOrderManager.HasInstance)
-                PickRecovery.ReleaseIfPresent(NetworkOrderManager.Instance, worker, Ticket.Id);
+            if (!native)
+            {
+                var cancelled = new PickRecovery(room, slot, worker, Ticket, Order.Pointer, false, registered);
+                // A delayed echo must never authorize another request, even for
+                // the very same order and bag.
+                worker = NewWorker();
+                registered = false;
+                cancelled.Cancel(canAct);
+            }
         }
     }
 
@@ -434,7 +469,7 @@ internal sealed class PickerBag
             }
         });
         var parcel = courier.FindParcel(bag, viewId);
-        if (!CanAct() || parcel?.Order?.ID != Ticket.Id ||
+        if (!CanAct() || parcel == null || !SameTicket(Order, parcel.Order) ||
             (native ? parcel.Bag?.Pointer != bag!.Pointer : parcel.BagViewId != viewId))
             throw new InvalidOperationException("Unconfirmed parcel");
         if (!courier.IsDispatched && (!courier.CanDispatch || !courier.RequestDispatch()))

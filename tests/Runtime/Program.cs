@@ -31,6 +31,7 @@ try
     Checkpoints.Run(manager, file);
     Readiness.Run(manager);
     NativeSolo(manager);
+    SaveRaces.Run(manager);
 }
 finally { dir.Delete(true); }
 

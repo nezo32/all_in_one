@@ -76,7 +76,7 @@ internal sealed partial class ShopPanel
                     () => { editor.Submit(state.Version); dirty = true; }, row.Enabled, row.Hired ? Danger : Primary, true);
                 ui.RestoreFocus(previous.AfterRedraw(wasConfirming, true, 0), keepScroll: wasConfirming);
             }
-            else if (editor.Editing is { } field) MoneyDraft(ui, state, field);
+            else if (editor.Editing is { } field) MoneyDraft(ui, state, field, previous, wasConfirming);
         }
         else
         {
@@ -117,7 +117,8 @@ internal sealed partial class ShopPanel
             ui.Label(message, 14, 355, 962, 59, 21, false, Color.white, TextAlignmentOptions.Center);
     }
 
-    private void MoneyDraft(PanelView ui, SessionSnapshot state, SessionAction field)
+    private void MoneyDraft(PanelView ui, SessionSnapshot state, SessionAction field,
+        PanelFocus previous, bool wasEditing)
     {
         var (_, title, hint) = Rows[field == SessionAction.SetDailyBudget ? 2 : 3];
         var current = Display(field, ShopEditor.Value(state, field));
@@ -134,6 +135,6 @@ internal sealed partial class ShopPanel
             dirty = true;
         }, true, Primary, true);
         BindValidation(ui, field, current, feedback, cancel.Label, apply.Button, apply.Label);
-        ui.Focus(ui.Field);
+        ui.RestoreFocus(previous.AfterRedraw(wasEditing, true, 0), keepScroll: wasEditing);
     }
 }

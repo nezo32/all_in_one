@@ -12,13 +12,13 @@ if (!$IsWindows -or ![Environment]::Is64BitProcess) { throw 'Requires Windows x6
 $repo = [IO.Path]::GetDirectoryName($PSScriptRoot)
 $cache = [IO.Path]::GetFullPath($CacheDirectory, $PWD.ProviderPath)
 $out = [IO.Path]::GetFullPath($OutputDirectory, $PWD.ProviderPath)
-$name = 'AllInOne-Setup-1.0.0-rc.6.exe'
-$package = "$repo/artifacts/AllInOne-1.0.0-rc.6.zip"
+$name = 'AllInOne-Setup-1.0.0-rc.7.exe'
+$package = "$repo/artifacts/AllInOne-1.0.0-rc.7.zip"
 
 # Pin both build inputs and the generated runtime checks to the same release.
 # https://github.com/PowerShell/PowerShell/releases/tag/v7.6.4
 $hashes = [ordered]@{
-    Package    = 'D7213F11633F447F35C03E36F22537DE1C81FCEB37DAC57EFE30686F799A17A3'
+    Package    = '3F1DAF366D413407CC0273EB2783C1E62C7A9CF0BE9B2DAEAB7D15D5AD34879C'
     Loader     = '0DB23E255F957D8C8E1EB5FA4C3A02487B14B9440EB2864ABF30E9EC76CA1F60'
     PowerShell = '80832551C52809301E6071C8BAC977BEB5A2F1EC953EB4DB9F94DEB953333793'
     License    = 'F2CECA48AF033D8ADF337A8F9453E633CFAD10A1F8C9FEC2E5AE55A2D8FFE952'

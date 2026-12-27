@@ -34,7 +34,9 @@ internal static class HiringTabsTests
     {
         var pc = new GameObject("Hiring");
         var tab = pc.AddComponent<HiringTab>();
-        var strip = PanelView.Node(pc.transform, "Header", 190, 106, 995, 44);
+        var header = PanelView.Node(pc.transform, "Mask", 190, 106, 995, 110);
+        header.gameObject.AddComponent<RectMask2D>();
+        var strip = PanelView.Node(header, "Header", 0, 0, 995, 44);
         var layout = strip.gameObject.AddComponent<LayoutGroup>();
         strip.gameObject.AddComponent<RectMask2D>();
         int nativeClicks = 0;
@@ -69,6 +71,64 @@ internal static class HiringTabsTests
         Check(HiringTabs.Attach(tab, Select) == null && strip.rect.height == 44 && layout.enabled &&
             Visible().Length == 8, "A clipping ancestor rejects the entire change and leaves no hidden hit areas");
         ancestor.enabled = false;
+        header.sizeDelta = new(995, 43);
+        Check(HiringTabs.Attach(tab, Select, out bool tooSmall) == null && tooSmall &&
+            Visible().Length == 8 && layout.enabled && scroll.content == original,
+            "Shorter than one button reports a size failure and leaves vanilla hiring intact");
+        header.sizeDelta = new(995, 70);
+        using (var narrow = HiringTabs.Attach(tab, Select)!)
+        {
+            var controls = Visible();
+            Check(narrow.Current && controls.Length == 10 && strip.rect.height == 44 && area.offsetMax.y == 0,
+                "995x70 must attach ten buttons on the first attempt");
+            controls[8].GetComponent<Button>().onClick.Click();
+            viewport.sizeDelta = new(975, 175);
+            narrow.ResizeCard();
+            var cards = narrow.Cards!;
+            cards.anchoredPosition = new(0, 150);
+            foreach (int maskHeight in new[] { 44, 70, 92, 93, 110, 70, 110 })
+            {
+                header.sizeDelta = new(995, maskHeight);
+                int expectedCut = maskHeight >= 93 ? 49 : 0;
+                Check(narrow.RefreshLayout() && narrow.Current && narrow.Role == EmployeeRole.Buyer &&
+                    narrow.Cards == cards && cards.anchoredPosition.y == 150 && area.offsetMax.y == -expectedCut &&
+                    strip.rect.height == 44 + expectedCut && Visible().Length == 10,
+                    "Resize in place, preserve selected role and scroll at height " + maskHeight);
+                float edge = 0;
+                for (int i = 0; i < controls.Length; i++)
+                {
+                    var cell = controls[i];
+                    if (i == 5 && expectedCut > 0) edge = 0;
+                    Check(cell.anchoredPosition.x >= edge - .01f &&
+                        cell.anchoredPosition.x + cell.rect.width <= 995.01f &&
+                        -cell.anchoredPosition.y + cell.rect.height <= maskHeight &&
+                        cell.anchoredPosition.y == (i < 5 ? 0 : -expectedCut),
+                        "Full hit area within the mask " + maskHeight);
+                    edge = cell.anchoredPosition.x + cell.rect.width + 5;
+                }
+            }
+            strip.localScale = new(1, 1.5f, 1);
+            Check(!narrow.Current && narrow.RefreshLayout() && strip.rect.height == 44 && area.offsetMax.y == 0,
+                "A change in scale must reflow before the second row gets clipped");
+            strip.localScale = new(1, 1, 1);
+            var padding = header.GetComponent<RectMask2D>();
+            padding.padding = new(10, 25, 10, 0);
+            Check(narrow.RefreshLayout() && strip.rect.height == 44 && controls[0].anchoredPosition.x == 10 &&
+                controls[^1].anchoredPosition.x + controls[^1].rect.width <= 985.01f,
+                "Parent mask padding must be excluded from the available width and height");
+            padding.padding = default;
+            pc.transform.sizeDelta = new(1400, 106 + 70);
+            ancestor.enabled = true;
+            Check(narrow.RefreshLayout() && strip.rect.height == 44, "Intersection includes the outer stencil mask");
+            ancestor.enabled = false;
+            header.sizeDelta = new(995, 43);
+            Check(!narrow.RefreshLayout(), "No space after shrinking the mask");
+        }
+        Check(Visible().Length == 8 && scroll.content == original && layout.enabled && area.offsetMax.y == 0,
+            "After losing the last row leave only the native roster");
+        header.sizeDelta = new(995, 110);
+        viewport.sizeDelta = new(975, 424);
+        Console.WriteLine("PASS 995x43/44/70/92/93/110, scaled header, nested masks and preserved card scroll");
         for (int pass = 0; pass < 3; pass++)
         {
             var tabs = HiringTabs.Attach(tab, Select)!;
@@ -130,6 +190,45 @@ internal static class HiringTabsTests
             Check(last.Current && last.Role == null && original.gameObject.activeSelf && scroll.content == original &&
                 tab.m_TabBackgrounds[7].color == tab.m_SelectedTabColor, "Revisit the last native profession via OpenPanel");
         }
+        foreach (bool sameScroll in new[] { true, false })
+        foreach (bool nativeFirst in new[] { true, false })
+        {
+            tab.m_CurrentIndex = 6;
+            tab.PaintTabStrip();
+            var otherArea = sameScroll ? area : PanelView.Node(pc.transform, "Scroll 7", 185, 155, 1006, 477);
+            var otherScroll = sameScroll ? scroll : otherArea.gameObject.AddComponent<ScrollRect>();
+            if (!sameScroll) otherScroll.viewport = PanelView.Node(otherArea, "Mask", 0, 0, 975, 424);
+            var other = PanelView.Node(otherScroll.viewport, "Other", 0, -40, 975, 1024);
+            other.gameObject.SetActive(false);
+            tab.m_Lists[7] = new ListPanel { m_Content = other };
+            UnityEngine.Events.UnityAction switchList = new Action(() =>
+            {
+                tab.m_CurrentIndex = 7;
+                if (sameScroll) original.gameObject.SetActive(false);
+                else area.gameObject.SetActive(false);
+                other.gameObject.SetActive(true);
+                otherScroll.content = other;
+            });
+            var listener = tab.m_TabButtons[7].onClick;
+            if (nativeFirst) listener.AddListener(switchList);
+            var tabs = HiringTabs.Attach(tab, Select)!;
+            if (!nativeFirst) listener.AddListener(switchList);
+            Visible()[8].GetComponent<Button>().onClick.Click();
+            Visible()[9].GetComponent<Button>().onClick.Click();
+            listener.Click();
+            tabs.Dispose();
+            Check(!original.gameObject.activeInHierarchy && other.gameObject.activeInHierarchy &&
+                otherScroll.content == other && other.anchoredPosition.y == 40 &&
+                scroll.movementType == ScrollRect.MovementType.Elastic &&
+                (sameScroll || scroll.content == original && original.gameObject.activeSelf),
+                $"Restore exactly the selected native roster (shared={sameScroll}, nativeFirst={nativeFirst})");
+            listener.RemoveListener(switchList);
+            other.gameObject.SetActive(false);
+            area.gameObject.SetActive(true);
+            original.gameObject.SetActive(true);
+            scroll.content = original;
+        }
+        Console.WriteLine("PASS synchronous native selection before/after callback, shared and separate ScrollRects");
         scroll.content = null!;
         Check(HiringTabs.Attach(tab, Select) == null && Visible().Length == 8 && layout.enabled,
             "Missing roster leaves stock hiring intact");

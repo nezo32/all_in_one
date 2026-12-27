@@ -10,7 +10,7 @@ internal readonly record struct HiringRow(EmployeeRole Role, Quote? Price, bool 
     bool Paused, bool Enabled, bool SupplyPaused)
 {
     public const string PauseReason = "Пауза · бюджет $0";
-    public const string SupplyPause = "Автозакупки на паузе.\nПроверьте списание и доставку.";
+    public const string SupplyPause = "Требуется сверка.\nПроверьте ящики и списание.";
     public const string SupplyRisk = "Если ящик ещё в пути, закупщик\nможет купить его повторно.";
     public static string NameOf(EmployeeRole role) =>
         role == EmployeeRole.Buyer ? "Закупщик" : "Сборщик онлайн-заказов";
@@ -37,12 +37,13 @@ internal readonly record struct HiringRow(EmployeeRole Role, Quote? Price, bool 
 }
 
 // Measure in the strip's own units. Keep its original top, width and button height.
-internal readonly record struct HiringLayout(float Width, float Height, float Gap, int NativeCount)
+internal readonly record struct HiringLayout(float Width, float Height, float Gap, int NativeCount,
+    bool SingleRow = false)
 {
     public const float CardWidth = 1000, CardHeight = 422;
-    public int Columns => (NativeCount + 3) / 2;
+    public int Columns => SingleRow ? NativeCount + 2 : (NativeCount + 3) / 2;
     public float CellWidth => (Width - (Columns - 1) * Gap) / Columns;
-    public float ExtraHeight => Height + Gap;
+    public float ExtraHeight => SingleRow ? 0 : Height + Gap;
     public float Left(int index) => index % Columns * (CellWidth + Gap);
     public float Top(int index) => index / Columns * ExtraHeight;
     public static float CardScale(float viewportWidth) => viewportWidth * .84f / CardWidth;

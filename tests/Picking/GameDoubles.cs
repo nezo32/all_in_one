@@ -137,6 +137,8 @@ internal class NetworkOrderManager : Singleton<NetworkOrderManager>
     public OrderPaperBag m_OrderPaperBagPrefab => null!;
     public Dictionary<int, HashSet<string>> m_WorkInfo { get; } = [];
     public int Registrations { get; private set; }
+    public int Releases { get; private set; }
+    public bool DelayRelease { get; set; }
     public string Worker { get; private set; } = "";
     public bool Echo { get; set; } = true;
     public View photonView { get; } = new();
@@ -155,7 +157,11 @@ internal class NetworkOrderManager : Singleton<NetworkOrderManager>
         if (!m_WorkInfo.TryGetValue(id, out var workers)) m_WorkInfo[id] = workers = [];
         workers.Add(worker);
     }
-    public void UnregisterWorking(string worker, int id) => m_WorkInfo.GetValueOrDefault(id)?.Remove(worker);
+    public void UnregisterWorking(string worker, int id)
+    {
+        Releases++;
+        if (!DelayRelease) m_WorkInfo.GetValueOrDefault(id)?.Remove(worker);
+    }
 }
 internal class NetworkBag : Native
 {

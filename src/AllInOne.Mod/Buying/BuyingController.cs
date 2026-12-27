@@ -41,6 +41,7 @@ internal sealed class BuyingController : IDisposable
     private const string SplitDelivery = "Партия оплачена, далее новый сбор";
     private const string AwaitDelivery = "Сверьте оплаченную поставку";
     private const string CheckTransit = "Сверьте ящики в пути";
+    private const string AwaitTransfer = "Ждёт передачи ящика";
     private const string Registering = "Ждёт остальные ящики поставки";
 
     public BuyingController(EmployeeRoster roster, Func<EmployeeRole, Vector3, bool> moveTo,
@@ -56,7 +57,8 @@ internal sealed class BuyingController : IDisposable
         this.activity = activity;
         watch = new SupplyWatch(roster, () => !disposed && Host);
         if (watch.Review != 0) observedSupply = -1; // Distinguish an inherited pause from a new payment.
-        Supply = new ManualSupply(watch, deliveries, () => ReadBoxes(null, out _, out _));
+        Supply = new ManualSupply(watch, deliveries,
+            physical => ReadBoxes(null, out _, out _, physical: physical));
     }
 
     private bool Host => (canAct?.Invoke() ?? true) && PhotonAuthority.IsLocalMaster &&
@@ -91,12 +93,12 @@ internal sealed class BuyingController : IDisposable
             }
             if (!snapshot.Roster.BuyerHired) { Finish(now, ""); return; }
             if (purchases.Uncertain) { Finish(now, Unconfirmed); return; }
-            if (watch.Review != 0 || !watch.Current || Supply.Busy)
+            if ((watch.Review != 0 && !Supply.WarehouseReview) || !watch.Current || Supply.Busy)
             {
                 Finish(now, Supply.Registering ? Registering : Supply.CheckingTransit ? CheckTransit : AwaitDelivery);
                 return;
             }
-            if (status is AwaitDelivery or Registering || (status == CheckTransit && !deliveries.HasMissing))
+            if (status is AwaitDelivery or Registering || (status is CheckTransit or AwaitTransfer && !deliveries.HasMissing))
             {
                 Show("");
                 nextAction = now;
@@ -245,7 +247,8 @@ internal sealed class BuyingController : IDisposable
     {
         long revision = observedSupply;
         bool Fresh() => watch.Current && watch.Review == 0 && !Supply.Busy && revision == watch.Version;
-        if (!Fresh()) return AwaitDelivery;
+        if (!Fresh() && !(Supply.WarehouseReview && watch.Current && !Supply.Busy && revision == watch.Version))
+            return AwaitDelivery;
         if (StockBlocked() is string reason) return reason;
         if (!PriceManager.HasInstance) return "Ждёт цен";
         if (!IDManager.HasInstance) return "Ждёт каталога товаров";
@@ -280,6 +283,7 @@ internal sealed class BuyingController : IDisposable
         deliveries.Confirm(boxes);
         if (slots.Count == 0 && !invalidCapacity) return "Назначьте товар на стеллаже";
         var products = new List<ProductStock>();
+        bool withheld = false;
         var licenses = ProductLicenseManager.Instance;
         string result = invalidCapacity ? "Нет вместимости на стеллаже" : "Запаса достаточно";
         foreach (var entry in slots)
@@ -294,10 +298,21 @@ internal sealed class BuyingController : IDisposable
             if (pack <= 0 || price <= 0) { result = "Проверьте цену и упаковку"; continue; }
             var stock = boxes.Product(id, entry.Value.Count, pack, price);
             if (stock.MissingBoxes == 0) continue;
-            if (deliveries.Missing(id)) { result = CheckTransit; continue; }
+            if (deliveries.Missing(id)) { withheld = true; continue; }
             products.Add(stock);
         }
-        if (products.Count == 0) return result;
+        if (Supply.CheckingTransit && watch.Version == revision && (products.Count != 0 || !deliveries.HasMissing))
+        {
+            Supply.ResumeOtherProducts();
+            observedSupply = revision = watch.Version;
+        }
+        if (products.Count == 0)
+        {
+            if (!withheld) return result;
+            if (deliveries.NeedsReview()) Supply.ReviewWarehouse();
+            return deliveries.WarehouseOnly && !Supply.CheckingTransit ? AwaitTransfer : CheckTransit;
+        }
+        if (!Fresh()) return AwaitDelivery;
         result = "Заказ не подтверждён";
         bool split = false;
         var trace = new List<string>();
@@ -355,6 +370,26 @@ internal sealed class BuyingController : IDisposable
                 data.ProductInCarts.Add(item);
             }
             if (!Fresh()) { result = AwaitDelivery; return false; }
+            // Pricing and native limit checks may have re-entered inventory
+            // callbacks. Revalidate the order before arming the payment guard.
+            slots.Clear();
+            boxes = ReadBoxes(slots, out int latestStreet, out _);
+            deliveries.Confirm(boxes);
+            if (!new AllInOne.Core.OrderLimits(state.OrderLimit, state.UnloadingLimit).AllowsZone(latestStreet))
+            {
+                result = "Освободите зону выгрузки";
+                return false;
+            }
+            foreach (var line in order.Lines)
+            {
+                if (deliveries.Missing(line.ProductId) || !slots.TryGetValue(line.ProductId, out var slot) ||
+                    !boxes.Fits(line.ProductId, slot.Count, line.Boxes))
+                {
+                    result = "Запасы изменились";
+                    return false;
+                }
+            }
+            if (!Fresh()) { result = AwaitDelivery; return false; }
             if (order.Boxes == fees[0].Last && fees[0].Fee > 0)
             {
                 long needed = 0;
@@ -397,7 +432,7 @@ internal sealed class BuyingController : IDisposable
     }
 
     private BoxInventory ReadBoxes(Dictionary<int, (int Count, List<RackSlot> Points)>? capacities,
-        out int street, out bool invalidCapacity, bool observeOnly = false)
+        out int street, out bool invalidCapacity, bool observeOnly = false, bool physical = true)
     {
         stockRead = true;
         var result = new BoxInventory();
@@ -469,6 +504,13 @@ internal sealed class BuyingController : IDisposable
                     var data = slot.Data;
                     var stored = data.RackedBoxDatas;
                     Entries(stored.Count, b => result.Observe(stored[b], StockArea.Warehouse));
+                    // A serialized rack row can outlive the physical contents.
+                    // The optional live reference is evidence only for its own UID.
+                    if (stored.Count != 0)
+                    {
+                        var live = slot.Boxes;
+                        if (live != null) Entries(live.Count, b => { if (live[b]) result.Track(live[b]); });
+                    }
                     if (capacities == null || !slot.HasLabel || data.ProductID < 0) return;
                     int id = data.ProductID;
                     int capacity = inventory!.GetSlotBoxCapacity(slot, id);
@@ -479,7 +521,11 @@ internal sealed class BuyingController : IDisposable
                 });
             });
         }
-        if (!observeOnly || !result.Empty || deliveries.HasPending) Source(ReadRacks);
+        // A buyer hired after the store opens also needs the last known rack
+        // UIDs. The normal idle observation is already throttled in Tick.
+        Source(ReadRacks);
+        if (failure == null && ((!observeOnly && physical) || deliveries.NeedsRecount))
+            Source(() => deliveries.RecoverPhysical(result, () => unity::UnityEngine.Object.FindObjectsOfType<Box>()));
         invalidCapacity = invalid;
         if (failure != null)
         {

@@ -1,12 +1,55 @@
 <Project>
   <PropertyGroup>
-    <Version>1.0.0-rc.6</Version>
+    <Version>1.0.0-rc.7</Version>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <!-- A release must also build from an archive, without a Git HEAD or index. -->
+    <EnableSourceLink Condition="'$(Configuration)' == 'Release'">false</EnableSourceLink>
+    <EnableSourceControlManagerQueries Condition="'$(Configuration)' == 'Release'">false</EnableSourceControlManagerQueries>
   </PropertyGroup>
+  <!-- Portable PDB document hashes (and thus DLL IDs) include line endings.
+       Keep generated sources separate and compile LF copies of project files. -->
+  <UsingTask TaskName="NormalizeReleaseSources" TaskFactory="RoslynCodeTaskFactory"
+             AssemblyFile="$(MSBuildToolsPath)/Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <Sources ParameterType="Microsoft.Build.Framework.ITaskItem[]" Required="true" />
+      <Destination Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Using Namespace="System.IO" />
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        foreach (var item in Sources)
+        {
+            if (Path.IsPathRooted(item.ItemSpec) || item.ItemSpec.Split('/', '\\').Contains(".."))
+                throw new InvalidDataException("Expected a project-relative source path.");
+            var path = Path.Combine(Destination, item.ItemSpec);
+            var text = File.ReadAllText(item.GetMetadata("FullPath"));
+            // Newlines in verbatim or raw string literals can be runtime data.
+            // Preserve the whole file if it could contain either form.
+            if (!text.Contains("@\"") && !text.Contains("@$\"") && !text.Contains("\"\"\""))
+                text = text.Replace("\r\n", "\n");
+            if (File.Exists(path) && File.ReadAllText(path) == text) continue;
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            File.WriteAllText(path, text);
+        }
+      ]]></Code>
+    </Task>
+  </UsingTask>
+  <Target Name="PrepareReleaseSources" BeforeTargets="PrepareForBuild" Condition="'$(Configuration)' == 'Release'">
+    <ItemGroup>
+      <_ProjectSource Include="@(Compile)" Condition="'%(Compile.DefiningProjectName)' == 'Microsoft.NET.Sdk.DefaultItems'" />
+    </ItemGroup>
+    <NormalizeReleaseSources Sources="@(_ProjectSource)" Destination="$(IntermediateOutputPath)src" />
+    <ItemGroup>
+      <Compile Remove="@(_ProjectSource)" />
+      <Compile Include="@(_ProjectSource->'$(IntermediateOutputPath)src/%(Identity)')" />
+      <FileWrites Include="@(_ProjectSource->'$(IntermediateOutputPath)src/%(Identity)')" />
+    </ItemGroup>
+  </Target>
   <!-- Map generated files first, even if artifacts are outside the repo. -->
   <Target Name="MapReleasePaths" BeforeTargets="CoreCompile" Condition="'$(Configuration)' == 'Release'">
     <PropertyGroup>
-      <PathMap>$([MSBuild]::NormalizeDirectory($(MSBuildProjectDirectory), $(IntermediateOutputPath)))=/_/obj/$(MSBuildProjectName)/,$(MSBuildThisFileDirectory)=/_/src/,$(PathMap)</PathMap>
+      <_ReleaseObj>$([MSBuild]::NormalizeDirectory($(MSBuildProjectDirectory), $(IntermediateOutputPath)))</_ReleaseObj>
+      <PathMap>$([MSBuild]::NormalizeDirectory($(_ReleaseObj), src))=/_/src/$(MSBuildProjectName)/,$(_ReleaseObj)=/_/obj/$(MSBuildProjectName)/,$(MSBuildThisFileDirectory)=/_/src/,$(PathMap)</PathMap>
     </PropertyGroup>
   </Target>
 </Project>

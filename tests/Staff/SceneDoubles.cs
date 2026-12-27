@@ -45,11 +45,18 @@ namespace SupermarketSimulator.Clerk
             var child = new GameObject("body");
             child.transform.SetParent(transform, false);
             var skin = child.AddComponent<SkinnedMeshRenderer>();
-            skin.sharedMesh = new Mesh { blendShapeCount = 1 };
+            skin.sharedMesh = new Mesh { blendShapeCount = 1, vertexCount = 10000 };
             skin.SetBlendShapeWeight(0, 23);
             skin.receiveShadows = true;
-            skin.localBounds = 9;
-            skin.bones = [transform, m_BoxHolder];
+            skin.localBounds = new(new(-.5f, 0, -.3f), new(.5f, 1.75f, .3f));
+            Transform Joint(string name)
+            {
+                var joint = new GameObject(name).transform;
+                joint.SetParent(transform, false);
+                return joint;
+            }
+            skin.bones = [transform, m_BoxHolder, Joint("Spine"), Joint("Head"),
+                Joint("LeftArm"), Joint("RightArm"), Joint("LeftUpLeg"), Joint("RightUpLeg")];
             skin.rootBone = transform;
         }
     }

@@ -31,7 +31,7 @@ internal sealed partial class ShopPanel : IDisposable
     private RectTransform? host;
     private PanelView? view;
     private TMP_FontAsset? font;
-    private bool open, dirty, hiringActive, focusCard;
+    private bool open, dirty, hiringActive, focusCard, hiringTooSmall;
     private HiringTabs? professions;
     private bool Modal => editor.Confirming.HasValue || editor.ReviewingSupply ||
         (editor.Editing.HasValue && !bridge.Pending.HasValue);
@@ -93,7 +93,8 @@ internal sealed partial class ShopPanel : IDisposable
         catch (Exception) { return false; } // Do not interrupt the game's own OnCancel during teardown.
     }
 
-    private bool TryActivate() => !dirty && host && OwnsComputer() &&
+    private bool TryActivate() => !dirty && host && OwnsComputer() && Time.timeScale > 0 &&
+        (view is not { HiringEmbedded: true } || !HeldSubmit()) &&
         input.TryActivate(bridge.Current, Time.frameCount);
     private PanelNotices ReadNotices() => new(bridge.Current.HasValue, notice(), reviewOrder());
 
@@ -162,13 +163,20 @@ internal sealed partial class ShopPanel : IDisposable
         bool inHiring = hiring;
         if (inHiring && !surface.IsFallback && !open)
         {
-            if (professions != null && !professions.Current) DetachHiring();
-            if (professions?.ResizeCard() == true) dirty = true;
+            if (professions != null && !professions.RefreshLayout()) DetachHiring();
+            if (professions?.ResizeCard() == true && view is { HiringEmbedded: true, Alive: true })
+                view.ResizeEmployeeCard();
             if (professions == null && Environment.TickCount64 >= retryHiring)
             {
                 retryHiring = Environment.TickCount64 + 400;
-                professions = HiringTabs.Attach(hiring!, SelectProfession);
-                if (professions == null) Diagnostic("Waiting for the native hiring strip and scroll view.");
+                professions = HiringTabs.Attach(hiring!, SelectProfession, out bool tooSmall);
+                if (hiringTooSmall != tooSmall)
+                {
+                    hiringTooSmall = tooSmall;
+                    dirty = true;
+                }
+                if (professions == null) Diagnostic(tooSmall ? "Not enough room for the hiring strip." :
+                    "Waiting for the native hiring strip and scroll view.");
             }
         }
         if (f8)
@@ -193,7 +201,7 @@ internal sealed partial class ShopPanel : IDisposable
         var newTerms = selected is { } role ? editor.Price(role) : null;
         editor.CheckOffer();
         string currentStatus = selected.HasValue ? editor.HiringStatus : editor.Status;
-        if (dirty || view == null || !view.Alive || geometry != host.rect || inHiring != hiringActive ||
+        if (dirty || view == null || !view.Alive || (!view.HiringEmbedded && geometry != host.rect) || inHiring != hiringActive ||
             (selected.HasValue && !Modal && ActivityChanged()) ||
             !input.Current(bridge.Current) || ((open || inHiring) && (status != currentStatus ||
                       newTerms != terms)))
@@ -247,6 +255,8 @@ internal sealed partial class ShopPanel : IDisposable
             professions = null;
         }
         retryHiring = 0;
+        hiringTooSmall = false;
+        surface.HiringNotice(false);
     }
 
     private void Open()

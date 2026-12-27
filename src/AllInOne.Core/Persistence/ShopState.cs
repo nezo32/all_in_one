@@ -12,6 +12,8 @@ public sealed class ShopState
     public long DailyBudget { get; set; }
     public long MinimumBalance { get; set; }
     public RosterSnapshot Roster { get; set; }
+    // Compared only between captures of the same live host. Not part of the file format.
+    public long HireRevision { get; internal set; }
     public int? Day { get; set; }
     public long Spent { get; set; }
     public bool Uncertain { get; set; }

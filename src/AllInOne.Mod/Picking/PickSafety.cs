@@ -14,13 +14,15 @@ internal readonly record struct PickTicket(int Id, int Day, float Time)
 
 internal sealed class PickReservation
 {
+    private const int InitialWait = 5000;
+    private int wait = InitialWait;
     private long? requestedAt;
     public bool Requested => requestedAt.HasValue;
 
     public bool Available(bool claimed, bool offline, Func<bool> soleWorker) =>
         !claimed && (!requestedAt.HasValue || offline || soleWorker());
 
-    public bool AwaitingConfirmation(long now) => requestedAt is long sent && now - sent < 5000;
+    public bool AwaitingConfirmation(long now) => requestedAt is long sent && now - sent < wait;
 
     // A send is not a confirmation. Wait at least one scan and require the
     // host's working set to contain exactly this worker before taking stock.
@@ -32,10 +34,13 @@ internal sealed class PickReservation
         return false;
     }
 
-    public bool Release()
+    public bool Release(bool timedOut = false)
     {
         if (!requestedAt.HasValue) return false;
         requestedAt = null;
+        // If *every* echo takes a little over five seconds, cancelling at
+        // the same deadline on each attempt would starve this order forever.
+        wait = timedOut ? Math.Min(wait * 2, 60000) : InitialWait;
         return true;
     }
 }

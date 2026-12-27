@@ -23,8 +23,7 @@ internal sealed class PickingController : IDisposable
     private readonly Action<string>? activity;
     private readonly Func<bool>? canAct;
     private readonly Dictionary<int, PickerBag> jobs = new();
-    private readonly string worker = "aio-picker-" + Guid.NewGuid().ToString("N");
-    private long nextScan, nextRecovery, timeout;
+    private long nextScan, nextRecovery, nextCleanup, timeout;
     private PickerBag? walking, carrying;
     private bool fetchingBag;
     private Courier? walkingTo;
@@ -107,6 +106,14 @@ internal sealed class PickingController : IDisposable
         try
         {
             if (PickRecovery.Pending && !RecoverOrders(snapshot.Roster.PickerHired, now)) return;
+            // Registration RPCs can arrive after dismissal or after the first
+            // recovery scan. Clean them up even when no picker is on duty.
+            if (PickRecovery.AwaitingEcho && now >= nextCleanup)
+            {
+                nextCleanup = now + 900;
+                PickRecovery.Cleanup(room, Authorized);
+                if (!Host) return;
+            }
             if (!snapshot.Roster.PickerHired || !roster.IsHired(Role))
             {
                 if (active) Suspend();
@@ -280,7 +287,7 @@ internal sealed class PickingController : IDisposable
                     if (!restored) { blocked ??= "Не найден пакет заказа"; continue; }
                 }
                 else if (order.IsAttachedToBag) { assigned ??= "Заказ уже упакован"; continue; }
-                job = new PickerBag(roster, worker, Authorized, order, items, restored);
+                job = new PickerBag(roster, Authorized, order, items, restored);
                 jobs.Add(order.ID, job);
             }
             if (job.Retired || job.Order.Pointer != order.Pointer)
@@ -325,7 +332,7 @@ internal sealed class PickingController : IDisposable
         Report(blocked ?? assigned ?? "Нет активных заказов");
     }
 
-    private static Dictionary<int, int>? ReadItems(OrderListData order, out int size)
+    internal static Dictionary<int, int>? ReadItems(OrderListData order, out int size)
     {
         size = 0;
         var items = new Dictionary<int, int>();
@@ -446,17 +453,28 @@ internal sealed class PickingController : IDisposable
         {
             if ((job.Blocked = job.Obstacle()) != null)
             {
+                if (job.Blocked == PickerBag.Releasing) return false;
                 // RegisterWorking can complete asynchronously. Do not cancel
                 // and re-register at every scan while the host awaits its echo.
-                if (job.Blocked == PickerBag.Unconfirmed && job.AwaitingConfirmation(now))
+                if (job.Blocked == PickerBag.Unconfirmed)
                 {
-                    job.Blocked = "Жду подтверждения резерва";
-                    return false;
+                    if (job.AwaitingConfirmation(now))
+                    {
+                        job.Blocked = "Жду подтверждения резерва";
+                        return false;
+                    }
+                    if (job.CanRetryHandoff)
+                    {
+                        // No native transfer was attempted. Keep the exact bag
+                        // and recheck it before a fresh registration next scan.
+                        job.ReleaseReservation(timedOut: true);
+                        return false;
+                    }
                 }
                 if (job.Progress.Count > 0) Retire(job);
                 else
                 {
-                    job.ReleaseReservation();
+                    job.ReleaseReservation(timedOut: job.Blocked == PickerBag.Unconfirmed);
                     job.RetryAfter = now + 3000;
                 }
                 return false;
@@ -562,6 +580,11 @@ internal sealed class PickingController : IDisposable
         foreach (var pair in jobs)
         {
             if (pair.Value.Retired) continue;
+            if (pair.Value.CanRetryHandoff)
+            {
+                pair.Value.ReleaseReservation();
+                continue;
+            }
             Retire(pair.Value);
             if (pair.Value.Progress.Count == 0) jobs.Remove(pair.Key);
         }
@@ -571,8 +594,12 @@ internal sealed class PickingController : IDisposable
     {
         if (disposed) return;
         disposed = true;
-        if (active && Host) Suspend();
-        else foreach (var job in jobs.Values) job.Interrupt(room);
+        if (Host)
+        {
+            if (active) Suspend();
+            if (PickRecovery.AwaitingEcho) PickRecovery.Cleanup(room, Authorized);
+        }
+        else foreach (var job in jobs.Values) job.Interrupt();
         jobs.Clear();
     }
 }

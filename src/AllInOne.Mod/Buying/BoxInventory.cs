@@ -17,6 +17,17 @@ internal sealed class BoxInventory
     private readonly Dictionary<int, (int Product, int Units, StockArea Area, BoxData? Source, int Origins)> boxes = new();
     private readonly Dictionary<int, (long Rack, long Street, long Loose, int Occupied)> totals = new();
     private Dictionary<int, Dictionary<int, (int Origins, BoxData? Source)>>? conflicts;
+    private Dictionary<int, BoxData>? physical;
+
+    // The rack's serialized row and the live box can be different wrappers.
+    // Keep the live data too, so its final zero survives a despawn between scans.
+    public void Track(Box box)
+    {
+        var data = box.Data;
+        if (data != null && boxes.TryGetValue(data.UID, out var row) &&
+            row.Product == data.ProductID && row.Units == data.ProductCount && row.Units > 0)
+            (physical ??= new())[data.UID] = data;
+    }
 
     public void Observe(BoxData data, StockArea area, bool carried = false) =>
         Observe(data.UID, data.ProductID, data.ProductCount, area, data, carried);
@@ -95,7 +106,9 @@ internal sealed class BoxInventory
             transit: count.Loose, occupiedBoxes: count.Occupied);
     }
 
-    public bool Empty => boxes.Count == 0;
+    public bool Fits(int product, int capacity, int boxes) =>
+        capacity - totals.GetValueOrDefault(product).Occupied >= boxes;
+
     public IEnumerable<int> Identities => boxes.Keys;
     public bool Contains(int uid) => boxes.ContainsKey(uid);
     public bool Filled(int uid, int product, int units, int size) =>
@@ -122,25 +135,91 @@ internal sealed class BoxInventory
         return fresh.Count == expected ? fresh : null;
     }
 
-    // A box can disappear from the street before the restocker or rack takes
-    // ownership. Keep its live data until it is racked or emptied. A
-    // missing UID vetoes another order for that product, never invents stock.
+    // Handoffs can leave a gap in both directions. A missing UID vetoes
+    // another order for that product, never invents stock.
     internal sealed class Deliveries
     {
-        private readonly Dictionary<int, (int Product, BoxData Source)> pending = new();
+        private sealed class Receipt
+        {
+            public readonly int Product;
+            public BoxData Source;
+            public BoxData? Physical;
+            public bool Racked, Missing, Inspected;
+            public long Review;
+            public Receipt(int product, BoxData source) => (Product, Source) = (product, source);
+
+            public bool Empty(int uid) => Empty(Source, uid) || (Physical != null && Empty(Physical, uid));
+
+            private bool Empty(BoxData data, int uid)
+            {
+                try { return data.UID == uid && data.ProductCount == 0 && (data.ProductID == Product || data.ProductID == -1); }
+                catch (Exception) { return false; } // A stale wrapper is not proof of consumption.
+            }
+        }
+
+        private readonly Dictionary<int, Receipt> pending = new();
         private readonly HashSet<int> missing = new();
+        private long acceptedReview;
 
         public bool Missing(int product) => missing.Contains(product);
         public bool HasMissing => missing.Count != 0;
+        public bool NeedsRecount => acceptedReview != 0;
         public bool HasPending => pending.Count != 0;
-        public IEnumerable<int> InTransit => pending.Keys;
+        public IEnumerable<int> Protected => pending.Keys;
+        public bool WarehouseOnly { get; private set; }
+
+        // Only an active stock check (or a save) needs the scene fallback.
+        // Look up all absent UIDs together, never once per rack or product.
+        public void RecoverPhysical(BoxInventory inventory, Func<IEnumerable<Box>> find)
+        {
+            HashSet<int>? absent = null;
+            foreach (var (uid, receipt) in pending)
+                if (receipt.Racked && !inventory.Contains(uid) && !receipt.Empty(uid))
+                    (absent ??= new()).Add(uid);
+            if (absent == null) return;
+            foreach (var box in find())
+            {
+                if (!box) continue;
+                var data = box.Data;
+                if (data == null || !absent.Contains(data.UID)) continue;
+                if ((data.ProductID != pending[data.UID].Product && !(data.ProductID == -1 && data.ProductCount == 0)) ||
+                    data.ProductCount != box.ProductCount ||
+                    (data.ProductCount == 0 ? inventory.Contains(data.UID) : inventory.physical?.ContainsKey(data.UID) == true))
+                    throw new InvalidOperationException("Conflicting physical box.");
+                if (data.ProductCount == 0)
+                    (inventory.physical ??= new())[data.UID] = data;
+                else inventory.Observe(data, StockArea.Transit);
+            }
+        }
+
+        // A second inspection of the same uninterrupted gap makes a manual
+        // check available. Waiting alone never retires the missing box.
+        public bool NeedsReview()
+        {
+            bool repeat = false;
+            foreach (var receipt in pending.Values)
+            {
+                if (!receipt.Racked || !receipt.Missing) continue;
+                repeat |= receipt.Inspected;
+                receipt.Inspected = true;
+            }
+            return repeat;
+        }
+
+        public void MarkReview(long token)
+        {
+            foreach (var receipt in pending.Values)
+                if (receipt.Racked && receipt.Missing) receipt.Review = token;
+        }
+
+        public void AcceptReview(long token) => acceptedReview = token;
 
         // A partial snapshot can add a guard, never replace or retire one.
         public bool Remember(BoxInventory inventory)
         {
             foreach (var (uid, box) in inventory.boxes)
-                if (box.Area != StockArea.Warehouse && box.Units > 0 && box.Source != null)
-                    pending.TryAdd(uid, (box.Product, box.Source));
+                if (box.Units > 0 && box.Source != null && !pending.ContainsKey(uid))
+                    pending.Add(uid, new Receipt(box.Product, box.Source) { Racked = box.Area == StockArea.Warehouse });
             if (inventory.conflicts == null) return true;
 
             // Repeated rows are not independent evidence. A single corroborated
@@ -158,7 +237,7 @@ internal sealed class BoxInventory
                     if (match != null) { match = null; break; }
                     match = (product, claim.Source);
                 }
-                if (match.HasValue) pending.Add(uid, match.Value);
+                if (match.HasValue) pending.Add(uid, new Receipt(match.Value.Product, match.Value.Source));
                 else if (Multiple(origins)) resolved = false;
             }
             return resolved;
@@ -172,22 +251,35 @@ internal sealed class BoxInventory
             // restored shop. A player's unsubmitted cart is never consulted.
             Remember(inventory);
             foreach (var (uid, receipt) in pending)
-                if (inventory.boxes.TryGetValue(uid, out var actual) && actual.Product != receipt.Product)
+                if (inventory.boxes.TryGetValue(uid, out var actual) && actual.Product != receipt.Product &&
+                    !(actual.Product == -1 && actual.Units == 0))
                     throw new InvalidOperationException("Reused delivery UID.");
 
             missing.Clear();
+            WarehouseOnly = true;
             foreach (var (uid, receipt) in pending)
             {
-                if (inventory.boxes.ContainsKey(uid)) continue;
-                if (receipt.Source.UID == uid && receipt.Source.ProductID == receipt.Product &&
-                    receipt.Source.ProductCount == 0) pending.Remove(uid);
-                else missing.Add(receipt.Product);
+                if (inventory.boxes.TryGetValue(uid, out var box))
+                {
+                    if (box.Units == 0) { pending.Remove(uid); continue; }
+                    receipt.Racked |= box.Area == StockArea.Warehouse;
+                    if (box.Source != null) receipt.Source = box.Source;
+                    if (inventory.physical?.TryGetValue(uid, out var live) == true) receipt.Physical = live;
+                    else receipt.Physical = null;
+                    receipt.Missing = receipt.Inspected = false;
+                    receipt.Review = 0;
+                }
+                else if (receipt.Empty(uid) || inventory.physical?.ContainsKey(uid) == true ||
+                    (acceptedReview != 0 && receipt.Review == acceptedReview))
+                    pending.Remove(uid);
+                else
+                {
+                    receipt.Missing = true;
+                    missing.Add(receipt.Product);
+                    WarehouseOnly &= receipt.Racked;
+                }
             }
-            foreach (var (uid, box) in inventory.boxes)
-            {
-                if (box.Area == StockArea.Warehouse || box.Units == 0) pending.Remove(uid);
-                else if (box.Source != null) pending[uid] = (box.Product, box.Source);
-            }
+            acceptedReview = 0;
         }
     }
 

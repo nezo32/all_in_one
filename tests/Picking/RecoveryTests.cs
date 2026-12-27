@@ -14,7 +14,7 @@ using SupermarketSimulator.Courier;
 using unity::UnityEngine;
 using TakeStatus = OnlineOrderService.TakeProductStatus;
 
-internal static class RecoveryTests
+internal static partial class RecoveryTests
 {
     private static void Check(bool value, string detail)
     {
@@ -40,6 +40,7 @@ internal static class RecoveryTests
         CarryConflicts();
         InterruptedCarry();
         RecoveryBoundaries();
+        DelayedReservations();
         NativeSolo();
     }
 
@@ -1016,13 +1017,18 @@ internal static class RecoveryTests
             return playerOrder;
         }
 
-        public void Disconnect()
+        public void RevokeHost()
         {
             Allowed = false;
             controller.Dispose();
             roster = new();
             controller = Hire();
             Run(2);
+        }
+
+        public void Disconnect()
+        {
+            RevokeHost();
             Check(Network.m_WorkInfo[101].SetEquals([Network.Worker]) && Network.Registrations == 1,
                 "A revoked host changed reservations");
         }

@@ -31,7 +31,7 @@ internal sealed class SaveBinding : IDisposable
     private sealed class Capture
     {
         public int Revision;
-        public string SlotFile = "";
+        public string SlotFile = "", SelectedFile = "";
         public NativeSnapshot? Before;
         public bool CheckedSlot;
         public NativeSnapshot? BeforeSlot;
@@ -52,7 +52,8 @@ internal sealed class SaveBinding : IDisposable
 
     // Request/finish are unnumbered. Keep the count for each native event
     // source across resets, including a temporary detach of the same manager.
-    private readonly Dictionary<IntPtr, int> outstanding = new();
+    private readonly Dictionary<IntPtr, (int Count, long Shop)> outstanding = new();
+    private long shopGeneration;
     private const int WarningFrames = 120;
     private int unansweredFrames;
     private SaveCall? call;
@@ -62,13 +63,18 @@ internal sealed class SaveBinding : IDisposable
     private SaveKey? boundKey;
     private (int Slot, string File) bound;
     private (int Slot, string File)? disputed;
+    // A later request can displace the capture before any Finish. Keep the
+    // original key until a commit or a verified load resolves that write.
+    private readonly Dictionary<(int Slot, string File), SaveKey?> unfinished = new();
     private string? lastFile, lastRoot;
     private string resolved = "";
 
     public bool Ready { get; private set; }
     public bool Paused { get; private set; }
+    public bool WaitingForSave => Paused && pending?.State != null;
     public bool LoadFailed => failed || reloadRequired || disputed.HasValue;
     public bool CheckpointFailed { get; private set; }
+    public bool InterruptedWrite { get; private set; }
 
     // Payroll and delivery hooks may run between two frames. Don't wait for
     // Update to notice a replacement manager, unload or change of selection.
@@ -264,6 +270,7 @@ internal sealed class SaveBinding : IDisposable
         {
             if (active != this || !ReferenceEquals(manager, next)) return;
             if (SaveManager.HasInstance && SaveManager.Instance?.Pointer != next.Pointer) return;
+            if (KeepLiveShop(next)) return;
             awaitingLoad = false;
             reloadRequired = false;
             Reset();
@@ -275,6 +282,34 @@ internal sealed class SaveBinding : IDisposable
         next.OnSaveLoaded += onLoad;
         next.OnSaveRequested += onRequest;
         next.OnSaveFinished += onFinish;
+    }
+
+    private bool KeepLiveShop(SaveManager game)
+    {
+        // Explicit loads and creation have already invalidated the binding in
+        // their prefixes. An unpaired Loaded can arrive long after readiness
+        // returned. Only the same authority and exact file can keep the host.
+        if (!Ready && !Paused) return false;
+        if (thread != Environment.CurrentManagedThreadId || !SaveManager.HasInstance ||
+            !game.IsSaveFileLoaded || pending?.State != null || deferred.HasValue)
+        {
+            Pause();
+            return true;
+        }
+        if (!PhotonAuthority.IsLocalMaster || session != PhotonAuthority.Current) return false;
+        try
+        {
+            if (Selection(game) != bound) return false;
+            // Before a new shop's first save the old slot is not its checkpoint.
+            if (boundKey != null)
+            {
+                var snapshot = NativeSnapshot.Read(game, bound.Slot, bound.File) ?? throw new FileNotFoundException();
+                if (snapshot.Key != boundKey) return false;
+            }
+            failed = false;
+        }
+        catch (Exception error) when (InvalidFile(error)) { Pause(); }
+        return true;
     }
 
     private static string CanonicalFile(string root, string file)
@@ -382,7 +417,8 @@ internal sealed class SaveBinding : IDisposable
             {
                 lock (outstanding)
                 {
-                    if (unansweredFrames < WarningFrames && outstanding.ContainsKey(manager.Pointer) &&
+                    if (unansweredFrames < WarningFrames && outstanding.TryGetValue(manager.Pointer, out var writers) &&
+                        writers.Shop == shopGeneration &&
                         ++unansweredFrames == WarningFrames) CheckpointFailed = true;
                 }
                 return true;
@@ -390,6 +426,8 @@ internal sealed class SaveBinding : IDisposable
             Ready = Paused = false;
             lock (outstanding)
             {
+                shopGeneration++;
+                unansweredFrames = 0;
                 pending = null;
                 deferred = null;
             }
@@ -404,8 +442,10 @@ internal sealed class SaveBinding : IDisposable
             }
             bound = selection;
             boundKey = key;
+            InterruptedWrite = key != null && unfinished.TryGetValue(selection, out var previous) && previous != key;
             restoring = true;
             loaded(key);
+            unfinished.Remove(selection);
             failed = CheckpointFailed = false;
             if (session.Native) solo.Binding("ready");
             return Ready = true;
@@ -442,10 +482,13 @@ internal sealed class SaveBinding : IDisposable
         // is still pending. Wait for that event instead of adopting its bytes.
         lock (outstanding)
         {
-            if (pending?.State != null && outstanding.ContainsKey(game.Pointer))
+            if (pending?.State != null)
             {
-                if (++unansweredFrames < WarningFrames) return false;
-                CheckpointFailed = true;
+                // Timeout is only diagnostic. Even a currently unchanged file
+                // can still be replaced before the matching Finish arrives.
+                if (unansweredFrames < WarningFrames && ++unansweredFrames == WarningFrames)
+                    CheckpointFailed = true;
+                return false;
             }
             finish = deferred;
             token = revision;
@@ -476,7 +519,8 @@ internal sealed class SaveBinding : IDisposable
         {
             if (active != this || !ReferenceEquals(manager, game)) return null;
             bool main = thread == Environment.CurrentManagedThreadId;
-            outstanding.TryGetValue(source, out var count);
+            outstanding.TryGetValue(source, out var writers);
+            var (count, shop) = writers;
             if (finished)
             {
                 var request = pending;
@@ -489,9 +533,14 @@ internal sealed class SaveBinding : IDisposable
                     return null;
                 }
                 if (count == 1) outstanding.Remove(source);
-                else if (count > 1) outstanding[source] = count - 1;
+                else if (count > 1) outstanding[source] = (count - 1, shop);
                 pending = null;
-                if (count > 1 || request?.State == null) return null;
+                if (request?.State == null) return null;
+                if (count > 1 && completed is not { SameTarget: true })
+                {
+                    CheckpointFailed = true;
+                    return null;
+                }
                 if (main) return request;
                 CheckpointFailed = true;
                 return null;
@@ -500,7 +549,10 @@ internal sealed class SaveBinding : IDisposable
             // A different outer Save may also return before its writer
             // finishes. Only a timeout allows recovery from a missing event,
             // and never proves that the earlier writer actually ran.
-            bool expired = main && count != 0 && unansweredFrames >= WarningFrames;
+            // Once a shop has changed there is no valid predecessor snapshot
+            // to consult. Drain old writers even after the warning threshold.
+            bool expired = main && Ready && count == 1 && shop == shopGeneration &&
+                unansweredFrames >= WarningFrames;
             bool checkPredecessor = expired && pending?.State != null;
             var predecessor = pending?.Before;
             if (expired) count = 0;
@@ -508,7 +560,9 @@ internal sealed class SaveBinding : IDisposable
             revision++;
             // Count both until we prove a write preceded the new request.
             // Otherwise an intervening Finish could release the next writer.
-            outstanding[source] = checkPredecessor ? 2 : count + 1;
+            outstanding[source] = (checkPredecessor ? 2 : count + 1, count == 0 ? shopGeneration : shop);
+            if (main && (Ready || Paused) && boundKey != null)
+                unfinished.TryAdd(bound, boundKey);
             pending = null;
             if (Paused)
             {
@@ -518,7 +572,11 @@ internal sealed class SaveBinding : IDisposable
                 return null;
             }
             if (!Ready) return null;
-            if (count != 0 || !main)
+            // An earlier shop may never send its final notification. Permit
+            // a synchronous Save on the new shop only if its own matching
+            // native call returns normally. Keep the old writer outstanding.
+            bool scopedRetry = count == 1 && shop != shopGeneration && call != null;
+            if ((count != 0 && !scopedRetry) || !main)
             {
                 CheckpointFailed = true;
                 return null;
@@ -567,8 +625,11 @@ internal sealed class SaveBinding : IDisposable
             if (!finished)
             {
                 if (Paused) throw new InvalidOperationException();
+                request.SelectedFile = selection.File;
                 request.SlotFile = CanonicalFile(GameSaveRoot.Path, game.GetSlotPath(selection.Slot));
                 request.Before = NativeSnapshot.Read(selection.Slot, request.SlotFile, selection.File);
+                // A confirmed new game has no key until its first native save.
+                if (boundKey == null) unfinished.TryAdd(bound, request.Before?.Key);
                 // The game can load a backup and then save to the primary slot.
                 // Record the primary file as well to distinguish a real write.
                 if (request.SlotFile != selection.File)
@@ -577,6 +638,7 @@ internal sealed class SaveBinding : IDisposable
                     {
                         request.BeforeSlot = NativeSnapshot.Read(selection.Slot, request.SlotFile, request.SlotFile);
                         request.CheckedSlot = true;
+                        unfinished.TryAdd((selection.Slot, request.SlotFile), request.BeforeSlot?.Key);
                     }
                     catch (Exception error) when (InvalidFile(error)) { /* Only the selected file is eligible. */ }
                 }
@@ -589,7 +651,7 @@ internal sealed class SaveBinding : IDisposable
                     lock (outstanding)
                     {
                         if (pending != request) return;
-                        outstanding[source] = 1;
+                        outstanding[source] = (1, shopGeneration);
                     }
                 }
                 // Write only into the original token. A reentrant reset or
@@ -658,6 +720,8 @@ internal sealed class SaveBinding : IDisposable
             boundKey = after.Key;
             freshManager = IntPtr.Zero;
             saved(after.Key, state);
+            unfinished.Remove((bound.Slot, request.SelectedFile));
+            if (request.CheckedSlot) unfinished.Remove((bound.Slot, request.SlotFile));
             CheckpointFailed = false;
         }
         catch (Exception error)
@@ -710,6 +774,7 @@ internal sealed class SaveBinding : IDisposable
 
     private static bool NewPayment(ShopState before, ShopState after) =>
         after.Uncertain ||
+        before.HireRevision != after.HireRevision ||
         before.Roster.BuyerPaidPeriod != after.Roster.BuyerPaidPeriod ||
         before.Roster.PickerPaidPeriod != after.Roster.PickerPaidPeriod ||
         (!before.Roster.BuyerHired && after.Roster.BuyerHired) ||
@@ -731,7 +796,7 @@ internal sealed class SaveBinding : IDisposable
 
     public void Reset()
     {
-        Ready = Paused = failed = CheckpointFailed = false;
+        Ready = Paused = failed = CheckpointFailed = InterruptedWrite = false;
         lock (outstanding)
         {
             revision++;

@@ -130,6 +130,8 @@ public sealed class EmployeeRoster
     private sealed class Position { public bool Hired; }
 
     public ShopLedger Ledger { get; }
+    // Count successful hires even if the same position is vacant again at save completion.
+    internal long HireRevision { get; private set; }
     public long SupplyReview => Ledger.SupplyPending ? Ledger.SupplyRevision : 0;
 
     // The host observes supply changes on the game thread. Count both edges:
@@ -192,6 +194,7 @@ public sealed class EmployeeRoster
         if (Applying || (hire && Ledger.Uncertain) || !commands.Add(commandId) || position.Hired == hire) return false;
         if (apply != null && !Confirm(apply)) return false;
         position.Hired = hire;
+        if (hire) HireRevision++;
         return true;
     }
 

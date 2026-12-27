@@ -31,6 +31,12 @@ Run("Automatic native payment, reentry and partial delivery", ControllerTests.Pa
 Run("Alternate label, other product, unreachable shop, recovery and one-box cap", ControllerTests.Alternatives);
 Run("Missing or unreadable rack anchor before and during walk, full capacity and recovery", ControllerTests.InspectionPoints);
 Run("Paid UID missing, carried by a clerk, overlapping lists, then rack vacated", ControllerTests.Carried);
+Run("Rack handoff, late and partial carrier, overlapping UIDs, consumption and ambiguous Delivery", ControllerTests.RackHandoff);
+Run("Rack record cloned, live box emptied, physical-only fallback and idle hire", ControllerTests.RackClones);
+Run("Empty box reset to -1 with matching UID, unknown nonempty box and bounded scans", ControllerTests.RackEmptyReset);
+Run("Missing rack UID, independent shortages, safe review and street protection", ControllerTests.RackReview);
+Run("Native and Photon save during a rack gap, restore and verify before resuming", ControllerTests.RackCheckpoint);
+Run("Order and zone limits, inventory change before debit and final stock check", ControllerTests.RackLimits);
 Run("Native and Photon checkpoint before and after transit gap, repeat load, review and sale", ControllerTests.TransitCheckpoint);
 Run("Restored paid UID, active and idle partial scans, delayed registration, zero budget and save", ControllerTests.BeforeFirstScan);
 Run("Idle observation throttling, empty shop and overlapping rack inventory", ControllerTests.IdleObservation);

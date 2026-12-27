@@ -43,8 +43,9 @@ internal static class Checkpoints
             Submit(action, value);
             runtime.Update();
         }
-        void Reload()
+        void Reload(bool explicitLoad = true)
         {
+            if (explicitLoad) game.LoadLast();
             game.OnSaveLoaded!.Invoke();
             runtime.Update();
             runtime.Update();
@@ -239,7 +240,7 @@ internal static class Checkpoints
         Check(afterPick.Pending(ticket) == null, "checkpoint review does not mutate live history");
         Console.WriteLine("PASS first withdrawal and handover during save, unrelated sealed and completed tickets preserved");
         File.WriteAllText(file, "checkpoint");
-        Reload();
+        Reload(explicitLoad: false);
         Check(bridge.Current?.DailyBudget == 350 && Trace.Hires == 2, "rollback restores correct shop");
         // A charge racing native serialization could leave either balance
         // on disk. A new digest says nothing about which balance was written.

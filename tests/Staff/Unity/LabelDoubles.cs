@@ -1,6 +1,6 @@
 namespace UnityEngine;
 
-public enum HumanBodyBones { Head }
+public enum HumanBodyBones { Head, Spine, LeftUpperArm, RightUpperArm, LeftUpperLeg, RightUpperLeg }
 public enum RenderMode { WorldSpace }
 public enum QueryTriggerInteraction { Ignore }
 public readonly record struct Color32(byte R, byte G, byte B, byte A);

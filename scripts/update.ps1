@@ -28,8 +28,9 @@ $pinned = @{
     'BepInEx/core/BepInEx.Core.dll' = '8C3FF9591881426EB4A271CDD1969EEC5B7E3F29F164EE070FBDDAED18A465AF'
     'BepInEx/core/BepInEx.Unity.IL2CPP.dll' = 'E46B8D51D34F09317897AD0797302055E193C5FDAD7DD2CAC8710C41C28A76B7'
 }
-# Exact Mod -> Core pairs accepted by the EXE, in order RC5, RC4, RC3, RC2, RC1 and 0.1.0.
+# Exact Mod -> Core pairs accepted by the EXE, in order RC6 through RC1 and 0.1.0.
 $supportedPairs = @{
+    'EA0D86BCDCB80F9256B723F990246C3B09A36542F739E29FE95B0702E665170C' = '1685F4795D6DAFD2B7DAE40DC4826C0FF9BCD67DD56FD74712322B9F4E84EF71'
     '2DB19DF80C055FEBB1DC60829B3ECF84EC411C47A8A6DBCACCF29C092E75D734' = '67714EFC74F87E8070DBAF1CA2C618EFCD217FCC5C6D4B0890644D84C5675C22'
     'CA3C669AF2DAE4EFC771D484C932A887B1724275D384C3ADB04394C5D4872E99' = 'A47BFF87B3879E8461E08F56D1FBCD42FD42074A66B592B11DC577A17045E0CC'
     '7DDA880A8F4246F1683A679DEB25EE089873D836C7DBCA099558AC442F3F0A92' = '84B10C0B6185441249ECBE61F9CA02DDCF7880240D2618388D550E0369E9FB2B'
@@ -226,14 +227,14 @@ try {
             if ([Console]::OpenStandardInput().ReadByte() -ne 1) { throw 'Setup receipt not confirmed.' }
         }
         else {
-            Write-Warning 'Back up the shop save and its AllInOne folder separately before playing. RC6 writes AIOS v2. All players need RC6 (protocol 3).'
+            Write-Warning 'Back up the shop save and its AllInOne folder separately before playing. RC7 writes AIOS v2. All players need RC7 (protocol 3).'
             Write-Host "Backup: $backup"
             Write-Host "Manifest SHA-256: $ManifestHash"
         }
     }
     $plan = Read-Snapshot
     if ($mode -eq 'Rollback') {
-        Write-Warning 'Rollback restores only the plugin DLLs. Keep a separate backup of the shop save and its AllInOne folder. Older versions need a matching pre-RC6 copy.'
+        Write-Warning 'Rollback restores only the plugin DLLs. Keep a separate backup of the shop save and its AllInOne folder. Older versions need a matching pre-RC7 copy.'
         Restore-Snapshot
     }
     else {

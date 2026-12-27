@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using AllInOne.Core.Employees;
 using AllInOne.Core.Persistence;
@@ -32,6 +33,8 @@ internal sealed class GameRuntime : IDisposable
     private PickingController? picking;
     private ShopState? loaded;
     private SaveRead? lastRead;
+    private readonly HashSet<SaveKey> unconfirmed = new();
+    private bool recoveryRequired;
     private bool restorePending;
     private bool stopped, readyReported;
 
@@ -78,7 +81,7 @@ internal sealed class GameRuntime : IDisposable
 
     private void LoadShop(SaveKey? key)
     {
-        restorePending = false;
+        restorePending = recoveryRequired = false;
         loaded = null;
         lastRead = null;
         if (key != null)
@@ -91,6 +94,11 @@ internal sealed class GameRuntime : IDisposable
                 throw new InvalidDataException();
             }
             if (result == SaveRead.Recovered) log("Shop restored from the matching backup.");
+            if (result == SaveRead.Missing && (binding.InterruptedWrite || unconfirmed.Contains(key)))
+            {
+                unconfirmed.Add(key);
+                recoveryRequired = true;
+            }
         }
         restorePending = true;
     }
@@ -98,7 +106,9 @@ internal sealed class GameRuntime : IDisposable
     private SessionHost CreateHost()
     {
         if (!binding.Ready || !restorePending) throw new InvalidOperationException();
-        var host = staff.CreateHost(loaded);
+        // An interrupted save with no matching sidecar has no trustworthy
+        // roster. Publish the payment guard to peers, retaining normal defaults.
+        var host = staff.CreateHost(recoveryRequired ? new ShopState { Uncertain = true } : loaded);
         // A confirmed new game has no key. Only an existing native save with
         // no matching mod snapshot needs a first manual reconciliation.
         if (lastRead == SaveRead.Missing) host.Roster.RequireSupplyReview();
@@ -135,7 +145,14 @@ internal sealed class GameRuntime : IDisposable
 
     private void SaveShop(SaveKey key, ShopState state)
     {
-        if (!IsHost() || !Store().Save(key, state)) throw new IOException();
+        if (!IsHost()) throw new IOException();
+        if (recoveryRequired)
+        {
+            // A further native save cannot make this empty roster authoritative.
+            unconfirmed.Add(key);
+            return;
+        }
+        if (!Store().Save(key, state)) throw new IOException();
         lastRead = null;
     }
 
@@ -149,6 +166,8 @@ internal sealed class GameRuntime : IDisposable
             SaveRead.Invalid => "Данные мода повреждены. Восстановите резервную копию.",
             _ => "Сохранение недоступно. Проверьте доступ и загрузите магазин заново."
         };
+        if (binding.WaitingForSave) return "Ждём подтверждения сохранения. Управление временно недоступно.";
+        if (recoveryRequired) return "Сохранение не подтверждено. Загрузите копию магазина с данными мода.";
         if (binding.CheckpointFailed) return "Прогресс мода не записан. Проверьте доступ и сохраните игру ещё раз.";
         if (!IsHost()) return "Загрузка магазина. Управление временно недоступно.";
         if (staff.Roster?.Ledger.Uncertain == true) return "Платёж не подтверждён. Сверьте баланс и закупки.";
@@ -263,7 +282,7 @@ internal sealed class GameRuntime : IDisposable
     private void LeaveRoom()
     {
         binding.Revoke();
-        restorePending = false;
+        restorePending = recoveryRequired = false;
         loaded = null;
         lastRead = null;
     }

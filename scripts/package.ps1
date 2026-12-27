@@ -46,8 +46,12 @@ try {
                     [Diagnostics.FileVersionInfo]::GetVersionInfo($source).ProductVersion -cne $version) {
                     throw "Unexpected assembly or version: $file"
                 }
+                $bytes = [IO.File]::ReadAllBytes($source)
             }
-            $bytes = [IO.File]::ReadAllBytes($source)
+            else {
+                # Use the same UTF-8/LF payload after either LF or CRLF checkouts.
+                $bytes = [Text.Encoding]::UTF8.GetBytes([IO.File]::ReadAllText($source).Replace("`r`n", "`n"))
+            }
             if (!$bytes.Length) { throw "Empty file: $file" }
             foreach ($encoding in [Text.Encoding]::UTF8, [Text.Encoding]::Unicode) {
                 $text = $encoding.GetString($bytes)

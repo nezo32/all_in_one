@@ -66,7 +66,7 @@ namespace UnityEngine.AI
         public int areaMask = -1, attempts;
         public bool hasPath, pathPending, partial, reject, updateRotation = true;
         public bool isOnNavMesh = true;
-        public float speed, stoppingDistance, radius, acceleration;
+        public float speed, stoppingDistance, radius, acceleration, height = 1.8f;
         public Vector3 velocity, target;
         public Transform transform = new();
         public float remainingDistance => Vector3.Distance(transform.position, target);

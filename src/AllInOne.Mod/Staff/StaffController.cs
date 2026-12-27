@@ -22,6 +22,7 @@ internal sealed class StaffController : IDisposable
     private readonly Action<string> log;
     private readonly Func<bool>? canAct;
     private readonly StaffAvatar?[] avatars = new StaffAvatar?[2];
+    private readonly StaffAvatar.Placement?[] placements = new StaffAvatar.Placement?[2];
     private readonly StaffStatus[] statuses = { new(), new() };
     private readonly Harmony payroll = new("sms.allinone.staff");
     private StaffFunds funds = new(new ShopLedger());
@@ -121,8 +122,8 @@ internal sealed class StaffController : IDisposable
     {
         int index = (int)role;
         if (avatars[index] is { Alive: true }) return true;
-        var previous = avatars[index]?.Current;
-        DropAvatar(index);
+        PreserveAndDrop(index);
+        var previous = placements[index];
         var item = Template(role);
         if (!item || !item!.RestockerPrefab) return false;
         Vector3 start;
@@ -134,6 +135,7 @@ internal sealed class StaffController : IDisposable
         else if (statuses[index].Latest is { Visible: true } pose) start = new Vector3(pose.X, pose.Y, pose.Z);
         else return false;
         avatars[index] = new StaffAvatar(role, item.RestockerPrefab, start, authority != null, log, previous);
+        placements[index] = avatars[index]!.Current;
         statuses[index].Failed = false;
         nextSpawn[index] = 0;
         return true;
@@ -146,9 +148,18 @@ internal sealed class StaffController : IDisposable
         actor?.Dispose();
     }
 
+    // The template can disappear for several retries. Keep the last valid
+    // host placement until dismissal or a session change. Peers use Latest.
+    private void PreserveAndDrop(int index)
+    {
+        try { placements[index] = avatars[index]?.Current ?? placements[index]; }
+        finally { DropAvatar(index); }
+    }
+
     private void Remove(EmployeeRole role)
     {
         int index = (int)role;
+        placements[index] = null;
         DropAvatar(index);
         statuses[index] = new StaffStatus();
         nextSpawn[index] = 0;
@@ -312,7 +323,12 @@ internal sealed class StaffController : IDisposable
                 if (now >= nextSpawn[index])
                 {
                     if (!EnsureAvatar(role)) Unavailable(role, now, "model or spawn point");
-                    else avatars[index]!.Update(status.Latest, Activity(role), avatars[1 - index]);
+                    else
+                    {
+                        var actor = avatars[index]!;
+                        actor.Update(status.Latest, Activity(role), avatars[1 - index]);
+                        placements[index] = actor.Current ?? placements[index];
+                    }
                 }
             }
             catch (Exception error)
@@ -345,7 +361,7 @@ internal sealed class StaffController : IDisposable
         if (!status.Failed) log($"Staff {role} unavailable ({detail}). Retrying.");
         status.Failed = true;
         nextSpawn[index] = now + 2000;
-        DropAvatar(index);
+        PreserveAndDrop(index);
     }
 
     private void PoseWarning(long now, string detail)

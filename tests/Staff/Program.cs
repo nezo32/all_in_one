@@ -164,7 +164,7 @@ status.Set("Иду к полке");
 Check(status.Description(null) == "Иду к полке");
 Check(status.Description("Нет пути к цели") == "Нет пути к цели");
 status.Failed = true;
-Check(status.Description("Нет пути к цели") == "Не удалось показать сотрудника");
+Check(status.Description("Нет пути к цели") == StaffStatus.Missing && StaffStatus.Missing.Length <= StaffStatus.Limit);
 status.Failed = false;
 Check(status.Description(null) == "Иду к полке");
 status.Set(new string('Ж', 45));

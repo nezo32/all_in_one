@@ -25,18 +25,19 @@ internal sealed class ManualSupply : ISupplyObserver
 
     private readonly SupplyWatch watch;
     private readonly BoxInventory.Deliveries deliveries;
-    private readonly Func<BoxInventory> inventory;
+    private readonly Func<bool, BoxInventory> inventory;
     private Checkout? checkout, registering;
     private int depth;
     private bool direct;
-    private long token, transitReview;
+    private long token, transitReview, transitVersion;
     private long nextCheck;
     public IntPtr OwnCart { get; set; }
     public bool Busy => depth > 0;
     public bool Registering => registering != null && token == watch.Review;
     public bool CheckingTransit => transitReview != 0 && transitReview == watch.Review;
+    public bool WarehouseReview => CheckingTransit && deliveries.WarehouseOnly && deliveries.HasMissing;
 
-    public ManualSupply(SupplyWatch watch, BoxInventory.Deliveries deliveries, Func<BoxInventory> inventory)
+    public ManualSupply(SupplyWatch watch, BoxInventory.Deliveries deliveries, Func<bool, BoxInventory> inventory)
     {
         this.watch = watch;
         this.deliveries = deliveries;
@@ -54,6 +55,7 @@ internal sealed class ManualSupply : ISupplyObserver
     {
         if (++depth != 1) return;
         FlushSignals();
+        if (WarehouseReview) ResumeOtherProducts();
         // A second distinct checkout may finish while the first set of
         // proven UIDs is still being registered. Preserve both sets, but
         // never allow a new checkout to clear an unrelated dispute.
@@ -107,10 +109,10 @@ internal sealed class ManualSupply : ISupplyObserver
                 return true;
         }
         foreach (int uid in order.Boxes.Keys) order.Expected.Existing(uid);
-        var before = inventory();
+        var before = inventory(true);
         if (PhotonAuthority.Current.Native && !NetworkObjectGenerator.HasInstance) order.NativeBefore = before;
         foreach (int uid in before.Identities) order.Expected.Existing(uid);
-        foreach (int uid in deliveries.InTransit) order.Expected.Existing(uid);
+        foreach (int uid in deliveries.Protected) order.Expected.Existing(uid);
         checkout = order;
         watch.Reason = "awaiting delivery evidence";
         return true;
@@ -136,7 +138,7 @@ internal sealed class ManualSupply : ISupplyObserver
             if (!failed && checkout is { NativeBefore: { } before } local && local.Expected.Placed == 0 &&
                 PhotonAuthority.Current.Native && !NetworkObjectGenerator.HasInstance)
             {
-                var fresh = inventory().FreshStreetBoxes(before, local.Expected.Total);
+                var fresh = inventory(true).FreshStreetBoxes(before, local.Expected.Total);
                 if (fresh != null)
                     foreach (var box in fresh) Spawned(box, -1, -1);
             }
@@ -185,6 +187,12 @@ internal sealed class ManualSupply : ISupplyObserver
     {
         watch.Flush();
         if (token != watch.Review) registering = null;
+        if (transitReview == 0 || CheckingTransit) return;
+        // A player cleared this exact review. Automatic completion and
+        // unrelated payments change Version and cannot authorize a write-off.
+        if (watch.Review == 0 && watch.Version == transitVersion)
+            deliveries.AcceptReview(transitReview);
+        transitReview = 0;
     }
 
     // Save callbacks can run between two buyer scans. A live UID cannot be
@@ -200,11 +208,25 @@ internal sealed class ManualSupply : ISupplyObserver
         if (CheckingTransit || watch.Review == 0) CheckTransit();
     }
 
-    private void CheckTransit()
+    public void ReviewWarehouse()
+    {
+        if (watch.Review == 0 && deliveries.WarehouseOnly && deliveries.HasMissing)
+            RequireTransitReview("unresolved warehouse handoff");
+    }
+
+    // The ledger has a single review flag. Keep the individual UID guards
+    // while allowing independent shortages to proceed on a complete scan.
+    public void ResumeOtherProducts()
+    {
+        if (CheckingTransit && deliveries.WarehouseOnly)
+            watch.Complete(transitReview, "warehouse handoff isolated to other products");
+    }
+
+    private void CheckTransit(bool physical = true)
     {
         try
         {
-            deliveries.Confirm(inventory());
+            deliveries.Confirm(inventory(physical));
             if (!deliveries.HasMissing)
             {
                 // Only the original controller knows which UIDs went missing.
@@ -218,10 +240,20 @@ internal sealed class ManualSupply : ISupplyObserver
             // A partial inventory cannot prove receipt. Keep the checkpoint safe.
         }
         if (watch.Review != 0) return;
-        watch.Change(deliveries.HasPending ? "in-transit boxes unavailable at save" : "inventory unavailable at save");
+        RequireTransitReview(deliveries.HasPending ? "in-transit boxes unavailable at save" : "inventory unavailable at save");
+    }
+
+    private void RequireTransitReview(string reason)
+    {
+        watch.Change(reason);
         // Before the first observation, an unreadable source leaves no UID
         // to verify. A later empty inventory is not proof of receipt.
-        if (deliveries.HasPending) transitReview = watch.Review;
+        if (deliveries.HasPending)
+        {
+            transitReview = watch.Review;
+            transitVersion = watch.Version;
+            deliveries.MarkReview(transitReview);
+        }
         nextCheck = 0;
     }
 
@@ -230,7 +262,7 @@ internal sealed class ManualSupply : ISupplyObserver
         FlushSignals();
         if ((!Registering && !CheckingTransit) || now < nextCheck) return;
         nextCheck = now + 500; // Throttle stock reads only. Time cannot release a payment.
-        if (CheckingTransit) CheckTransit();
+        if (CheckingTransit) CheckTransit(physical: false);
         else Verify();
     }
 
@@ -238,7 +270,7 @@ internal sealed class ManualSupply : ISupplyObserver
     {
         if (registering is not { } order || !watch.Current || token != watch.Review) return;
         BoxInventory boxes;
-        try { boxes = inventory(); }
+        try { boxes = inventory(true); }
         catch (BoxInventory.UnavailableException)
         {
             // The checkout, debit and spawn identities are already proven.

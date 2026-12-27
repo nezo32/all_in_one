@@ -110,9 +110,10 @@ try
         File.WriteAllText(Path.Combine(dir.FullName, game.CurrentSaveFilePath), bytes);
         game.OnSaveFinished!.Invoke();
     }
-    void Recover(int before, int value)
+    void Recover(int before, int value, Action? prepare = null)
     {
         Check(binding.CheckpointFailed && saves.Count == before, "no ambiguous capture published");
+        prepare?.Invoke();
         Request(value);
         Finish("confirmed " + value);
         Check(!binding.CheckpointFailed && saves.Count == before + 1 &&
@@ -134,6 +135,10 @@ try
     Finish("seven");
     Recover(3, 8);
     Request(9);
+    game.IsSaveFileLoaded = false;
+    Check(!binding.Update(true), "temporary unload with a save pending");
+    game.IsSaveFileLoaded = true;
+    for (int i = 0; i < 240; ++i) Check(!binding.Update(true), "still waiting for the first shop");
     game.LoadLast();
     game.m_SlotInfo.SlotIndex = 1;
     game.CurrentSaveFilePath = game.GetSlotPath(1);
@@ -143,10 +148,12 @@ try
         "stale IsSaveFileLoaded cannot reactivate a shop before OnSaveLoaded");
     game.OnSaveLoaded!.Invoke();
     Check(binding.Update(true), "load second shop while saving first");
+    for (int i = 0; i < 240; ++i) Check(binding.Update(true), "the second shop stays available");
     Request(12);
+    File.WriteAllText(otherFile, "second write still in progress");
     game.OnSaveFinished.Invoke();
     Check(saves.Count == 4 && store.Load(loads.Last()!, out _) == SaveRead.Missing,
-        "late finish cannot pair file 11 with capture 12");
+        "old finish past the warning threshold cannot publish an unfinished write in the new shop");
     Finish("12");
     Recover(4, 13);
     Request(14);
@@ -175,11 +182,18 @@ try
     SaveManager.HasInstance = true;
     Check(!binding.Update(true), "wait for the outstanding writer");
     for (int i = 0; i < 120; i++) binding.Update(true);
-    Check(binding.Update(true), "reattach same manager");
+    Check(!binding.Update(true) && binding.Paused && binding.CheckpointFailed && !binding.LoadFailed,
+        "timeout alone cannot prove that a still unchanged file is final");
     Request(24);
     Finish("23");
     Finish("24");
-    Recover(8, 25);
+    Check(!binding.Update(true) && binding.LoadFailed, "overlap while paused cannot bind either write");
+    Recover(8, 25, () =>
+    {
+        game.LoadLast();
+        game.OnSaveLoaded.Invoke();
+        Check(binding.Update(true), "explicit reload after ambiguous overlapping saves");
+    });
     duringCapture = () => Request(27);
     Request(26);
     duringCapture = null;
@@ -214,6 +228,25 @@ try
     using var restarted = new SaveBinding(logs.Add, Load, Capture, Save);
     limit = 0;
     Check(restarted.Update(true) && limit == 45 && loads.Last() == saves[1], "restart");
+    int activeLoads = loads.Count;
+    limit = 46;
+    game.OnSaveLoaded!.Invoke();
+    Check(restarted.Update(true) && loads.Count == activeLoads && limit == 46,
+        "duplicate Loaded on the current key does not undo live changes");
+    using (File.Open(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+    {
+        game.OnSaveLoaded.Invoke();
+        Check(!restarted.MatchesCurrentShop() && !restarted.Update(true) && loads.Count == activeLoads,
+            "unreadable file pauses an unpaired Loaded");
+    }
+    game.OnSaveLoaded.Invoke();
+    Check(restarted.Update(true) && loads.Count == activeLoads && limit == 46,
+        "matching bytes after lock keep the live host");
+    game.LoadLast();
+    game.OnSaveLoaded.Invoke();
+    Check(restarted.Update(true) && loads.Count == activeLoads + 1 && limit == 45,
+        "explicit reload of identical bytes still restores the sidecar");
+    Console.WriteLine("PASS repeated Loaded with same bytes, temporary file lock and explicit same-file rollback");
     File.WriteAllText(file, "day one");
     game.OnSaveLoaded!.Invoke();
     Check(!restarted.Ready && restarted.Update(true) && limit == 25 && loads.Last() == saves[0], "same-slot rollback");
@@ -512,6 +545,61 @@ try
     current.OnSaveFinished.Invoke();
     Check(restarted.CheckpointFailed && saves.Count == complete + 1, "unwritten target cannot bind a checkpoint");
     Console.WriteLine("PASS backup-to-primary autosave, equivalent alias, no proof from a path change alone");
+
+    current.CurrentSaveFilePath = backup;
+    current.LoadLast();
+    current.OnSaveLoaded!.Invoke();
+    Check(restarted.Update(true), "reload for save recovery");
+    complete = saves.Count;
+    current.OnSaveRequested.Invoke();
+    current.IsSaveFileLoaded = false;
+    Check(!restarted.Update(true), "pause before lost finish");
+    current.IsSaveFileLoaded = true;
+    for (int i = 0; i < 240; ++i) Check(!restarted.Update(true), "pause before explicit load");
+    current.LoadLast();
+    current.OnSaveLoaded.Invoke();
+    Check(restarted.Update(true) && !restarted.InterruptedWrite, "explicit load of unchanged bytes wins over lost finish");
+    current.Save("slot1.es3");
+    Check(saves.Count == complete && restarted.CheckpointFailed, "foreign call cannot bypass stale writer");
+    limit = 168;
+    current.Save();
+    Check(saves.Count == complete + 1 && !restarted.CheckpointFailed &&
+        store.Load(saves.Last(), out var recovered) == SaveRead.Loaded && recovered!.OrderLimit == 168,
+        "matching synchronous save works after explicit load even without the old finish");
+    current.OnSaveFinished.Invoke();
+    Check(saves.Count == complete + 1, "delayed stale notification cannot republish after recovery");
+    Console.WriteLine("PASS explicit load and synchronous save after a lost finish, foreign and stale events ignored");
+
+    var ledger = new ShopLedger();
+    supplyHost = new SessionHost(new EmployeeRoster(ledger), (_, hire) => hire && ledger.TryCharge(
+        () => true, () => { current.Save(); return true; }));
+    var beforeHire = supplyHost.Snapshot();
+    complete = saves.Count;
+    Check(supplyHost.Apply(1, new SessionCommand(beforeHire.SessionId, beforeHire.Version, Guid.NewGuid(),
+        SessionAction.Hire, (long)EmployeeRole.Buyer, 10000, 100)) == CommandResult.Applied,
+        "successful hiring callback with nested save");
+    Check(!ledger.Uncertain && saves.Count == complete + 1 && store.Load(saves.Last(), out var nested) ==
+        SaveRead.Loaded && nested is { Uncertain: true, Roster.BuyerHired: false } &&
+        SessionHost.Restore(nested, (_, _) => false).Snapshot().PaymentBlocked,
+        "save inside the charge is protected before the role is installed");
+    current.Save();
+    Check(store.Load(saves.Last(), out var settled) == SaveRead.Loaded &&
+        settled is { Uncertain: false, Roster.BuyerHired: true, HireRevision: 0 },
+        "confirmed hire is safe on the next save and its live revision is never serialized");
+    Console.WriteLine("PASS nested save inside hire debit, next settled save, no revision on disk");
+
+    current.OnSaveRequested.Invoke();
+    File.WriteAllText(primaryFile, "new primary with no finish");
+    current.LoadLast();
+    current.CurrentSaveFilePath = primary;
+    current.OnSaveLoaded.Invoke();
+    Check(restarted.Update(true) && restarted.InterruptedWrite && store.Load(loads.Last()!, out _) == SaveRead.Missing,
+        "interrupted backup-to-primary save is not a normal first load");
+    current.OnSaveFinished.Invoke();
+    current.CreateLoadNewSave_MP(current.m_SlotInfo);
+    Check(restarted.Update(true) && !restarted.InterruptedWrite && loads.Last() == null,
+        "a new shop in the same slot has no unresolved checkpoint");
+    Console.WriteLine("PASS changed primary after interrupted backup save and fresh shop in an occupied slot");
 
     var detached = DetachTemporaryManager(restarted);
     GC.Collect();

@@ -32,6 +32,13 @@ internal sealed class StaffNavigation
     private static NavMeshAgent Source(Clerk prefab) => prefab.m_NavmeshAgent
         ? prefab.m_NavmeshAgent : prefab.gameObject.GetComponentInChildren<NavMeshAgent>(true);
 
+    public static float Height(Clerk prefab)
+    {
+        var agent = Source(prefab);
+        float height = agent ? agent.height * Math.Abs(agent.transform.lossyScale.y) : 0;
+        return height > 0 && float.IsFinite(height) ? height : 1.8f;
+    }
+
     public static bool TryHome(EmployeeRole role, Clerk prefab, StaffAvatar? other, out Vector3 home)
     {
         home = default;

@@ -11,6 +11,7 @@ namespace UnityEngine
         public static Vector2 operator -(Vector2 a, Vector2 b) => new(a.x - b.x, a.y - b.y);
     }
     public readonly record struct Vector3(float x, float y, float z);
+    public readonly record struct Vector4(float x, float y, float z, float w);
     public readonly record struct Rect(float width, float height)
     {
         public float xMin => 0;
@@ -84,7 +85,8 @@ namespace UnityEngine
         public RectTransform parent = null!;
         public Vector2 sizeDelta, anchoredPosition, offsetMax;
         public Vector2 offsetMin;
-        public Rect rect => new(sizeDelta.x, sizeDelta.y - offsetMin.y);
+        public Rect rect => new(sizeDelta.x, sizeDelta.y - offsetMin.y + offsetMax.y);
+        public Vector3 localScale = new(1, 1, 1);
         public Vector3 localPosition
         {
             get => new(anchoredPosition.x, anchoredPosition.y, 0);
@@ -93,8 +95,16 @@ namespace UnityEngine
         public bool IsChildOf(RectTransform other) => this == other || parent && parent.IsChildOf(other);
         public void SetSizeWithCurrentAnchors(Axis axis, float size) => sizeDelta = axis == Axis.Horizontal
             ? new(size, sizeDelta.y) : new(sizeDelta.x, size);
-        public Vector3 TransformPoint(Vector3 point) => point;
-        public Vector3 InverseTransformPoint(Vector3 point) => point;
+        public Vector3 TransformPoint(Vector3 point)
+        {
+            var p = new Vector3(point.x * localScale.x + localPosition.x, point.y * localScale.y + localPosition.y, point.z);
+            return parent ? parent.TransformPoint(p) : p;
+        }
+        public Vector3 InverseTransformPoint(Vector3 point)
+        {
+            var p = parent ? parent.InverseTransformPoint(point) : point;
+            return new((p.x - localPosition.x) / localScale.x, (p.y - localPosition.y) / localScale.y, p.z);
+        }
     }
 }
 
@@ -111,7 +121,7 @@ namespace UnityEngine.UI
 {
     using UnityEngine.Events;
     public sealed class LayoutGroup : Component { }
-    public sealed class RectMask2D : Component { }
+    public sealed class RectMask2D : Component { public Vector4 padding; }
     public sealed class Mask : Component { }
     public sealed class ScrollRect : Component
     {
@@ -153,6 +163,7 @@ namespace TMPro
         public TextAlignmentOptions alignment;
         public TextWrappingModes textWrappingMode;
         public string text = "";
+        public float preferredWidth => text.Length * fontSize * .55f;
     }
     public sealed class TextMeshProUGUI : TMP_Text { }
 }

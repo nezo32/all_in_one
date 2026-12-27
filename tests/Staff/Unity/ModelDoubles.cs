@@ -34,11 +34,16 @@ namespace UnityEngine
     public class Transform : Object
     {
         public GameObject gameObject = null!;
-        public Vector3 position, localPosition, localScale;
+        public Vector3 position, localPosition, localScale = Vector3.one;
         public Quaternion rotation, localRotation;
         public Vector3 forward => new(0, 0, 1);
         public Vector3 up => Vector3.up;
         public Vector3 lossyScale => localScale;
+        public Vector3 TransformPoint(Vector3 point)
+        {
+            var p = localPosition + new Vector3(point.x * localScale.x, point.y * localScale.y, point.z * localScale.z);
+            return parent ? parent.TransformPoint(p) : position + p;
+        }
         public void SetPositionAndRotation(Vector3 point, Quaternion facing) => (position, rotation) = (point, facing);
         public Vector3 eulerAngles => rotation.eulerAngles;
         public string name => gameObject.name;
@@ -96,9 +101,14 @@ namespace UnityEngine
         public GameObject gameObject = null!;
         public Transform transform => gameObject.transform;
     }
-    public sealed class Mesh : Object { public int blendShapeCount, vertexCount = 3; }
+    public sealed class Mesh : Object { public int blendShapeCount, vertexCount = 3; public Bounds bounds; }
+    public readonly record struct Bounds(Vector3 min, Vector3 max)
+    {
+        public Vector3 size => max + min * -1;
+    }
     public class Renderer : Component
     {
+        public Bounds bounds;
         public Object[] sharedMaterials = [new()];
         public bool enabled = true, forceRenderingOff, receiveShadows, isVisible;
         public ShadowCastingMode shadowCastingMode;
@@ -110,7 +120,7 @@ namespace UnityEngine
         public Mesh sharedMesh = null!;
         public Transform[] bones = [];
         public Transform rootBone = null!;
-        public int localBounds;
+        public Bounds localBounds;
         public bool updateWhenOffscreen;
         private readonly Dictionary<int, float> weights = new();
         public void SetBlendShapeWeight(int i, float value) => weights[i] = value;
@@ -120,7 +130,11 @@ namespace UnityEngine
     {
         public Transform? Head { get; set; }
         public bool isHuman => Head != null;
-        public Transform? GetBoneTransform(HumanBodyBones bone) => Head;
+        public readonly Dictionary<HumanBodyBones, Transform> Joints = new();
+        public bool Uninitialized;
+        public Transform? GetBoneTransform(HumanBodyBones bone) =>
+            Uninitialized ? throw new InvalidOperationException("Uninitialized animator") :
+                bone == HumanBodyBones.Head ? Head : Joints.GetValueOrDefault(bone);
         public Object avatar = null!, runtimeAnimatorController = null!;
         public bool applyRootMotion, isActiveAndEnabled = true, carrying;
         public float speed;

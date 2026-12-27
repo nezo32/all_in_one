@@ -12,7 +12,7 @@ using AllInOne.Mod.Staff;
 using Photon.Pun;
 using Native = unity::UnityEngine.Object;
 
-internal sealed class ControllerTests : IDisposable
+internal sealed partial class ControllerTests : IDisposable
 {
     private readonly EmployeeRoster roster = new();
     private readonly Guid session = Guid.NewGuid();
@@ -327,6 +327,7 @@ internal sealed class ControllerTests : IDisposable
         StorageStreet.Instance.Street.Add(new(new(2, 1, 2)));
         InventoryManager.Instance.Boxes.AddRange([new(1, 1, 3), new(2, 1, 2), new(3, 1, 1)]);
         test.Tick(0, "Запаса достаточно");
+        racked[1].ProductCount = 0;
         racked.RemoveAt(1);
         test.Tick(4000, "Проверяет запасы");
         racked.Add(new(5, 1, 1));
@@ -360,6 +361,7 @@ internal sealed class ControllerTests : IDisposable
         StorageStreet.Instance.Street.Clear();
         test.Tick(12900, "Запаса достаточно");
         Check(rack.Count == 6 && Money.Charges == 1);
+        rack[0].ProductCount = 0;
         rack.RemoveAt(0);
         test.Tick(16900, "Проверяет запасы");
         test.Tick(17800, "Заказ оплачен и доставлен");
@@ -581,6 +583,7 @@ internal sealed class ControllerTests : IDisposable
         Check(Orders.Count == 1 && Money.Charges == 1 && Money.Money == 98.5f);
         clerk.CarryingBox = false;
         InventoryManager.Instance.Boxes.Clear();
+        box.Data.ProductCount = 0;
         Slots[0].Data.RackedBoxDatas.Clear();
         test.Tick(24900, "Проверяет запасы");
         test.Tick(25800, "Заказ оплачен и доставлен");
@@ -779,6 +782,7 @@ internal sealed class ControllerTests : IDisposable
         InventoryManager.Instance.Boxes.Add(box);
         test.Tick(600, "Ждёт свободный компьютер");
         InventoryManager.Instance.Boxes.Clear();
+        box.ProductCount = 0;
         Slots[0].Data.RackedBoxDatas.Clear();
         test.controller.Supply.Flush();
         Check(test.roster.SupplyReview == 0);

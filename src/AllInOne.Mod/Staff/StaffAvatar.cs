@@ -18,6 +18,8 @@ internal sealed class StaffAvatar : IDisposable
     private readonly GameObject root;
     private readonly Animator animator;
     private readonly List<SkinnedMeshRenderer> body = new();
+    private readonly List<(Mesh Mesh, Transform[] Joints)> bindings = new();
+    private float nextRigCheck;
     private readonly StaffNavigation? navigation;
     private readonly EmployeeRole role;
     private readonly Action<string> log;
@@ -35,10 +37,24 @@ internal sealed class StaffAvatar : IDisposable
                 navigation is { Ready: false }) return false;
             // Renderer.isVisible also depends on the camera. A worker behind
             // the player or a wall is still present and must retain the job.
-            foreach (var skin in body)
-                if (!skin || !skin.sharedMesh || !skin.enabled || skin.forceRenderingOff ||
+            float now = Time.time;
+            for (int i = 0; i < body.Count; ++i)
+            {
+                var skin = body[i];
+                var (mesh, joints) = bindings[i];
+                if (!skin || !mesh || skin.sharedMesh != mesh || !skin.enabled || skin.forceRenderingOff ||
                     !skin.gameObject.activeInHierarchy || skin.shadowCastingMode == ShadowCastingMode.ShadowsOnly)
                     return false;
+                // Fetching Unity's bone array allocates. Alive also runs inside
+                // route and action queries, so audit bindings at most twice/s.
+                if (now < nextRigCheck) continue;
+                var current = skin.bones;
+                if (current.Length != joints.Length) return false;
+                for (int j = 0; j < joints.Length; ++j)
+                    if (!joints[j] || current[j] != joints[j] || !joints[j].gameObject.activeInHierarchy)
+                        return false;
+            }
+            if (now >= nextRigCheck) nextRigCheck = now + .5f;
             return body.Count != 0;
         }
     }
@@ -51,8 +67,16 @@ internal sealed class StaffAvatar : IDisposable
 
     public readonly record struct Placement(Vector3 Position, Vector3 Home, Quaternion Rotation,
         bool Idle, bool Carrying, uint Gesture);
-    public Placement? Current => root && navigation is { Ready: true }
-        ? new(Position, Home, root.transform.rotation, navigation.Idle, carrying, gesture) : null;
+    public Placement? Current
+    {
+        get
+        {
+            if (!root || navigation is not { Ready: true }) return null;
+            var point = Position;
+            return float.IsFinite(point.x) && float.IsFinite(point.y) && float.IsFinite(point.z)
+                ? new(point, Home, root.transform.rotation, navigation.Idle, carrying, gesture) : null;
+        }
+    }
 
     public StaffAvatar(EmployeeRole role, Clerk prefab, Vector3 start, bool authoritative, Action<string> log,
         Placement? previous = null)
@@ -135,46 +159,51 @@ internal sealed class StaffAvatar : IDisposable
             while (node != root.transform && node.gameObject.activeSelf) node = node.parent;
             return node == root.transform;
         }
-        SkinnedMeshRenderer? fallback = null;
+        bool Prop(Transform node) =>
+            (source.m_InfoDisplay && node.IsChildOf(source.m_InfoDisplay.transform)) ||
+            (source.m_BoostIndicator && node.IsChildOf(source.m_BoostIndicator.transform)) ||
+            (source.m_BoxHolder && node.IsChildOf(source.m_BoxHolder));
+        var skins = new List<SkinnedMeshRenderer>();
         foreach (var skin in source.gameObject.GetComponentsInChildren<SkinnedMeshRenderer>(true))
         {
-            if (!skin.sharedMesh || skin.sharedMesh.vertexCount == 0 || skin.sharedMaterials.Length == 0) continue;
+            if (!skin.sharedMesh || skin.sharedMesh.vertexCount == 0 || skin.sharedMaterials.Length == 0 ||
+                Prop(skin.transform)) continue;
+            skins.Add(skin);
+        }
+        foreach (var skin in StaffRig.Select(rig, skins, node => Active(bones[node.Pointer]), StaffNavigation.Height(source)))
+        {
             var view = bones[skin.transform.Pointer].gameObject.AddComponent<SkinnedMeshRenderer>();
             view.sharedMesh = skin.sharedMesh;
             CopySurface(skin, view);
             var original = skin.bones;
             var mapped = new Il2CppReferenceArray<Transform>(original.Length);
+            var joints = new Transform[original.Length];
             for (int i = 0; i < original.Length; i++)
-                if (original[i]) mapped[i] = bones[original[i].Pointer];
+            {
+                var joint = bones[original[i].Pointer];
+                mapped[i] = joint;
+                joints[i] = joint;
+            }
             view.bones = mapped;
             if (skin.rootBone) view.rootBone = bones[skin.rootBone.Pointer];
             view.localBounds = skin.localBounds;
             view.updateWhenOffscreen = true;
             for (int i = 0; i < skin.sharedMesh.blendShapeCount; i++)
                 view.SetBlendShapeWeight(i, skin.GetBlendShapeWeight(i));
-            if (Active(view.transform) && view.enabled && !view.forceRenderingOff &&
-                view.shadowCastingMode != ShadowCastingMode.ShadowsOnly) body.Add(view);
-            if (!fallback || view.sharedMesh.vertexCount > fallback!.sharedMesh.vertexCount) fallback = view;
-        }
-        if (body.Count == 0)
-        {
-            if (!fallback) throw new InvalidOperationException("No employee mesh.");
-            EnableBranch(fallback!.transform);
-            fallback.enabled = true;
-            fallback.forceRenderingOff = false;
-            if (fallback.shadowCastingMode == ShadowCastingMode.ShadowsOnly)
-                fallback.shadowCastingMode = ShadowCastingMode.On;
-            body.Add(fallback);
+            EnableBranch(view.transform);
+            view.enabled = true;
+            view.forceRenderingOff = false;
+            if (view.shadowCastingMode == ShadowCastingMode.ShadowsOnly)
+                view.shadowCastingMode = ShadowCastingMode.On;
+            body.Add(view);
+            bindings.Add((skin.sharedMesh, joints));
         }
         // Keep rigid accessories attached to the rig, without copying a
         // floating name, boost icon or a prop under the box holder.
         foreach (var original in source.gameObject.GetComponentsInChildren<MeshRenderer>(true))
         {
             var node = original.transform;
-            if (!original.enabled || original.forceRenderingOff || !node.IsChildOf(rig.transform) ||
-                (source.m_InfoDisplay && node.IsChildOf(source.m_InfoDisplay.transform)) ||
-                (source.m_BoostIndicator && node.IsChildOf(source.m_BoostIndicator.transform)) ||
-                (source.m_BoxHolder && node.IsChildOf(source.m_BoxHolder))) continue;
+            if (!original.enabled || original.forceRenderingOff || !node.IsChildOf(rig.transform) || Prop(node)) continue;
             var filter = original.gameObject.GetComponent<MeshFilter>();
             if (!filter || !filter.sharedMesh || original.sharedMaterials.Length == 0) continue;
             var target = bones[node.Pointer];

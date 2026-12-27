@@ -52,7 +52,7 @@ internal static class HiringTests
                 ? "Пауза · бюджет $0" : "Ждёт заказ"),
                 "Budget pause takes precedence over a previous status");
             var status = new StaffStatus { Failed = true };
-            Check(Read().Activity(status.Description(null)) == "Не удалось показать сотрудника",
+            Check(Read().Activity(status.Description(null)) == "Восстанавливаем модель сотрудника…",
                 "Local avatar failure takes precedence even at zero budget");
             status.Failed = false;
             var snapshot = host.Current!.Value;

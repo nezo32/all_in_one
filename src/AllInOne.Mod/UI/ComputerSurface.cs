@@ -14,7 +14,7 @@ namespace AllInOne.Mod.UI;
 internal sealed class ComputerSurface : IDisposable
 {
     private RectTransform? fallback;
-    private RectTransform? hint;
+    private RectTransform? hint, hiringNotice;
     private long hideAt, nextSearch, retryNativeAt;
     private AppWindow? window;
     private WindowTab? tab;
@@ -51,8 +51,18 @@ internal sealed class ComputerSurface : IDisposable
     public void ShowHint()
     {
         hideAt = Environment.TickCount64 + 4000;
-        if (hint) return;
-        hint = Overlay(false);
+        if (!hint) hint = Hint(ComputerAccess.Hint);
+    }
+
+    public void HiringNotice(bool show)
+    {
+        if (!show) Remove(ref hiringNotice);
+        else if (!hiringNotice) hiringNotice = Hint(PanelView.NoHiringSpace);
+    }
+
+    private static RectTransform Hint(string message)
+    {
+        var hint = Overlay(false);
         var scaler = hint.gameObject.AddComponent<CanvasScaler>();
         scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
         scaler.referenceResolution = new Vector2(1280, 720);
@@ -80,7 +90,8 @@ internal sealed class ComputerSurface : IDisposable
                     text.font = asset;
                     break;
                 }
-        text.text = ComputerAccess.Hint;
+        text.text = message;
+        return hint;
     }
 
     private static void Remove(ref RectTransform? rect)
@@ -190,6 +201,7 @@ internal sealed class ComputerSurface : IDisposable
     {
         Remove(ref fallback);
         Remove(ref hint);
+        Remove(ref hiringNotice);
         window = null;
         tab = null;
         hiring = null;

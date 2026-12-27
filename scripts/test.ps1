@@ -55,7 +55,7 @@ function Invoke-ManagedTest([string] $Project, [switch] $MissingGame) {
     }
 }
 
-foreach ($project in 'Buying', 'Delivery', 'Employees', 'LimitBindings', 'Logistics', 'Network',
+foreach ($project in 'Buying', 'Delivery', 'Employees', 'Hiring', 'LimitBindings', 'Logistics', 'Network',
                      'Persistence', 'Picking', 'Racks', 'Runtime', 'SaveBinding', 'Session', 'Staff', 'UI') {
     Invoke-ManagedTest $project
 }

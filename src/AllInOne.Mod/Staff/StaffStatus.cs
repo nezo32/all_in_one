@@ -6,7 +6,7 @@ namespace AllInOne.Mod.Staff;
 // Neither changes the roster. A lost pose is superseded by the next full pose.
 internal sealed class StaffStatus
 {
-    public const string Missing = "Не удалось показать сотрудника";
+    public const string Missing = "Восстанавливаем модель сотрудника…";
     public const int Limit = 35;
     public StaffPose? Latest { get; private set; }
     public bool Failed { get; set; }

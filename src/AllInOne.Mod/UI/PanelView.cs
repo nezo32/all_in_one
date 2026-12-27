@@ -70,10 +70,17 @@ internal sealed partial class PanelView : IDisposable
         var owner = tabs.Cards!;
         Width = HiringLayout.CardWidth;
         Height = HiringLayout.CardHeight;
-        float scale = HiringLayout.CardScale(owner.rect.width);
-        root = Node(owner, "AllInOne employee", (owner.rect.width - Width * scale) / 2, 10 * scale, Width, Height);
-        root.localScale = new Vector3(scale, scale, 1);
+        root = Node(owner, "AllInOne employee", 0, 0, Width, Height);
         parent = root;
+        ResizeEmployeeCard();
+    }
+
+    public void ResizeEmployeeCard()
+    {
+        float width = scroll!.content.rect.width;
+        float scale = HiringLayout.CardScale(width);
+        root.anchoredPosition = new Vector2((width - Width * scale) / 2, -10 * scale);
+        root.localScale = new Vector3(scale, scale, 1);
     }
 
     internal static RectTransform Node(RectTransform owner, string name, float x, float y, float w, float h)
@@ -210,19 +217,87 @@ internal sealed partial class PanelView : IDisposable
     {
         if (disposed || !Alive || !controls[index].Control.IsInteractable() ||
             controls[index].Click is not { } click || !tryActivate()) return;
+        // Unity's Submit and the keyboard poll can run in either order. Consume this
+        // frame before revealing a scrolled-away action, so neither can confirm it.
+        if (HiringEmbedded && !Visible(controls[index].Control))
+        {
+            if (Selection.Index == index)
+            {
+                UpdateFocus();
+                RevealSelection();
+            }
+            return;
+        }
         // Navigation.None does not select buttons on pointer down.
         if (HiringEmbedded) Focus(controls[index].Control);
         click();
     }
 
+    private bool Visible(Selectable control) => Visible(control, out _);
+
+    // Measure the control and every active clip in viewport units. The card
+    // list is a direct child, so the same distances drive keyboard scrolling.
+    private bool Visible(Selectable control, out float shift)
+    {
+        shift = 0;
+        if (!scroll || !scroll!.content || !root.IsChildOf(scroll.content)) return false;
+        var viewport = scroll.viewport ? scroll.viewport : scroll.GetComponent<RectTransform>();
+        var rt = control.GetComponent<RectTransform>();
+        var rect = rt.rect;
+        var topLeft = viewport.InverseTransformPoint(rt.TransformPoint(new Vector3(rect.xMin, rect.yMax, 0)));
+        var bottomRight = viewport.InverseTransformPoint(rt.TransformPoint(new Vector3(rect.xMax, rect.yMin, 0)));
+        var window = viewport.rect;
+        float left = window.xMin, right = window.xMax, top = window.yMax, bottom = window.yMin;
+        void Intersect(RectTransform mask, Vector4 padding = default)
+        {
+            var bounds = mask.rect;
+            var a = viewport.InverseTransformPoint(mask.TransformPoint(
+                new Vector3(bounds.xMin + padding.x, bounds.yMax - padding.w, 0)));
+            var b = viewport.InverseTransformPoint(mask.TransformPoint(
+                new Vector3(bounds.xMax - padding.z, bounds.yMin + padding.y, 0)));
+            left = Math.Max(left, a.x);
+            right = Math.Min(right, b.x);
+            top = Math.Min(top, a.y);
+            bottom = Math.Max(bottom, b.y);
+        }
+        foreach (var mask in rt.GetComponentsInParent<RectMask2D>())
+            if (mask.isActiveAndEnabled) Intersect(mask.GetComponent<RectTransform>(), mask.padding);
+        foreach (var mask in rt.GetComponentsInParent<Mask>())
+            if (mask.isActiveAndEnabled) Intersect(mask.GetComponent<RectTransform>());
+        float min = bottom - bottomRight.y, max = top - topLeft.y;
+        if (max >= min)
+        {
+            float margin = Math.Min(12, (max - min) / 2);
+            shift = Math.Clamp(0, Math.Min(min + margin, max - margin), max - margin);
+        }
+        return topLeft.x >= left - .01f && bottomRight.x <= right + .01f && min <= .01f && max >= -.01f;
+    }
+
     public void RestoreFocus(int? index, bool keepScroll = false)
     {
         if (index is not int i || i < 0 || i >= controls.Count) return;
-        var list = keepScroll && HiringEmbedded ? scroll!.content : null;
-        var offset = list ? list!.anchoredPosition : Vector2.zero;
-        if (controls[i].Control.IsInteractable()) Focus(controls[i].Control);
-        else Tab(new PanelFocus(i), false);
-        if (list) list!.anchoredPosition = offset;
+        if (!controls[i].Control.IsInteractable())
+        {
+            if (new PanelFocus(i).Next(controls.Count, false, n => controls[n].Control.IsInteractable()) is not int next)
+                return;
+            i = next;
+        }
+        if (keepScroll && HiringEmbedded)
+        {
+            // Initial selection and passive redraws must not scroll the card or
+            // leave an invisible action selected. Tab can always enter the list.
+            if (!Visible(controls[i].Control))
+            {
+                if (EventSystem.current) EventSystem.current.SetSelectedGameObject(null);
+                return;
+            }
+            var list = scroll!.content;
+            var offset = list.anchoredPosition;
+            Focus(controls[i].Control);
+            list.anchoredPosition = offset;
+            return;
+        }
+        Focus(controls[i].Control);
     }
 
     public void Focus(Selectable? target)
@@ -273,12 +348,13 @@ internal sealed partial class PanelView : IDisposable
         var item = controls[selected];
         if (HiringEmbedded)
         {
-            var rt = item.Control.GetComponent<RectTransform>();
             var list = scroll!.content;
+            if (!list || !root.IsChildOf(list)) return;
             var offset = list.anchoredPosition;
-            float y = -list.InverseTransformPoint(rt.TransformPoint(new Vector3(0, rt.rect.yMax, 0))).y;
-            float visible = scroll.viewport ? scroll.viewport.rect.height : scroll.GetComponent<RectTransform>().rect.height;
-            offset.y = PanelLayout.Scroll(offset.y, visible, list.rect.height, y, rt.rect.height * root.localScale.y, null);
+            Visible(item.Control, out float shift);
+            var viewport = scroll.viewport ? scroll.viewport : scroll.GetComponent<RectTransform>();
+            offset.y = Math.Clamp(offset.y + shift, 0, Math.Max(0, list.rect.height - viewport.rect.height));
+            scroll.StopMovement();
             list.anchoredPosition = offset;
             return;
         }
@@ -297,7 +373,10 @@ internal sealed partial class PanelView : IDisposable
     public void Tab(PanelFocus focus, bool reverse)
     {
         if (focus.Next(controls.Count, reverse, i => controls[i].Control.IsInteractable()) is int target)
+        {
+            if (target == selected) RevealSelection();
             Focus(controls[target].Control);
+        }
     }
 
     public void Activate()

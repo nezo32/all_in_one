@@ -78,6 +78,7 @@ public sealed class SessionHost
             state.DailyBudget = dailyBudget;
             state.MinimumBalance = minimumBalance;
             state.Roster = roster.Snapshot();
+            state.HireRevision = roster.HireRevision;
             var ledger = roster.Ledger;
             state.SupplyRevision = ledger.SupplyRevision;
             state.SupplyPending = ledger.SupplyPending;

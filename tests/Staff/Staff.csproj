@@ -16,6 +16,7 @@
     <Compile Include="../../src/AllInOne.Mod/Staff/StaffNavigation.cs" />
     <Compile Include="../../src/AllInOne.Mod/Staff/StaffStation.cs" />
     <Compile Include="../../src/AllInOne.Mod/Staff/StaffAvatar.cs" />
+    <Compile Include="../../src/AllInOne.Mod/Staff/StaffRig.cs" />
     <Compile Include="../../src/AllInOne.Mod/Staff/StaffController.cs" />
     <Compile Include="../../src/AllInOne.Mod/Network/Session*.cs;../../src/AllInOne.Mod/Network/PhotonAuthority.cs" />
     <Compile Include="../../src/AllInOne.Mod/UI/ShopEditor.cs;../../src/AllInOne.Mod/UI/HiringRow.cs" />

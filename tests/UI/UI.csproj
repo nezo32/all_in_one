@@ -10,7 +10,7 @@
     <Compile Include="../../src/AllInOne.Mod/Network/Session*.cs;../../src/AllInOne.Mod/UI/ShopEditor.cs" Link="%(Filename)%(Extension)" />
     <Compile Include="../../src/AllInOne.Mod/UI/PanelState.cs;../../src/AllInOne.Mod/UI/CartMessage.cs" Link="%(Filename)%(Extension)" />
     <Compile Include="../../src/AllInOne.Mod/UI/ComputerAccess.cs;../../src/AllInOne.Mod/UI/HiringRow.cs" Link="%(Filename)%(Extension)" />
-    <Compile Include="../../src/AllInOne.Mod/UI/HiringTabs.cs" Link="HiringTabs.cs" />
+    <Compile Include="../../src/AllInOne.Mod/UI/HiringTabs*.cs" Link="%(Filename)%(Extension)" />
     <Compile Remove="Unity/**/*.cs" />
     <ProjectReference Include="Unity/UIUnity.csproj" Aliases="global,unity" />
     <Compile Include="../../src/AllInOne.Mod/Staff/StaffStatus.cs;../../src/AllInOne.Mod/Staff/StaffPose.cs" Link="%(Filename)%(Extension)" />

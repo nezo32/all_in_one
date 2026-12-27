@@ -43,7 +43,20 @@ internal sealed partial class PanelView
             ActionButton(title, area.x, area.y, area.width, area.height, click);
     }
 
-    private Rect? Vacant(float width, float height)
+    public const string NoHiringSpace =
+        "Для вкладок „Закупщик“ и „Сборщик“ мало места. Увеличьте размер окна игры.";
+
+    public bool ShowHiringNotice()
+    {
+        var spot = Vacant(700, 50, header: true) ?? Vacant(430, 60, header: true);
+        if (spot is not { } area) return false;
+        Box(area.x, area.y, area.width, area.height, Navy).raycastTarget = false;
+        Label(NoHiringSpace, area.x + 5, area.y, area.width - 10, area.height, 19, false, Color.white,
+            TMPro.TextAlignmentOptions.Center);
+        return true;
+    }
+
+    private Rect? Vacant(float width, float height, bool header = false)
     {
         // Work in the root's own coordinates. Leave native controls and scrolling
         // areas usable even if the application puts a button in our usual corner.
@@ -65,6 +78,19 @@ internal sealed partial class PanelView
         }
         foreach (var item in root.parent.GetComponentsInChildren<Selectable>()) Reserve(item);
         foreach (var item in root.parent.GetComponentsInChildren<ScrollRect>()) Reserve(item);
+        if (header)
+        {
+            foreach (var item in root.parent.GetComponentsInChildren<TMPro.TMP_Text>()) Reserve(item);
+            for (float y = 0; y + height <= Height / 4; y += 12)
+            for (float x = (Width - width) / 2; x >= 0; x -= 30)
+            {
+                var area = new Rect(x, y, width, height);
+                if (!occupied.Exists(other => other.Overlaps(area))) return area;
+                area = new Rect(Width - width - x, y, width, height);
+                if (!occupied.Exists(other => other.Overlaps(area))) return area;
+            }
+            return null;
+        }
         for (float y = Height - height - 10; y >= 0; y -= 22)
         for (float x = Width - width - 12; x >= 0; x -= 36)
         {

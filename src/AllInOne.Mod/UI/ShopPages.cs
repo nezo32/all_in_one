@@ -41,6 +41,7 @@ internal sealed partial class ShopPanel
         inlineConfirmation = inlineSupply = false;
         if (focusRow == SupplyRow && bridge.Current is not { SupplyReview: > 0 }) focusRow = 0;
         float w = ui.Width, h = ui.Height;
+        surface.HiringNotice(!open && hiringActive && hiringTooSmall && !ui.ShowHiringNotice());
         if (!open)
         {
             if (ui.HiringEmbedded && professions?.Role is { } role)
@@ -93,13 +94,18 @@ internal sealed partial class ShopPanel
         dirty = true;
     }
 
+    private static bool HeldSubmit()
+    {
+        var keys = Keyboard.current;
+        return keys != null && ((keys.enterKey.isPressed && !keys.enterKey.wasPressedThisFrame) ||
+            (keys.numpadEnterKey.isPressed && !keys.numpadEnterKey.wasPressedThisFrame) ||
+            (keys.spaceKey.isPressed && !keys.spaceKey.wasPressedThisFrame));
+    }
+
     private void ConfirmSupply()
     {
         // A repeated native Submit from a held key cannot provide new consent.
-        var keys = Keyboard.current;
-        if (keys != null && ((keys.enterKey.isPressed && !keys.enterKey.wasPressedThisFrame) ||
-            (keys.numpadEnterKey.isPressed && !keys.numpadEnterKey.wasPressedThisFrame) ||
-            (keys.spaceKey.isPressed && !keys.spaceKey.wasPressedThisFrame))) return;
+        if (HeldSubmit()) return;
         editor.ConfirmSupply();
         dirty = true;
     }

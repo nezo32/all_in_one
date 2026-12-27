@@ -94,7 +94,12 @@ internal sealed class MoneyManager : Singleton<MoneyManager>
 internal sealed class NetworkLimiter : Singleton<NetworkLimiter>
 {
     public bool Allow { get; set; } = true;
-    public bool IsEnoughSpaceToAddBox_ProductBoxBox(int incoming) => incoming > 0 && Allow;
+    public Action? DuringCheck { get; set; }
+    public bool IsEnoughSpaceToAddBox_ProductBoxBox(int incoming)
+    {
+        DuringCheck?.Invoke();
+        return incoming > 0 && Allow;
+    }
 }
 
 internal sealed class ProductLicenseManager : Singleton<ProductLicenseManager>
@@ -118,10 +123,14 @@ internal sealed class BoxData(int uid, int product, int count)
     public int Size { get; set; } = 1;
     public bool IsOpen { get; set; }
     public int UID => uid;
-    public int ProductID => product;
+    public int ProductID { get; set; } = product;
     public int ProductCount { get; set; } = count;
 }
-internal sealed class Box(BoxData data) : Native { public BoxData Data => data; }
+internal sealed class Box(BoxData data) : Native
+{
+    public BoxData Data => data;
+    public int ProductCount => Data.ProductCount;
+}
 internal sealed class Clerk : Native
 {
     public bool CarryingBox { get; set; }
@@ -139,6 +148,7 @@ internal sealed class RackSlotData(int id)
 internal sealed class RackSlot(int id, int capacity, int? point = null) : Native
 {
     public RackSlotData Data { get; } = new(id);
+    public List<Box> Boxes { get; } = new();
     public bool HasLabel { get; set; } = true;
     public int Capacity => capacity;
     public bool UnreadableAnchor { get; set; }
