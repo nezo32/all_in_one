@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory)] [string] $GamePath,
     [Parameter(ParameterSetName = 'Install')] [string] $BackupRoot = "$env:LOCALAPPDATA\AllInOne\Backups",
     [Parameter(ParameterSetName = 'Install')] [string] $LoaderZip,
+    [Parameter(ParameterSetName = 'Install')] [switch] $WaitForReceipt,
     [Parameter(ParameterSetName = 'Verify', Mandatory)] [string] $Verify,
     [Parameter(ParameterSetName = 'Rollback', Mandatory)] [string] $Rollback,
     [Parameter(ParameterSetName = 'Verify', Mandatory)]
@@ -256,8 +257,15 @@ $manifest = Join-Path $backup 'manifest.json'
 $payload = Join-Path $backup 'payload'
 if ($mode -eq 'Install') {
     $ManifestHash = New-Snapshot
-    Write-Host "Backup: $backup"
-    Write-Host "Manifest SHA-256: $ManifestHash"
+    if ($WaitForReceipt) {
+        # The EXE persists the original digest before allowing any change to the game.
+        [Console]::WriteLine("install|$([IO.Path]::GetFileName($backup))|$ManifestHash")
+        if ([Console]::OpenStandardInput().ReadByte() -ne 1) { throw 'Setup receipt not confirmed.' }
+    }
+    else {
+        Write-Host "Backup: $backup"
+        Write-Host "Manifest SHA-256: $ManifestHash"
+    }
 }
 Assert-Hash $manifest $ManifestHash
 $plan = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json -AsHashtable

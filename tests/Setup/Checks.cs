@@ -89,7 +89,7 @@ internal static class Checks
             File.Copy(Path.Combine(Root, "fixture", Plugins, Path.GetFileName(Mod)), Mod, true);
         }
         else Run("update", null);
-        Check(State() == "installed" && CanRollback(), "RC2 and persisted receipt");
+        Check(State() == "installed" && CanRollback(), label + " updated to RC3 with persisted receipt");
         Run("rollback", null);
         Check(State() == "update" && !CanRollback() && before == Hash(Mod) + Hash(core), label + " restored byte-for-byte");
     }
@@ -137,17 +137,23 @@ internal static class Checks
             Check(!CanRollback() && !File.Exists(foreign), "wrong metadata refused before mutation");
             File.WriteAllText(metadata, "fixture");
             Run("install", null);
-            Check(State() == "installed" && CanRollback(), "RC2 installed");
+            Check(State() == "installed" && CanRollback(), "RC3 installed");
             Run("install", "Состояние игры изменилось");
             Run("rollback", null);
             Check(State() == "install" && !CanRollback(), "clean after rollback");
             ZipFile.ExtractToDirectory(Path.Combine(unpack, "loader.zip"), Game);
             ZipFile.ExtractToDirectory(args[2], Path.Combine(Root, "rc1"));
+            ZipFile.ExtractToDirectory(args[3], Path.Combine(Root, "rc2"));
             string other = Path.Combine(Game, @"BepInEx\plugins\other.dll");
             File.WriteAllText(other, "foreign plugin");
             string rc1 = Path.Combine(Root, "rc1", Plugins);
+            string rc2 = Path.Combine(Root, "rc2", Plugins);
             TestUpdate(rc1, "RC1", false);
-            if (args.Length > 3) TestUpdate(args[3], "0.1.0", false);
+            File.Copy(Path.Combine(rc2, Path.GetFileName(Mod)), Mod, true);
+            Check(State() == "conflict", "mixed RC1 and RC2 refused");
+            Run("update", "Состояние игры изменилось");
+            TestUpdate(rc2, "RC2", false);
+            if (args.Length > 4) TestUpdate(args[4], "0.1.0", false);
             TestUpdate(rc1, "RC1", true);
             Check(File.ReadAllText(Path.Combine(Game, "slot.sav")) == "fixture" &&
                 File.ReadAllText(other) == "foreign plugin", "foreign plugin and save preserved");

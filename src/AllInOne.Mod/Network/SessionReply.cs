@@ -67,7 +67,7 @@ internal static class SessionReply
         var code = (CommandResult)bytes[Header + IdSize];
         if (bytes[4] == Receipt)
         {
-            if (code > CommandResult.Busy) return false;
+            if (code > CommandResult.PaymentBlocked) return false;
             result = code;
         }
         else if (code != 0) return false;

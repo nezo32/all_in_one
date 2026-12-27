@@ -60,6 +60,7 @@ namespace AllInOne.Mod.Staff
 {
     internal class StaffController : IDisposable
     {
+        private static readonly StaffStatus[] statuses = { new(), new() };
         private readonly Func<bool> canAct;
         private SessionHost? owner;
         public StaffController(Action<string> log, Func<bool> canAct) => this.canAct = canAct;
@@ -75,12 +76,26 @@ namespace AllInOne.Mod.Staff
             if (!canAct() || owner == null) throw new InvalidOperationException();
             owner.Capture(state);
         }
-        public void Apply(SessionSnapshot state) { }
+        public void Apply(SessionSnapshot state)
+        {
+            if (!state.Roster.BuyerHired) statuses[(int)EmployeeRole.Buyer].Set(null);
+            if (!state.Roster.PickerHired) statuses[(int)EmployeeRole.Picker].Set(null);
+        }
+        public void SetActivity(EmployeeRole role, string status)
+        {
+            if (Roster?.IsHired(role) == true) statuses[(int)role].Set(status);
+        }
+        public static string? Activity(EmployeeRole role) => statuses[(int)role].Description(null);
         public void Update(SessionHost? host, Action publish) => Trace.Record("staff");
         public bool MoveTo(EmployeeRole role, int destination) => true;
         public void Work(EmployeeRole role, bool carrying) { }
         public void Stop(EmployeeRole role) { }
-        public void Reset() { Trace.Record("reset"); owner = null; }
+        public void Reset()
+        {
+            Trace.Record("reset");
+            owner = null;
+            foreach (var status in statuses) status.Set(null);
+        }
         public void Dispose() => Trace.Record("staff disposed");
     }
 }
@@ -113,8 +128,15 @@ namespace AllInOne.Mod.Racks
 
 namespace AllInOne.Mod.UI
 {
-    internal class ShopPanel : IDisposable
+    internal sealed partial class ShopPanel : IDisposable
     {
+        static partial void ReadActivity(EmployeeRole role, ref string? status);
+        public static string? Read(EmployeeRole role)
+        {
+            string? status = null;
+            ReadActivity(role, ref status);
+            return status;
+        }
         public static PhotonBridge Bridge = null!;
         public static Func<string?> Notice = null!;
         public static Func<int?> Review = null!;
@@ -138,13 +160,19 @@ namespace AllInOne.Mod.Buying
 {
     internal class BuyingController : IDisposable
     {
+        private readonly Action<string>? activity;
         public BuyingController(EmployeeRoster roster, Func<EmployeeRole, int, bool> move,
-            Action<EmployeeRole, bool> work, Action<EmployeeRole> stop, Action<string> log, Func<bool> canAct) =>
+            Action<EmployeeRole, bool> work, Action<EmployeeRole> stop, Action<string> log, Func<bool> canAct,
+            Action<string>? activity = null)
+        {
+            this.activity = activity;
             Trace.Record("buyer created");
+        }
         public void Update(SessionSnapshot state)
         {
             Trace.Record($"buyer:{state.DailyBudget}");
             if (Trace.FailPurchase) throw new InvalidOperationException();
+            if (state.Roster.BuyerHired) activity?.Invoke($"Бюджет {state.DailyBudget}");
         }
         public void Dispose() => Trace.Record("buyer disposed");
     }
@@ -154,12 +182,18 @@ namespace AllInOne.Mod.Picking
 {
     internal class PickingController : IDisposable
     {
+        private readonly Action<string>? activity;
         public PickingController(EmployeeRoster roster, Func<EmployeeRole, int, bool> move,
-            Action<EmployeeRole, bool> work, Action<EmployeeRole> stop, Action<string> log, Func<bool> canAct) { }
+            Action<EmployeeRole, bool> work, Action<EmployeeRole> stop, Action<string> log, Func<bool> canAct,
+            Action<string>? activity = null) => this.activity = activity;
         public static void Restore(EmployeeRoster roster, ShopState state) => PickHistory.For(roster.Ledger).Restore(state);
         public static void Capture(EmployeeRoster roster, ShopState state) => PickHistory.For(roster.Ledger).Capture(state);
         public static int? ReviewOrder(EmployeeRoster roster) => PickHistory.For(roster.Ledger).ReviewOrder;
-        public void Update(SessionSnapshot state) => Trace.Record("picker");
+        public void Update(SessionSnapshot state)
+        {
+            Trace.Record("picker");
+            if (state.Roster.PickerHired) activity?.Invoke("Ждёт заказ");
+        }
         public void Dispose() => Trace.Record("picker disposed");
     }
 }

@@ -32,7 +32,8 @@ var host = new SessionHost(roster, (role, hire) => hire
 SessionCommand Command(SessionAction action, EmployeeRole role)
 {
     var state = host.Snapshot();
-    return new SessionCommand(state.SessionId, state.Version, Guid.NewGuid(), action, (long)role);
+    return new SessionCommand(state.SessionId, state.Version, Guid.NewGuid(), action, (long)role,
+        action == SessionAction.Hire ? 10000 : 0, action == SessionAction.Hire ? 5000 : 0);
 }
 
 Check(host.Apply(1, Command(SessionAction.Hire, EmployeeRole.Buyer)) == CommandResult.Rejected);
@@ -125,13 +126,15 @@ Check(current.TryPay(EmployeeRole.Picker, 9, 1500, cents =>
         StaffFunds.Observe(-amount, true, false);
         cash -= amount;
         current.Capture(checkpoint);
+        Check(checkpoint.Uncertain && !current.Snapshot().PaymentBlocked);
     })));
 var interruptedPay = SessionHost.Restore(checkpoint, (_, _) => throw new Exception());
 Check(interruptedPay.Roster.Ledger.Uncertain && !interruptedPay.TryPay(EmployeeRole.Picker, 9, 1500,
     _ => throw new Exception()));
 current.Capture(checkpoint);
 var paid = SessionHost.Restore(checkpoint, (_, _) => throw new Exception());
-Check(!paid.Roster.Ledger.Uncertain && paid.Snapshot().Roster.PickerPaidPeriod == 9);
+Check(!paid.Roster.Ledger.Uncertain && paid.Snapshot().Roster.PickerPaidPeriod == 9 &&
+    !current.Snapshot().PaymentBlocked && current.Snapshot().Version == 1);
 Check(!paid.TryPay(EmployeeRole.Picker, 9, 1500, _ => throw new Exception()) && cash == 85);
 Check(interruptedPay.Roster.Ledger.Uncertain);
 Console.WriteLine("PASS nested payroll save, settled snapshot and no repeat debit");
@@ -154,3 +157,37 @@ foreach (var invalid in new[]
 })
     Check(!StaffPose.TryRead(invalid.Encode(id, 7), id, 7, out _));
 Console.WriteLine("PASS pose round trip, stale session and version, malformed data");
+
+var status = new StaffStatus();
+Check(status.Description(null) == null);
+status.Set("Иду к полке");
+Check(status.Description(null) == "Иду к полке");
+Check(status.Description("Нет пути к цели") == "Нет пути к цели");
+status.Failed = true;
+Check(status.Description("Нет пути к цели") == "Не удалось показать сотрудника");
+status.Failed = false;
+Check(status.Description(null) == "Иду к полке");
+status.Set(new string('Ж', 45));
+Check(status.Action?.Length == 35 && status.Action.EndsWith("…"));
+var narrated = pose with { Activity = status.Action };
+var frame = narrated.Encode(id, 7);
+Check(StaffPose.TryRead(frame, id, 7, out var received) && received == narrated);
+var replica = new StaffStatus();
+Check(replica.Receive(received) && replica.Description(null) == status.Action);
+Check(!replica.Receive(received with { Activity = "Повтор" }));
+Check(!replica.Receive(received with { Sequence = 87, Visible = false }));
+var missing = narrated with { Sequence = 100, Visible = false, Activity = null };
+Check(StaffPose.TryRead(missing.Encode(id, 7), id, 7, out received) && received == missing);
+Check(replica.Receive(received) && replica.Description(null) == StaffStatus.Missing);
+Check(replica.Receive(narrated with { Sequence = 101 }) && replica.Description(null) == status.Action);
+foreach (var unsafeText in new[] { "<b>Имя", "Текст\nстрока", "Текст\0строка", "Текст\uD800" })
+{
+    status.Set(unsafeText);
+    Check(status.Action == null);
+    Check(!StaffPose.TryRead((pose with { Activity = unsafeText }).Encode(id, 7), id, 7, out _));
+}
+frame[^(StaffStatus.Limit * 2 + 1)] = 2;
+Check(!StaffPose.TryRead(frame, id, 7, out _));
+Console.WriteLine("PASS activity, missing model, replica ordering, bounded text and invalid payloads");
+NavigationTests.Run();
+HiringTests.Run();

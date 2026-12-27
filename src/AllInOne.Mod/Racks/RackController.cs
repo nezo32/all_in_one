@@ -27,6 +27,7 @@ internal sealed class RackController : IDisposable
     private LoadBalancingClient? client;
     private Il2CppSystem.Action<EventData>? handler;
     private Room? room;
+    private RackSurvey? survey;
     private int master, lastRevision;
     private long nextScan, nextSync;
     private bool disposed, failed, offline, owner;
@@ -64,6 +65,7 @@ internal sealed class RackController : IDisposable
         client = local ? null : PhotonNetwork.NetworkingClient;
         master = host;
         offline = local;
+        survey = new RackSurvey();
         if (client != null)
         {
             handler = new Action<EventData>(OnEvent);
@@ -110,6 +112,7 @@ internal sealed class RackController : IDisposable
             if (now >= nextScan)
             {
                 nextScan = now + 300;
+                if (survey != null && survey.Record(now, log)) survey = null;
                 Reconcile();
             }
             if (!offline && PhotonAuthority.IsLocalMaster && now >= nextSync && pairs.Revision != 0)
@@ -241,6 +244,7 @@ internal sealed class RackController : IDisposable
         handler = null;
         client = null;
         room = null;
+        survey = null;
         master = 0;
         nextScan = nextSync = 0;
         failed = offline = false;

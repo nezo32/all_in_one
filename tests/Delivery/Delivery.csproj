@@ -6,6 +6,8 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../../src/AllInOne.Mod/Delivery/DeliverySurvey.cs" />
+    <Compile Include="../../src/AllInOne.Mod/Delivery/*.cs" />
+    <Compile Remove="Unity/**/*.cs" />
+    <ProjectReference Include="Unity/DeliveryUnity.csproj" Aliases="unity" />
   </ItemGroup>
 </Project>

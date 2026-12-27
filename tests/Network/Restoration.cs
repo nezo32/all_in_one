@@ -72,6 +72,15 @@ internal static class Restoration
         Check(!peer.HasFreshSnapshot && peer.Current == null && peer.Refreshing && !peer.Submit(hire) &&
             uncertain.Single() == hire.CommandId && completed == 0, "Old hire released the new shop handshake");
         Check(peer.Outbox.All(p => SessionReply.TryRequest(p.Data, out _)), "Replayed hire after shop switch");
+        while (peer.Outbox.Count > 1)
+        {
+            next.AcceptFrom(2, peer.Take(1));
+            next.Frame();
+            peer.AcceptFrom(1, next.Take(2));
+            peer.Frame();
+            Check(!peer.HasFreshSnapshot && peer.Current == null && peer.Refreshing,
+                "Old challenge released a newer shop check");
+        }
         next.AcceptFrom(2, peer.Take(1));
         next.Frame();
         peer.AcceptFrom(1, next.Take(2));

@@ -10,8 +10,9 @@
     <Compile Include="../../src/AllInOne.Core/Employees/EmployeeStock.cs" />
     <Compile Include="../../src/AllInOne.Core/Employees/OnlinePicker.cs" />
     <Compile Include="../../src/AllInOne.Core/Persistence/*.cs" />
-    <Compile Include="../../src/AllInOne.Mod/Picking/PickHistory.cs" />
-    <Compile Include="../../src/AllInOne.Mod/Picking/PickProgress.cs" />
-    <Compile Include="../../src/AllInOne.Mod/Picking/PickSafety.cs" />
+    <Compile Include="../../src/AllInOne.Mod/Picking/*.cs" />
+    <Compile Include="../../src/AllInOne.Mod/Network/PhotonAuthority.cs" />
+    <Compile Remove="Unity/**/*.cs" />
+    <ProjectReference Include="Unity/PickingUnity.csproj" Aliases="unity" />
   </ItemGroup>
 </Project>

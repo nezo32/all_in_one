@@ -113,6 +113,54 @@ try
     Check(Directory.GetFiles(path, "*.tmp").Length == 0, "no leaked staging files");
     Console.WriteLine("PASS atomic replacement and mirror recovery");
 
+    string undo = primary + ".rollback";
+    if (OperatingSystem.IsWindows())
+    {
+        // Windows permits the store to read a locked file but denies replacement.
+        foreach (bool damaged in new[] { false, true })
+        {
+            if (damaged) File.WriteAllText(primary, "broken");
+            using (File.Open(primary, FileMode.Open, FileAccess.Read, FileShare.Read))
+                Check(!store.Save(a, changed), "locked first replacement");
+            Check(!File.Exists(undo) && File.ReadAllBytes(backup).SequenceEqual(original) &&
+                Read(store, a, damaged ? SaveRead.Recovered : SaveRead.Loaded).OrderLimit == 65,
+                "a rejected generation never becomes the only good mirror");
+            File.WriteAllText(primary, "broken");
+            Check(Read(store, a, SaveRead.Recovered).OrderLimit == 65, "old mirror still authoritative");
+            File.WriteAllBytes(primary, original);
+        }
+        using (File.Open(backup, FileMode.Open, FileAccess.Read, FileShare.Read))
+            Check(!store.Save(a, changed), "locked second replacement");
+        Check(!File.Exists(undo) && File.ReadAllBytes(primary).SequenceEqual(original) &&
+            File.ReadAllBytes(backup).SequenceEqual(original), "rollback after failed second replacement");
+        Console.WriteLine("PASS locked primary, only surviving mirror and rollback on locked mirror");
+    }
+
+    Check(store.Save(a, changed), "prepare interrupted generation");
+    byte[] candidate = File.ReadAllBytes(primary);
+    File.WriteAllBytes(undo, original);
+    File.WriteAllBytes(backup, original);
+    Check(Read(new SaveStore(path), a, SaveRead.Recovered).OrderLimit == 65,
+        "interruption between the two replacements");
+    File.WriteAllBytes(backup, candidate);
+    Check(Read(new SaveStore(path), a, SaveRead.Recovered).OrderLimit == 65,
+        "interruption before commit after both replacements");
+    File.WriteAllText(primary, "broken");
+    Check(Read(new SaveStore(path), a, SaveRead.Recovered).OrderLimit == 65,
+        "damage during interrupted commit cannot expose a rejected mirror");
+    File.WriteAllText(undo, "Absent:" + Path.GetFileNameWithoutExtension(primary));
+    Absent(new SaveStore(path), a, SaveRead.Missing);
+    File.WriteAllText(undo, "Absent:" + new string('x', 64));
+    Absent(new SaveStore(path), a, SaveRead.Invalid);
+    File.WriteAllBytes(undo, original);
+    Check(store.Save(a, Example()) && !File.Exists(undo) && Read(store, a).OrderLimit == 65 &&
+        File.ReadAllBytes(backup).SequenceEqual(original), "successful retry removes undo");
+    File.WriteAllBytes(undo, Array.Empty<byte>());
+    Absent(store, a, SaveRead.Invalid);
+    Check(!store.Save(a, changed), "corrupt undo cannot authorize partial commit");
+    File.Delete(undo);
+    Console.WriteLine("PASS interruption after either replacement, damaged undo, retry");
+
     foreach (var invalid in new ShopState[]
     {
         new() { OrderLimit = -1 }, new() { UnloadingLimit = -1 }, new() { DailyBudget = -1 },
@@ -153,6 +201,18 @@ try
     var newer = original.ToArray();
     BinaryPrimitives.WriteInt32LittleEndian(newer.AsSpan(4), 2);
     SHA256.HashData(newer.AsSpan(0, newer.Length - 32), newer.AsSpan(newer.Length - 32));
+    foreach (string target in new[] { backup, undo })
+    {
+        File.WriteAllBytes(target, newer);
+        Absent(store, a, SaveRead.Unsupported);
+        Check(!store.Save(a, changed) && File.ReadAllBytes(target).SequenceEqual(newer) &&
+            File.ReadAllBytes(primary).SequenceEqual(original), "unknown mirror or undo blocks old writer");
+        File.Delete(target);
+    }
+    File.WriteAllBytes(backup, newer[..8]);
+    Absent(store, a, SaveRead.Unsupported);
+    Check(!store.Save(a, changed), "unknown header takes priority over old format limits");
+    File.WriteAllBytes(backup, original);
     Reject(newer, SaveRead.Unsupported);
     File.Delete(backup);
     Reject(Array.Empty<byte>(), SaveRead.Invalid);

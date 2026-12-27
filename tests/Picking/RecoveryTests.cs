@@ -1,0 +1,618 @@
+extern alias unity;
+
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using AllInOne.Core.Employees;
+using AllInOne.Core.Persistence;
+using AllInOne.Core.Session;
+using AllInOne.Mod.Picking;
+using AllInOne.Mod.Staff;
+using Photon.Pun;
+using SupermarketSimulator.Courier;
+using unity::UnityEngine;
+
+internal static class RecoveryTests
+{
+    private static void Check(bool value, string detail)
+    {
+        if (!value) throw new InvalidOperationException(detail);
+    }
+
+    public static void Run()
+    {
+        ForeignBags();
+        Routes();
+        Managers();
+        Reconnect();
+        RecoveryRetry();
+        LocalTools();
+        Handover();
+        CourierRoutes();
+        PhysicalBag();
+        CarryConflicts();
+        InterruptedCarry();
+    }
+
+    private static void ForeignBags()
+    {
+        foreach (bool rack in new[] { false, true })
+        foreach (int requested in new[] { 1, 2 })
+        {
+            using var w = new World(requested);
+            if (rack) { w.Shelf.ProductCount = 0; w.Rack.Boxes[0].ProductCount = 2; }
+            w.Run(2);
+            var bag = w.Bag;
+            var position = bag.transform.position;
+            int shelf = w.Shelf.ProductCount, boxes = w.Rack.TotalProductCount;
+            int published = w.Network.photonView.PublishedOrders.Count;
+            var foreign = w.LabelForPlayer();
+            w.Run(12);
+            Check(w.Bag.OrderData == foreign && OnlineOrderPaperBagContainer.HasAttachedOrder(foreign) &&
+                foreign.IsAttachedToBag && !w.Order.IsAttachedToBag &&
+                bag.Interactable && !bag.NetworkOrderPaperBag.HasHolder && bag.transform.position == position,
+                "Player label, holder or placement changed");
+            Check(w.Bag.ProductCount == 1 && w.Shelf.ProductCount == shelf && w.Rack.TotalProductCount == boxes &&
+                w.Network.photonView.PublishedOrders.Count == published && w.Link.Labels == 0 &&
+                w.Courier.ReceiveCalls == 0 && w.Review == 101, "Touched or published the player's bag");
+            Check(w.Network.m_WorkInfo[101].Count == 0 && w.Network.m_WorkInfo[202].SetEquals(["player"]),
+                "Changed the wrong reservation");
+        }
+
+        using (var w = new World(2))
+        {
+            w.Run(2);
+            var bag = w.Bag;
+            // Native stock changed, then the release callback relabelled the
+            // bag while the exception handler was cleaning up the holder.
+            bag.NetworkOrderPaperBag.OnBroadcast = holder =>
+            {
+                if (holder == "") w.LabelForPlayer();
+            };
+            OnlineOrderService.FailAfterTake = true;
+            try { w.Tick(); }
+            finally { OnlineOrderService.FailAfterTake = false; }
+            w.Run(10);
+            Check(bag.OrderData.ID == 202 && bag.ProductCount == 2 && w.Review == 101 &&
+                w.Network.photonView.PublishedOrders.SequenceEqual([OrderListData.Empty.ID]) &&
+                w.Courier.ReceiveCalls == 0, "Cleanup published a replaced label");
+        }
+        using (var w = new World())
+        {
+            w.Run(3);
+            var replacement = new OrderListData(101, new OrderData(7, 1)) { IsAttachedToBag = true };
+            w.Bag.OrderData = replacement;
+            w.Run(8);
+            Check(w.Bag.OrderData == replacement && w.Review == 101 && w.Courier.ReceiveCalls == 0 &&
+                w.Network.photonView.PublishedOrders.SequenceEqual([OrderListData.Empty.ID, 101]),
+                "Accepted a replacement order with the same numeric ID");
+        }
+        Console.WriteLine("PASS player label before shelf/rack withdrawal, seal and cleanup, no foreign RPC or claim");
+    }
+
+    private static void Routes()
+    {
+        using (var w = new World(2))
+        {
+            var alternative = new DisplaySlot { ProductCount = 1, InteractionPosition = new Vector3(99) };
+            DisplayManager.Instance.Others.Add(alternative);
+            w.Reachable = id => id != 1;
+            w.Run(2);
+            w.Tick(45000);
+            w.Run(10);
+            Check(w.Targets.SequenceEqual([1, 99, 2, 3]) && w.Shelf.ProductCount == 2 &&
+                alternative.ProductCount == 0 && w.Rack.TotalProductCount == 0 && w.Link.Takes == 1,
+                "Expected a reachable second shelf before the rack");
+            w.Delivered(2);
+        }
+        using (var w = new World())
+        {
+            var alternative = new RackSlot { InteractionPosition = new Vector3(98) };
+            RackManager.Instance.Others.Add(alternative);
+            w.Reachable = id => id is 98 or 3;
+            w.Run(2);
+            w.Tick(45000);
+            w.Tick(45000);
+            w.Run(10);
+            Check(w.Targets.SequenceEqual([1, 2, 98, 3]) && w.Shelf.ProductCount == 2 &&
+                w.Rack.TotalProductCount == 1 && alternative.TotalProductCount == 0 && w.Link.Takes == 0,
+                "Did not skip the unreachable rack");
+            w.Delivered(1);
+        }
+        using (var w = new World())
+        {
+            w.Reachable = _ => false;
+            w.Run(2);
+            w.Tick(45000);
+            w.Tick(45000);
+            w.Tick(29000);
+            Check(w.Network.m_WorkInfo[101].Count == 0 && w.Bags.Count == 0 &&
+                w.Shelf.ProductCount == 2 && w.Rack.TotalProductCount == 1 &&
+                w.Status == "Не удалось дойти до цели", "Remote withdrawal or stuck reservation");
+            w.Reachable = _ => true;
+            w.Tick(1000);
+            w.Run(10);
+            w.Delivered(1);
+        }
+        Console.WriteLine("PASS next reachable shelf then warehouse, alternate rack, all routes blocked and reopened");
+    }
+
+    private static void Managers()
+    {
+        foreach (bool walking in new[] { false, true })
+        {
+            using var w = new World();
+            w.Reachable = _ => false;
+            w.Run(walking ? 2 : 1);
+            var previous = w.Network;
+            NetworkOrderManager.Instance = new();
+            w.Reachable = _ => true;
+            w.Run(10);
+            Check(previous.photonView.PublishedOrders.Count == 0 && w.Network.Registrations == 1 &&
+                w.Shelf.ProductCount == 1, "Failed to reserve on current manager");
+            w.Delivered(1);
+        }
+        using (var w = new World(2))
+        {
+            w.Run(2);
+            NetworkOrderManager.Instance = new();
+            w.Run(12);
+            Check(w.Review == 101 && w.Bag.ProductCount == 1 && w.Shelf.ProductCount == 1 &&
+                w.Network.Registrations == 0 && w.Courier.ReceiveCalls == 0,
+                "Manager replacement replayed a partial withdrawal");
+        }
+        Console.WriteLine("PASS manager replacement before withdrawal, during walk and after partial collection");
+    }
+
+    private static void Reconnect()
+    {
+        foreach (bool keepNetwork in new[] { false, true })
+        foreach (bool partial in new[] { false, true })
+        {
+            using var w = new World(partial ? 2 : 1);
+            w.Run(partial ? 2 : 1);
+            w.Disconnect();
+            if (!keepNetwork) NetworkOrderManager.Instance = new();
+            OrderManager.Instance.m_Initialized = false;
+            w.Allowed = true;
+            w.Tick();
+            Check(w.Shelf.ProductCount == (partial ? 1 : 2), "Withdrawal during registry restore");
+            OrderManager.Instance.m_Initialized = true;
+            w.Run(12);
+            if (partial)
+                Check(w.Review == 101 && w.Bag.ProductCount == 1 && w.Shelf.ProductCount == 1 &&
+                    w.Courier.ReceiveCalls == 0, "Reconnected picker collected twice");
+            else w.Delivered(1);
+        }
+        using (var w = new World())
+        {
+            w.Tick();
+            w.Disconnect();
+            w.Network.m_WorkInfo[101].Add("aio-picker-foreign");
+            w.Allowed = true;
+            w.Run(8);
+            Check(w.Network.m_WorkInfo[101].SetEquals(["aio-picker-foreign"]) && w.Bags.Count == 0 &&
+                w.Network.Registrations == 1, "Cleaned a foreign worker by prefix");
+            w.Network.m_WorkInfo[101].Clear();
+            w.Run(12);
+            w.Delivered(1);
+        }
+        using (var w = new World())
+        {
+            w.Tick();
+            w.Disconnect();
+            PhotonNetwork.CurrentRoom = new(2);
+            w.Allowed = true;
+            w.Run(8);
+            Check(w.Network.m_WorkInfo[101].SetEquals([w.Network.Worker]) && w.Bags.Count == 0,
+                "Previous-room cleanup ran in another room");
+        }
+        Console.WriteLine("PASS same-room reopen, live or cleared registry, partial work, no stale authority or foreign cleanup");
+    }
+
+    private static void RecoveryRetry()
+    {
+        const string failure = "Сбой восстановления. Повторю позже";
+        foreach (bool partial in new[] { false, true })
+        {
+            using var w = new World(partial ? 2 : 1);
+            w.Run(partial ? 2 : 1);
+            w.Disconnect();
+            w.Allowed = true;
+            var manager = OrderManager.Instance;
+            int before = manager.Lookups;
+            manager.GeneratedOrderLists.Insert(0, null!); // Throw in GetOrder during recovery.
+            for (int i = 0; i < 180; ++i) w.Tick(16);
+            Check(manager.Lookups == before + 1, $"Recovery tried {manager.Lookups - before} times in 180 frames");
+            Check(PickRecovery.Pending && w.Status == failure && w.Network.m_WorkInfo[101].SetEquals([w.Network.Worker]),
+                $"Lost pending claim or missing recovery error ({w.Status})");
+            w.Tick(2999 - 179 * 16);
+            Check(manager.Lookups == before + 1, "Early retry");
+            w.Tick(1);
+            Check(manager.Lookups == before + 2 && PickRecovery.Pending && w.Status == failure,
+                "Repeated failure lost the recovery deadline or the claim");
+            manager.GeneratedOrderLists.RemoveAt(0);
+            w.Tick(2999);
+            Check(manager.Lookups == before + 2 && PickRecovery.Pending && w.Network.Registrations == 1,
+                "Second retry ran before its deadline");
+            w.Tick(1);
+            Check(!PickRecovery.Pending && w.Status != failure, "Recovery failed to resume on time");
+            w.Run(12);
+            Check(w.Link.Takes == 1 && w.Shelf.ProductCount == 1 && w.Bag.ProductCount == 1,
+                "Interrupted recovery repeated a withdrawal");
+            if (partial)
+                Check(w.Review == 101 && w.Network.m_WorkInfo[101].Count == 0 && w.Courier.ReceiveCalls == 0,
+                    "Partial order resumed without review");
+            else w.Delivered(1);
+        }
+
+        foreach (bool changeRoom in new[] { false, true })
+        {
+            using var w = new World(5);
+            w.Rack.Boxes[0].ProductCount = 4;
+            w.Tick();
+            w.Disconnect();
+            w.Allowed = true;
+            var orders = OrderManager.Instance.GeneratedOrderLists;
+            orders.Insert(0, null!);
+            w.Tick(16);
+            Check(PickRecovery.Pending && w.Status == failure, "Expected a pending recovery");
+            orders.RemoveAt(0);
+            w.Disconnect();
+            if (changeRoom) PhotonNetwork.CurrentRoom = new(2);
+            w.Allowed = true;
+            w.Tick(16);
+            Check(!PickRecovery.Pending && w.Status != failure, "New session inherited the recovery delay");
+            if (changeRoom)
+                Check(w.Network.Registrations == 1 && w.Network.m_WorkInfo[101].SetEquals([w.Network.Worker]),
+                    "New room released a previous room's claim");
+            else
+            {
+                Check(w.Network.Registrations == 2, "Same-room session did not renew the claim");
+                w.Run(12);
+                w.Delivered(5);
+                Check(w.Shelf.ProductCount == 0 && w.Rack.TotalProductCount == 1 && w.Link.Takes == 2,
+                    "Wrong shelf/rack split after recovery");
+            }
+        }
+
+        using (var w = new World())
+        {
+            w.Tick();
+            w.Disconnect();
+            w.Fire();
+            w.Allowed = true;
+            w.Status = "";
+            var manager = OrderManager.Instance;
+            manager.GeneratedOrderLists.Insert(0, null!);
+            w.Tick();
+            Check(PickRecovery.Pending && w.Status == "", "Reported a recovery error for a dismissed worker");
+            manager.GeneratedOrderLists.RemoveAt(0);
+            w.Rehire();
+            w.Tick(16);
+            Check(PickRecovery.Pending && w.Status == failure, "Hiring skipped the delay or hid the pending failure");
+            manager.m_Initialized = false;
+            w.Tick(2984);
+            Check(PickRecovery.Pending && w.Status == "Жду восстановления заказов", "Stale failure while loading");
+            manager.m_Initialized = true;
+            w.Tick(16);
+            Check(!PickRecovery.Pending && w.Status == "Принимаю заказ", "Registry readiness incorrectly throttled");
+            w.Run(12);
+            w.Delivered(1);
+        }
+        Console.WriteLine("PASS recovery failure, 180 frames, repeated three-second retry, partial order and session reset");
+    }
+
+    private static void LocalTools()
+    {
+        using var w = new World();
+        var player = PlayerManager.Instance.LocalPlayer;
+        var other = new PlayerInstance();
+        var foreign = new NetworkOnlineOrderInteraction { m_PlayerInstance = other };
+        player.OnlineOrderInteraction.m_MaxBagItemCount = 0;
+        OrderManager.Instance.m_Interaction = player.OnlineOrderInteraction;
+        player.Child = new OnlineOrderInteraction { PlayerInstance = other, m_NetworkOrderInteraction = foreign };
+        w.Run(2);
+        Check(w.Network.Registrations == 0 && w.Status == "Неизвестна вместимость пакета",
+            "Foreign player supplied bag capacity");
+        player.Child = new OnlineOrderInteraction[] { player.OnlineOrderInteraction,
+            (OnlineOrderInteraction)player.Child,
+            new() { PlayerInstance = player, m_NetworkOrderInteraction = foreign, m_MaxBagItemCount = 5 } };
+        player.NetworkObjectsContainer.Child = new[] { foreign, w.Link };
+        w.Run(10);
+        Check(foreign.Takes == 0 && foreign.Labels == 0 && w.Link.Takes == 1 && w.Link.Labels == 1,
+            "Wrong player's interaction broadcast");
+        w.Delivered(1);
+        Console.WriteLine("PASS invalid cached capacity, multiple components, only local player and network interaction");
+    }
+
+    private static void Handover()
+    {
+        foreach (var mode in new[] { "refuse", "player", "accepted", "revoke" })
+        {
+            using var w = new World();
+            w.Courier.Receipt = bag =>
+            {
+                if (mode == "refuse") return false;
+                if (mode == "player") { bag.NetworkOrderPaperBag.SetHolder("player"); return false; }
+                w.Courier.m_Parcels.Add(new(bag.OrderData, bag.NetworkOrderPaperBag.photonView.ViewID));
+                if (mode == "accepted") throw new TimeoutException();
+                w.Allowed = false;
+                return true;
+            };
+            w.Run(12);
+            Check(w.Courier.ReceiveCalls == 1 && !w.Courier.IsDispatched && w.Bag.ProductCount == 1 &&
+                w.Bag.Interactable == (mode == "refuse") &&
+                w.Courier.ParcelCount == (mode is "accepted" or "revoke" ? 1 : 0),
+                $"Reclaimed or replayed a disputed handover ({mode})");
+            if (mode == "player") Check(w.Bag.NetworkOrderPaperBag.m_Holder == "player", "Player lost the bag");
+            if (mode != "revoke") Check(w.Review == 101, "Unconfirmed handover not flagged");
+        }
+        Console.WriteLine("PASS clean courier refusal, changed holder, interruption and lost authority after acceptance");
+    }
+
+    private static void CourierRoutes()
+    {
+        foreach (bool navFailed in new[] { false, true })
+        {
+            using var w = new World();
+            var second = new Courier();
+            second.transform.position = new Vector3(4);
+            EmployeeManager.Instance.ActiveCouriers.Add(second);
+            w.Reachable = id => id != 3;
+            w.Run(4);
+            StaffController.Blocked = navFailed;
+            w.Tick(navFailed ? 16 : 45000);
+            StaffController.Blocked = false;
+            w.Run(15);
+            Check(w.Targets.Contains(3) && w.Targets.Last() == 4 && w.Courier.ReceiveCalls == 0 &&
+                second.ReceiveCalls == 1 && second.IsDispatched && second.m_Parcels.Single().Order == w.Order &&
+                w.Bag.transform.position.Id == 4 && w.Network.m_WorkInfo[101].Count == 0 &&
+                w.Link.Takes == 1 && w.Link.Labels == 1, "Unreachable first courier starved second");
+        }
+        using (var w = new World())
+        {
+            w.Reachable = id => id != 3;
+            w.Run(4);
+            w.Tick(45000);
+            w.Tick(29000);
+            Check(w.Status == "Нет пути к курьеру" && w.Network.m_WorkInfo[101].Count == 0 &&
+                !w.Bag.NetworkOrderPaperBag.HasHolder && w.Bag.Interactable &&
+                w.Courier.ReceiveCalls == 0 && w.Bag.transform.position.Id == 1, "Blocked route kept claim or moved bag");
+            w.Reachable = _ => true;
+            w.Tick(1000);
+            w.Run(5);
+            w.Delivered(1);
+            Check(w.Link.Takes == 1 && w.Network.Registrations == 2, "Reopened route bypassed fresh claim");
+        }
+        using (var w = new World())
+        {
+            w.Reachable = id => id != 3;
+            w.Run(4);
+            w.Courier.transform.position = new Vector3(5);
+            w.Tick();
+            w.Delivered(1);
+            Check(w.Targets.Last() == 5 && w.Bag.transform.position.Id == 5, "Kept stale courier location");
+        }
+        Console.WriteLine("PASS second courier after NavMesh rejection or timeout, no route, reopened or moved courier");
+    }
+
+    private static void PhysicalBag()
+    {
+        using var w = new World();
+        w.Run(3);
+        var bag = w.Bag;
+        var sync = new PhotonTransformViewOptimized { Target = bag.transform };
+        bag.gameObject.Child = sync;
+        w.Courier.transform.position = new Vector3(9);
+        w.Reachable = id => id != 9;
+        StaffController.PickerHands = new Vector3(1);
+        w.Tick();
+        for (int i = 2; i < 9; i++)
+        {
+            StaffController.PickerHands = new Vector3(i);
+            bag.m_Rigidbody.linearVelocity = new Vector3(5);
+            w.Tick(16);
+            Check(bag.transform.position.Id == i && !bag.NetworkOrderPaperBag.HasHolder && bag.Interactable &&
+                bag.m_Rigidbody.linearVelocity == default && !bag.m_Rigidbody.isKinematic &&
+                bag.IsTagAttached && bag.ProductCount == 1 && w.Courier.ReceiveCalls == 0 &&
+                w.Network.m_WorkInfo[101].Count == 1 && sync.Endpoints.Count == 0,
+                "Bag detached, unavailable to save, early dispatch or per-frame RPC");
+        }
+        w.Courier.Receipt = received =>
+        {
+            Check(received == bag && !received.NetworkOrderPaperBag.HasHolder &&
+                bag.transform.position == w.Courier.transform.position, "Remote handoff");
+            w.Courier.m_Parcels.Add(new(bag.OrderData, bag.NetworkOrderPaperBag.photonView.ViewID));
+            return true;
+        };
+        StaffController.PickerHands = new Vector3(9);
+        w.Reachable = _ => true;
+        w.Run(12);
+        w.Delivered(1);
+        Check(sync.Endpoints.SequenceEqual([9]) && w.Link.Takes == 1 &&
+            w.Network.photonView.PublishedOrders.SequenceEqual([OrderListData.Empty.ID, 101]),
+            "Position synchronization replayed the bag or its contents");
+        Console.WriteLine("PASS registered world bag follows hands, one native endpoint sync and one local receipt");
+    }
+
+    private static void CarryConflicts()
+    {
+        foreach (var mode in new[] { "moved", "midway", "held", "counter", "owner", "release", "contents" })
+        {
+            using var w = new World();
+            w.Run(3);
+            var bag = w.Bag;
+            if (mode == "moved") bag.transform.position = new Vector3(900);
+            else if (mode == "release")
+                bag.NetworkOrderPaperBag.OnBroadcast = holder =>
+                {
+                    if (holder == "") bag.transform.position = new Vector3(900);
+                };
+            else
+            {
+                w.Reachable = id => id != 3;
+                w.Tick();
+                StaffController.PickerHands = new Vector3(2);
+                w.Tick(16);
+                Check(bag.transform.position.Id == 2, "No physical pickup");
+                if (mode == "midway") bag.transform.position = new Vector3(900);
+                if (mode == "held") bag.NetworkOrderPaperBag.SetHolder("player");
+                if (mode == "counter") bag.OnPlacementArea = true;
+                if (mode == "owner") bag.NetworkOrderPaperBag.photonView.IsMine = false;
+                if (mode == "contents") { bag.RemoveProductById(7); bag.AddProduct(8); }
+                StaffController.PickerHands = new Vector3(3);
+                w.Reachable = _ => true;
+            }
+            w.Run(15);
+            int expected = mode is "moved" or "midway" or "release" ? 900 : 2;
+            Check(bag.transform.position.Id == expected && w.Courier.ReceiveCalls == 0 && w.Review == 101 &&
+                w.Network.m_WorkInfo[101].Count == 0 && w.Link.Takes == 1 && w.Link.Labels == 1 &&
+                bag.ProductCount == 1 && bag.Interactable && bag.NetworkOrderPaperBag.HasHolder == (mode == "held"),
+                $"Interfered with player bag ({mode})");
+        }
+        using (var w = new World(2))
+        {
+            w.Run(2);
+            w.Bag.transform.position = new Vector3(900);
+            w.Run(10);
+            Check(w.Link.Labels == 0 && w.Link.Takes == 1 && w.Shelf.ProductCount == 1 && w.Review == 101 &&
+                w.Bag.transform.position.Id == 900, "Refilled a displaced partial bag");
+        }
+        Console.WriteLine("PASS moved before or during handoff, player holder, counter, ownership, contents and partial bag");
+    }
+
+    private static void InterruptedCarry()
+    {
+        foreach (var mode in new[] { "save", "room", "expiry", "fire", "stationary" })
+        {
+            using var w = new World();
+            w.Reachable = id => id != 3;
+            w.Run(4);
+            StaffController.PickerHands = new Vector3(2);
+            w.Tick(16);
+            var bag = w.Bag;
+            Check(bag.transform.position.Id == 2 && !bag.NetworkOrderPaperBag.HasHolder, "Missing world bag");
+            if (mode == "save")
+            {
+                w.Reload();
+                w.Reachable = _ => false;
+                w.Run(3);
+                Check(w.Targets.Last() == 2 && w.Status == "Иду за пакетом" &&
+                    w.Courier.ReceiveCalls == 0, "Reload skipped saved physical package");
+                w.Reachable = _ => true;
+                w.Run(10);
+                w.Delivered(1);
+                Check(w.Link.Takes == 1 && w.Bag == bag, "Reload spawned or collected twice");
+                continue;
+            }
+            if (mode == "room") PhotonNetwork.CurrentRoom = new(2);
+            if (mode == "expiry") w.Order.IsExpired = true;
+            if (mode == "fire") w.Fire();
+            if (mode == "stationary")
+            {
+                StaffController.PickerHands = new Vector3(80);
+                w.Reachable = _ => false;
+                w.Tick();
+                Check(w.Targets.Last() == 2 && w.Status == "Иду за пакетом", "Respawn moved a distant bag");
+                w.Tick(45000);
+            }
+            else StaffController.PickerHands = new Vector3(3);
+            w.Run(5);
+            Check(w.Courier.ReceiveCalls == 0 && bag.ProductCount == 1 && bag.Interactable &&
+                bag.transform.position.Id == 2 && !bag.NetworkOrderPaperBag.HasHolder &&
+                w.Network.m_WorkInfo[101].Count == (mode == "room" ? 1 : 0), $"Stale carry ({mode})");
+        }
+        Console.WriteLine("PASS save during carry, return to physical package, room change, expiry, dismissal and lost actor");
+    }
+
+    private sealed class World : IDisposable
+    {
+        private EmployeeRoster roster = new();
+        private PickingController controller;
+        private long clock;
+        public readonly Courier Courier = new();
+        public readonly NetworkOnlineOrderInteraction Link = new();
+        public readonly List<int> Targets = [];
+        public Func<int, bool> Reachable = _ => true;
+        public bool Allowed = true;
+        public string Status = "";
+        public int? Review => PickingController.ReviewOrder(roster);
+        public NetworkOrderManager Network => NetworkOrderManager.Instance;
+        public DisplaySlot Shelf => DisplayManager.Instance.Shelf;
+        public RackSlot Rack => RackManager.Instance.Slot;
+        public List<OrderPaperBag> Bags => OnlineOrderPaperBagContainer.m_PaperBags;
+        public OrderPaperBag Bag => Bags.Single();
+        public OrderListData Order => OrderManager.Instance.GeneratedOrderLists.First();
+
+        public World(int requested = 1)
+        {
+            PhotonNetwork.CurrentRoom = new(1);
+            NetworkOrderManager.Instance = new();
+            OrderManager.Instance = new();
+            DisplayManager.Instance = new();
+            RackManager.Instance = new();
+            PlayerManager.Instance = new();
+            EmployeeManager.Instance = new();
+            CourierManager.Instance = new();
+            Bags.Clear();
+            PlayerManager.Instance.LocalPlayer.NetworkObjectsContainer.Child = Link;
+            OrderManager.Instance.GeneratedOrderLists.Add(new OrderListData(101, new OrderData(7, requested)));
+            EmployeeManager.Instance.ActiveCouriers.Add(Courier);
+            controller = Hire();
+        }
+
+        private PickingController Hire()
+        {
+            roster.TryHire(EmployeeRole.Picker, "hire");
+            return new PickingController(roster, (_, point) => { Targets.Add(point.Id); return Reachable(point.Id); },
+                (_, _) => { }, _ => { }, _ => { }, canAct: () => Allowed, activity: value => Status = value);
+        }
+
+        public void Tick(int delta = 900) => controller.Tick(new SessionSnapshot(roster.Snapshot()), clock += delta);
+        public void Run(int count) { for (int i = 0; i < count; ++i) Tick(); }
+        public void Dispose()
+        {
+            controller.Dispose();
+            StaffController.PickerHands = null;
+            StaffController.Blocked = false;
+        }
+
+        public void Fire() => roster.TryFire(EmployeeRole.Picker, "fire");
+        public void Rehire() => roster.TryHire(EmployeeRole.Picker, "rehire");
+
+        public void Reload()
+        {
+            var saved = new ShopState();
+            PickingController.Capture(roster, saved);
+            controller.Dispose();
+            roster = new();
+            PickingController.Restore(roster, saved);
+            controller = Hire();
+        }
+
+        public OrderListData LabelForPlayer()
+        {
+            var playerOrder = new OrderListData(202, new OrderData(7, 1));
+            OrderManager.Instance.GeneratedOrderLists.Add(playerOrder);
+            Network.m_WorkInfo[202] = ["player"];
+            OnlineOrderService.SealBag(Bag, playerOrder, (_, _) => { });
+            return playerOrder;
+        }
+
+        public void Disconnect()
+        {
+            Allowed = false;
+            controller.Dispose();
+            roster = new();
+            controller = Hire();
+            Run(2);
+            Check(Network.m_WorkInfo[101].SetEquals([Network.Worker]) && Network.Registrations == 1,
+                "A revoked host changed reservations");
+        }
+
+        public void Delivered(int units) => Check(Courier.IsDispatched && Courier.ReceiveCalls == 1 &&
+            Courier.m_Parcels.Single().Order == Order && Network.m_WorkInfo[101].Count == 0 &&
+            Bag.ProductCount == units && Link.Labels == 1, $"Expected one complete parcel, status {Status}");
+    }
+}

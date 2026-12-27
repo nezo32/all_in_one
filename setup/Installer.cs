@@ -68,7 +68,7 @@ namespace AllInOne.Setup
             return games.ToArray();
         }
 
-        // Apply the same local-path restrictions as the RC2 scripts before opening files.
+        // Apply the same local-path restrictions as the packaged scripts before opening files.
         private static string Local(string path)
         {
             if (string.IsNullOrEmpty(path) || !Regex.IsMatch(path, @"^[a-zA-Z]:[\\/]") ||
@@ -138,17 +138,19 @@ namespace AllInOne.Setup
                 }
                 // Match update.ps1's be.794 pins. Never load an assembly from the game.
                 if (!File.Exists(Local(Path.Combine(game, "doorstop_config.ini"))) ||
-                    !File.Exists(Local(Path.Combine(game, @"dotnet\coreclr.dll"))) ||
+                    Hash(game, @"dotnet\coreclr.dll") != "04377968C540F704AAE92ECB0EC9BBFD5FDDFE226DFCA30AA3EEB52006A44FD8" ||
                     Hash(game, "winhttp.dll") != "0F39399EBA05DEA9419781187AE2A6B0555AFCDF1859F1319B6213BE7729013B" ||
                     Hash(game, @"BepInEx\core\BepInEx.Core.dll") != "8C3FF9591881426EB4A271CDD1969EEC5B7E3F29F164EE070FBDDAED18A465AF" ||
                     Hash(game, @"BepInEx\core\BepInEx.Unity.IL2CPP.dll") != "E46B8D51D34F09317897AD0797302055E193C5FDAD7DD2CAC8710C41C28A76B7")
                     return "conflict";
                 string mod = Hash(game, Plugins + @"\AllInOne.Mod.dll");
                 string core = Hash(game, Plugins + @"\AllInOne.Core.dll");
-                if (mod == "90B3311AB93BC3498C822200A613B57DD2A165942ACE2C0F5F65F3BAEA6B1E9D" &&
-                    core == "FBC5CA14BAD7365416C12CBA9B4D5EDD07D31A2FD27247748B0DB2CDC75A0ACF") return "installed";
-                // RC1 and the original 0.1.0 build with Core 1.0.0.
-                if ((mod == "177BB73D8BFCF7DF22010AF805072C6949E9A8236EF587376D0C6386756DFB10" &&
+                if (mod == "7DDA880A8F4246F1683A679DEB25EE089873D836C7DBCA099558AC442F3F0A92" &&
+                    core == "84B10C0B6185441249ECBE61F9CA02DDCF7880240D2618388D550E0369E9FB2B") return "installed";
+                // Only complete, known pairs from RC2, RC1 and the original 0.1.0 with Core 1.0.0.
+                if ((mod == "90B3311AB93BC3498C822200A613B57DD2A165942ACE2C0F5F65F3BAEA6B1E9D" &&
+                     core == "FBC5CA14BAD7365416C12CBA9B4D5EDD07D31A2FD27247748B0DB2CDC75A0ACF") ||
+                    (mod == "177BB73D8BFCF7DF22010AF805072C6949E9A8236EF587376D0C6386756DFB10" &&
                      core == "01748BD36B98C4877B8AE3FE916B5158FE34E67E51A9AF89649C6BC7916209F6") ||
                     (mod == "3C205E454D815DA556FCA4977CD9B70996751AA82A16E1012B1AC6BDEB110945" &&
                      core == "3E92328BC25242511716E6B718F1D0D33B677F816B845E9F598BEB0B6B76067B")) return "update";
@@ -209,7 +211,7 @@ namespace AllInOne.Setup
             // Bind a receipt to a fixed snapshot directory, never take a command or path from disk.
             private sealed class Receipt
             {
-                internal string Operation, Backup, Hash;
+                internal string Operation, Backup, Hash, Previous;
             }
 
             private Receipt ReadReceipt()
@@ -255,22 +257,42 @@ namespace AllInOne.Setup
                 catch (Exception) { return false; }
             }
 
-            private Receipt SaveReceipt(string action, string output, bool failed)
+            private Receipt SaveReceipt(string action, string value)
             {
-                var backup = Regex.Match(output, @"(?im)^Backup: .+\\([0-9a-f]{32})\r?$");
-                var hash = Regex.Match(output, @"(?m)^Manifest SHA-256: ([0-9A-F]{64})\r?$");
-                if (failed && !backup.Success && !hash.Success) return null;
-                if (!backup.Success || !hash.Success) throw new IOException();
-                string value = action + "|" + backup.Groups[1].Value + "|" + hash.Groups[1].Value;
                 Receipt snapshot = ValidateReceipt(value);
-                if (failed && Restored(snapshot)) return null;
+                if (snapshot.Operation != action) throw new IOException();
                 string temp = Path.Combine(receipts, Guid.NewGuid().ToString("N"));
-                using (var file = new FileStream(temp, FileMode.CreateNew, FileAccess.Write))
-                using (var writer = new StreamWriter(file))
-                    writer.WriteLine(value);
-                if (File.Exists(last)) File.Replace(temp, last, null);
-                else File.Move(temp, last);
-                return snapshot;
+                try
+                {
+                    byte[] bytes = Encoding.UTF8.GetBytes(value + Environment.NewLine);
+                    using (var file = new FileStream(temp, FileMode.CreateNew, FileAccess.Write))
+                    {
+                        file.Write(bytes, 0, bytes.Length);
+                        file.Flush(true);
+                    }
+                    if (File.Exists(Local(last)))
+                    {
+                        snapshot.Previous = temp + ".previous";
+                        File.Replace(temp, last, snapshot.Previous);
+                    }
+                    else File.Move(temp, last);
+                    return snapshot;
+                }
+                finally { if (File.Exists(temp)) File.Delete(temp); }
+            }
+
+            private void ConfirmSnapshot(Process process, string operation, out Receipt snapshot)
+            {
+                // The script waits for one byte. EOF (including a crashed EXE) must abort it.
+                snapshot = null;
+                using (var input = process.StandardInput)
+                {
+                    string value = process.StandardOutput.ReadLine();
+                    if (value == null) return; // Preflight failed before taking a snapshot.
+                    snapshot = SaveReceipt(operation, value);
+                    input.BaseStream.WriteByte(1);
+                    input.BaseStream.Flush();
+                }
             }
 
             internal string Run(string action, Action<string> progress)
@@ -338,7 +360,7 @@ namespace AllInOne.Setup
                     "\" -GamePath \"" + game + "\"";
                 if (receipt == null)
                 {
-                    args += " -BackupRoot \"" + Backups(operation) + "\"";
+                    args += " -WaitForReceipt -BackupRoot \"" + Backups(operation) + "\"";
                     if (operation == "install") args += " -LoaderZip \"" + Path.Combine(root, "loader.zip") + "\"";
                 }
                 else args += " -" + mode + " \"" + receipt.Backup + "\" -ManifestHash " + receipt.Hash;
@@ -346,7 +368,7 @@ namespace AllInOne.Setup
                 var start = new ProcessStartInfo(Path.Combine(pwsh, "pwsh.exe"), args)
                 {
                     WorkingDirectory = root, UseShellExecute = false, CreateNoWindow = true,
-                    RedirectStandardOutput = true, RedirectStandardError = true,
+                    RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = mode == null,
                     StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
                 };
                 var env = start.EnvironmentVariables;
@@ -362,17 +384,28 @@ namespace AllInOne.Setup
                 using (var process = Process.Start(start))
                 {
                     var error = process.StandardError.ReadToEndAsync();
-                    string output = process.StandardOutput.ReadToEnd();
+                    bool receiptError = false;
+                    if (mode == null)
+                    {
+                        try { ConfirmSnapshot(process, operation, out receipt); }
+                        catch (Exception) { receiptError = true; }
+                    }
+                    process.StandardOutput.ReadToEnd();
                     process.WaitForExit();
                     bool failed = process.ExitCode != 0;
                     if (mode == null)
                     {
-                        // RC2 reports the snapshot and its original digest before the first write.
-                        try { receipt = SaveReceipt(operation, output, failed); }
-                        catch (Exception)
+                        // The new receipt is already durable even if the child exited abruptly.
+                        // Only revert it when both original files (or a clean game) are confirmed.
+                        if (receipt != null && failed && Restored(receipt))
                         {
-                            throw new SetupError("Не удалось сохранить данные для отката. Не запускайте игру. Сохраните папку AllInOne в %LOCALAPPDATA%.");
+                            if (receipt.Previous != null) File.Replace(receipt.Previous, last, null);
+                            else File.Delete(last);
+                            receipt = null;
                         }
+                        else if (receipt != null && receipt.Previous != null) File.Delete(receipt.Previous);
+                        if (receiptError || (!failed && receipt == null))
+                            throw new SetupError("Не удалось сохранить данные для отката. Не запускайте игру. Сохраните папку AllInOne в %LOCALAPPDATA%.");
                         if (failed && receipt != null)
                             throw new SetupError("Операция прервана. Закройте игру и попробуйте отменить изменение из резервной копии.");
                     }

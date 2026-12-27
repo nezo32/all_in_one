@@ -7,94 +7,184 @@ using unity::UnityEngine.AI;
 
 namespace AllInOne.Mod.Delivery;
 
-internal sealed class StreetSurvey
+internal sealed partial class StreetSurvey
 {
+    private const float HalfLane = DeliverySurvey.AisleMm / 2000f;
     private readonly StorageStreet street;
-    private readonly Vector3 origin;
+    private readonly Vector3 origin, approachStart;
+    private readonly NavMeshQueryFilter filter;
     private readonly NavMeshPath path = new();
-    private readonly List<(Bounds Box, Bounds Approach)> occupied = new();
+    private readonly List<(Bounds Box, Bounds Front, Bounds Back)> occupied = new();
     private readonly Dictionary<BoxSize, Bounds> shapes = new();
     private float side, height;
+    private int outside, floor, blocked, route, cutOff;
 
-    private StreetSurvey(StorageStreet street, Vector3 origin)
+    private StreetSurvey(StorageStreet street, Vector3 origin, Vector3 approachStart,
+        NavMeshQueryFilter filter)
     {
         this.street = street;
         this.origin = origin;
+        this.approachStart = approachStart;
+        this.filter = filter;
     }
 
-    public static StreetSurvey? Read(DeliveryManager manager, CartData cart, DeliveryManifest manifest)
+    public static StreetSurvey? Read(DeliveryManager manager, CartData cart, DeliveryManifest manifest,
+        out string reason)
     {
+        reason = "Delivery marker, street, inventory or catalog unavailable";
         if (!manager.m_DeliveryPosition || !StorageStreet.HasInstance || !IDManager.HasInstance ||
-            !InventoryManager.HasInstance || !NetworkObjectGenerator.HasInstance ||
-            cart?.ProductInCarts == null || cart.ProductInCarts.Count == 0) return null;
+            !InventoryManager.HasInstance || !NetworkObjectGenerator.HasInstance) return null;
         // Furniture, paint and floor boxes have separate generators and could
         // otherwise be placed by the game in an already reserved product cell.
+        reason = "Mixed delivery uses the game's shared placement";
         if (cart.FurnituresInCarts?.Count > 0 || cart.BucketsInCarts?.Count > 0 ||
             cart.FloorBoxesInCarts?.Count > 0) return null;
+        reason = "Delivery marker outside the restocker NavMesh";
         var marker = manager.m_DeliveryPosition.position;
-        if (!NavMesh.SamplePosition(marker, out var start, 3f, -1)) return null;
-        var survey = new StreetSurvey(StorageStreet.Instance, start.position);
+        var filter = RestockerFilter();
+        if (!float.IsFinite(marker.sqrMagnitude) ||
+            !NavMesh.SamplePosition(marker, out var start, 3f, filter) ||
+            !float.IsFinite(start.position.sqrMagnitude)) return null;
+        var survey = new StreetSurvey(StorageStreet.Instance, start.position,
+            RestockerStart(start.position, filter), filter);
         var items = cart.ProductInCarts;
         for (int i = 0; i < items.Count; ++i)
         {
+            reason = "Invalid delivery product line or packaging";
             var line = items[i];
-            if (line.Products == null || line.Products.Count != 1) return null;
+            if (line == null || line.Products == null || line.Products.Count != 1) return null;
             var product = IDManager.Instance.ProductSO(line.FirstItemID);
             if (!product || product.GridLayoutInBox == null) return null;
             var size = product.GridLayoutInBox.boxSize;
             if (!manifest.Add(line.FirstItemID, line.FirstItemCount, product.ProductAmountOnPurchase,
-                    (int)size) || !survey.Measure(size)) return null;
+                    (int)size)) return null;
+            if (!survey.Measure(size, out reason)) return null;
+            var extent = survey.shapes[size].size;
+            // Enclose every yaw the game may choose for the incoming batch.
+            survey.side = Math.Max(survey.side, MathF.Sqrt(extent.x * extent.x + extent.z * extent.z) + .08f);
+            survey.height = Math.Max(survey.height, extent.y);
         }
 
         Physics.SyncTransforms();
-        var loose = InventoryManager.Instance.Boxes;
-        for (int i = 0; i < loose.Count; ++i) manifest.Existing(loose[i].UID);
+        reason = "Cannot identify existing street boxes or their bounds";
         var boxes = survey.street.GetAllBoxesFromStreet();
+        if (boxes == null) return null;
+        var registered = new HashSet<int>();
         for (int i = 0; i < boxes.Count; ++i)
         {
             var box = boxes[i];
             if (!box || box.Data == null) return null;
             manifest.Existing(box.Data.UID);
+            registered.Add(box.Data.UID);
             var bounds = box.Bounds;
             if (!Valid(bounds.size) || !float.IsFinite(bounds.center.sqrMagnitude)) return null;
-            // The new batch may use a different box size and therefore a
-            // different grid. Keep the original forward approaches clear.
-            const float lane = DeliverySurvey.AisleMm / 1000f;
-            var approach = new Bounds(
-                new Vector3(bounds.center.x, bounds.min.y + 1, bounds.max.z + lane * .5f),
-                new Vector3(Math.Max(bounds.size.x, .7f), 2, lane));
-            survey.occupied.Add((bounds, approach));
+            survey.Occupy(bounds);
+        }
+        // Inventory can know the spawn transform before either StorageStreet or
+        // physics registers a box. A live street bound wins over stale save data.
+        var loose = InventoryManager.Instance.Boxes;
+        reason = "Cannot identify existing inventory boxes";
+        if (loose == null) return null;
+        for (int i = 0; i < loose.Count; ++i)
+        {
+            reason = "Cannot identify existing inventory boxes";
+            var data = loose[i];
+            if (data == null) return null;
+            manifest.Existing(data.UID);
+            if (registered.Contains(data.UID)) continue;
+            reason = "Invalid pending inventory box transform";
+            var pose = data.Transform;
+            if (pose == null) return null;
+            Vector3 position = pose.Position;
+            if (!float.IsFinite(position.sqrMagnitude)) return null;
+            if (!survey.street.IsWithinRestockableArea(position)) continue;
+            Quaternion rotation = pose.Rotation;
+            if (!(MathF.Abs(Quaternion.Dot(rotation, rotation) - 1) <= .00001f)) return null;
+            if (!survey.Measure(data.Size, out reason)) return null;
+            var shape = survey.shapes[data.Size];
+            var size = shape.size;
+            static Vector3 Abs(Vector3 v) => new(MathF.Abs(v.x), MathF.Abs(v.y), MathF.Abs(v.z));
+            var rotated = Abs(rotation * new Vector3(size.x, 0, 0)) +
+                Abs(rotation * new Vector3(0, size.y, 0)) + Abs(rotation * new Vector3(0, 0, size.z));
+            var bounds = new Bounds(position + rotation * shape.center, rotated);
+            reason = "Invalid pending inventory box bounds";
+            if (!Valid(bounds.size) || !float.IsFinite(bounds.center.sqrMagnitude)) return null;
+            survey.Occupy(bounds);
         }
         return survey;
     }
 
-    private bool Measure(BoxSize size)
+    private void Occupy(Bounds bounds)
     {
+        // Inventory spans the whole shop. A different floor in the same X/Z
+        // rectangle cannot block a box or a path on this level.
+        if (bounds.max.y < origin.y - .25f ||
+            bounds.min.y > origin.y + .25f + Math.Max(2f, height + .02f)) return;
+        // Approach direction isn't persisted. Protect both possible aisles
+        // even when the next delivery uses different box sizes or offsets.
+        Bounds Approach(float z) => new(new Vector3(bounds.center.x, bounds.min.y + 1, z),
+            new Vector3(Math.Max(bounds.size.x, .7f), 2, 2 * HalfLane));
+        occupied.Add((bounds, Approach(bounds.max.z + HalfLane), Approach(bounds.min.z - HalfLane)));
+    }
+
+    private static NavMeshQueryFilter RestockerFilter()
+    {
+        // The agent may use a different baked surface from the default one.
+        var templates = IDManager.Instance.m_Restockers;
+        if (templates != null)
+            for (int i = 0; i < templates.Count; ++i)
+            {
+                var prefab = templates[i]?.RestockerPrefab;
+                if (!prefab) continue;
+                var agent = prefab!.m_NavmeshAgent;
+                if (!agent) agent = prefab.gameObject.GetComponentInChildren<NavMeshAgent>(true);
+                if (agent) return new() { agentTypeID = agent.agentTypeID, areaMask = agent.areaMask };
+            }
+        return new() { areaMask = -1 };
+    }
+
+    private static Vector3 RestockerStart(Vector3 fallback, NavMeshQueryFilter filter)
+    {
+        // Prefer a real staff post. The delivery marker alone may be on
+        // an isolated NavMesh island, unreachable from the shop.
+        var posts = EmployeeManager.HasInstance ? EmployeeManager.Instance.m_RestockerSpawnPositions : null;
+        if (posts != null)
+            foreach (var post in posts)
+                if (post && NavMesh.SamplePosition(post.position, out var hit, 3, filter) &&
+                    float.IsFinite(hit.position.sqrMagnitude)) return hit.position;
+        return fallback;
+    }
+
+    private bool Measure(BoxSize size, out string reason)
+    {
+        reason = $"Missing delivery box template for size {(int)size}";
         if (shapes.ContainsKey(size)) return true;
         var templates = IDManager.Instance.Boxes;
+        if (templates == null) return false;
         Box? prefab = null;
         for (int i = 0; i < templates.Count; ++i)
         {
             var entry = templates[i];
             if (!entry || entry.BoxSize != size) continue;
-            if (prefab && prefab != entry.BoxPrefab) return false;
+            if (prefab && prefab != entry.BoxPrefab)
+            {
+                reason = $"Ambiguous delivery box templates for size {(int)size}";
+                return false;
+            }
             prefab = entry.BoxPrefab;
         }
-        if (!prefab || prefab!.Size != size) return false;
-        var local = prefab.LocalBounds;
-        if (!Valid(local.size))
-        {
-            var collider = prefab.m_MainCollider?.TryCast<BoxCollider>();
-            if (!collider || collider!.transform != prefab.transform) return false;
-            local = new Bounds(collider.center, collider.size);
-        }
+        if (!prefab) return false;
+        reason = $"Invalid delivery box bounds for size {(int)size}";
+        // Catalog prefabs need not have run Awake or have live Box.Data.
+        // Use the size from BoxSO, then verify BoxData.Size at the actual spawn.
+        var main = prefab!.m_MainCollider;
+        var collider = main ? main!.TryCast<BoxCollider>() : prefab.GetComponent<BoxCollider>();
+        var local = collider && !collider!.isTrigger && collider.transform == prefab.transform && Valid(collider.size)
+            ? new Bounds(collider.center, collider.size) : prefab.LocalBounds;
         var scale = prefab.transform.lossyScale;
         var extent = Vector3.Scale(local.size, scale);
         var center = Vector3.Scale(local.center, scale);
         if (!Valid(extent) || !float.IsFinite(center.sqrMagnitude)) return false;
-        // An enclosing square is safe for any yaw chosen by the game.
-        side = Math.Max(side, MathF.Sqrt(extent.x * extent.x + extent.z * extent.z) + .08f);
-        height = Math.Max(height, extent.y);
         shapes.Add(size, new Bounds(center, extent));
         return true;
     }
@@ -102,58 +192,108 @@ internal sealed class StreetSurvey
     private static bool Valid(Vector3 size) => size.x > 0 && size.y > 0 && size.z > 0 &&
         float.IsFinite(size.sqrMagnitude);
 
-    public Landing[]? Plan(int count)
+    public Landing[]? Plan(int count, out string reason)
     {
+        reason = $"Delivery of {count} boxes exceeds the {DeliverySurvey.MaxCells}-cell survey budget";
+        if (count > DeliverySurvey.MaxCells) return null;
         var area = street.m_RestockableArea;
+        reason = "Invalid delivery area dimensions";
+        if (!float.IsFinite(area.width) || !float.IsFinite(area.height) ||
+            area.width == 0 || area.height == 0) return null;
         int width = checked((int)MathF.Ceiling(side * 1000));
         int columns = checked(1 + 2 * (int)MathF.Ceiling(MathF.Abs(area.width) / side));
         int rows = checked(1 + 2 * (int)MathF.Ceiling(MathF.Abs(area.height) /
             (side + DeliverySurvey.AisleMm / 1000f)));
-        return DeliverySurvey.Plan(count, width, columns, rows, Inspect);
+        var result = DeliverySurvey.Plan(count, width, columns, rows, Inspect, out int probes,
+            out int best, Accessible, PriorGrid(width));
+        if (result == null)
+        {
+            var limit = probes == DeliverySurvey.MaxCells ? " (survey budget reached)" : "";
+            reason = $"Delivery layout incomplete: best={best}/{count}, probes={probes}{limit}, " +
+                $"outside={outside}, floor={floor}, blocked={blocked}, route={route}, cutOff={cutOff}";
+        }
+        return result;
+    }
+
+    // Continue the most common existing grid before trying a new one. A
+    // single box placed between two vacant rows can otherwise consume both.
+    private (int X, int Z) PriorGrid(int width)
+    {
+        var votes = new Dictionary<(int, int), int>();
+        (int, int) best = default;
+        int most = 1;
+        foreach (var old in occupied)
+        {
+            var delta = old.Box.center - origin;
+            var phase = ((int)Math.IEEERemainder(Math.Round(delta.x * 1000d), width),
+                (int)Math.IEEERemainder(Math.Round(delta.z * 1000d), width + DeliverySurvey.AisleMm));
+            votes.TryGetValue(phase, out int count);
+            votes[phase] = ++count;
+            if (count <= most) continue;
+            most = count;
+            best = phase;
+        }
+        return best;
     }
 
     private Landing? Inspect(int x, int z)
     {
         var spot = origin + new Vector3(x * .001f, 0, z * .001f);
-        if (!street.IsWithinRestockableArea(spot)) return null;
+        if (!street.IsWithinRestockableArea(spot)) { ++outside; return null; }
         float radius = side / 2;
-        const float halfLane = DeliverySurvey.AisleMm / 2000f;
-        var aisle = spot + Vector3.forward * (radius + halfLane);
-        if (!NavMesh.SamplePosition(aisle, out var stand, .18f, -1) ||
-            !NavMesh.CalculatePath(origin, stand.position, -1, path) ||
-            path.status != NavMeshPathStatus.PathComplete) return null;
-
         // Do not use the top of another box, a vehicle, a step or a void as ground.
-        if (!Floor(spot, out var ground)) return null;
+        if (!Floor(spot, out var ground)) { ++floor; return null; }
         for (int dx = -1; dx <= 1; dx += 2)
         for (int dz = -1; dz <= 1; dz += 2)
         {
             var corner = spot + new Vector3(dx * radius, 0, dz * radius);
-            if (!street.IsWithinRestockableArea(corner) || !Floor(corner, out var y) ||
-                MathF.Abs(y - ground) > .012f) return null;
+            if (!street.IsWithinRestockableArea(corner)) { ++outside; return null; }
+            if (!Floor(corner, out var y) || MathF.Abs(y - ground) > .012f) { ++floor; return null; }
         }
         spot.y = ground;
+        // Leave the route origin available even when no staff post is loaded
+        // and only the delivery marker can be used as the approach anchor.
+        if (MathF.Abs(approachStart.x - spot.x) < radius + HalfLane &&
+            MathF.Abs(approachStart.z - spot.z) < radius + HalfLane &&
+            MathF.Abs(approachStart.y - spot.y) <= .25f) { ++blocked; return null; }
         var center = spot + Vector3.up * (height * .5f + .02f);
         var extents = new Vector3(radius, height * .5f, radius);
-        var laneCenter = new Vector3(aisle.x, stand.position.y + 1, aisle.z);
-        var laneExtents = new Vector3(Math.Max(radius, .35f), .95f, halfLane);
         var box = new Bounds(center, extents * 2);
-        var lane = new Bounds(laneCenter, laneExtents * 2);
         foreach (var other in occupied)
-            if (other.Box.Intersects(box) || other.Box.Intersects(lane) ||
-                other.Approach.Intersects(box)) return null;
-        if (Physics.CheckBox(center, extents, Quaternion.identity, -1, QueryTriggerInteraction.Ignore) ||
-            Physics.CheckBox(laneCenter, laneExtents, Quaternion.identity, -1, QueryTriggerInteraction.Ignore))
-            return null;
+            if (other.Box.Intersects(box) || other.Front.Intersects(box) || other.Back.Intersects(box))
+                { ++blocked; return null; }
+        if (Physics.CheckBox(center, extents, Quaternion.identity, -1, QueryTriggerInteraction.Ignore))
+            { ++blocked; return null; }
+
+        // Both adjacent gaps are wide enough for the aisle, including
+        // between two opposing rows in this same not-yet-spawned batch.
+        var offset = Vector3.forward * (radius + HalfLane);
+        if (!Reachable(spot + offset, radius, out _) && !Reachable(spot - offset, radius, out _))
+            { ++route; return null; }
         return new Landing(spot.x, spot.y, spot.z);
+    }
+
+    private bool Reachable(Vector3 aisle, float radius, out Vector3 target)
+    {
+        if (!WalkPoint(aisle, out target, out var ground)) return false;
+        aisle.y = ground;
+        // Leave one millimetre at a touching face. Bounds.Intersects includes
+        // the face of the box whose own aisle is being checked.
+        var lane = new Bounds(aisle + Vector3.up, new Vector3(Math.Max(2 * radius, .7f),
+            1.9f, 2 * HalfLane - .002f));
+        foreach (var other in occupied)
+            if (other.Box.Intersects(lane)) return false;
+        return !Physics.CheckBox(lane.center, lane.extents, Quaternion.identity, -1, QueryTriggerInteraction.Ignore) &&
+            NavMesh.CalculatePath(approachStart, target, filter, path) &&
+            path.status == NavMeshPathStatus.PathComplete;
     }
 
     private static bool Floor(Vector3 point, out float y)
     {
         y = 0;
         if (!Physics.Raycast(point + Vector3.up * .35f, Vector3.down, out var hit, .7f, -1,
-                QueryTriggerInteraction.Ignore) || hit.normal.y < .995f || hit.rigidbody ||
-            MathF.Abs(hit.point.y - point.y) > .12f) return false;
+                QueryTriggerInteraction.Ignore) || !(hit.normal.y >= .995f) || hit.rigidbody ||
+            !(MathF.Abs(hit.point.y - point.y) <= .25f)) return false;
         y = hit.point.y;
         return true;
     }

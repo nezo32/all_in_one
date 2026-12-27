@@ -9,7 +9,7 @@ internal sealed class PanelInput
 {
     private Guid? session;
     private long? version;
-    private int drawn, used = -1;
+    private int drawn, used = -1, cancelled = -1;
     private bool valid;
 
     public void Bind(SessionSnapshot? state, int frame)
@@ -28,12 +28,48 @@ internal sealed class PanelInput
         frame != drawn && Current(state) && TryUse(frame);
 
     public bool Used(int frame) => frame == used;
+    public bool Cancelled(int frame) => frame == cancelled;
+
+    public bool TryCancel(int frame)
+    {
+        if (!TryUse(frame)) return false;
+        cancelled = frame;
+        return true;
+    }
 
     public bool TryUse(int frame)
     {
         if (Used(frame)) return false;
         used = frame;
         return true;
+    }
+}
+
+// An empty selection may enter our rows with Tab. A native control always
+// retains its own keys, including Escape in an unrelated text field.
+internal readonly record struct PanelFocus(int? Index, bool Foreign = false)
+{
+    public bool CanTab(bool open, bool embedded) => !Foreign && (open || embedded);
+    public bool CanCancel(bool open, bool confirming) => !Foreign && (open || (confirming && Index.HasValue));
+
+    public int? AfterRedraw(bool wasConfirming, bool confirming, int row)
+    {
+        if (Foreign) return null;
+        if (confirming && !wasConfirming) return 0; // Cancel is always first.
+        if (Index == null) return null;
+        return wasConfirming && !confirming ? row : Index;
+    }
+
+    public int? Next(int count, bool reverse, Func<int, bool> enabled)
+    {
+        if (Foreign) return null;
+        int current = Index ?? (reverse ? 0 : -1);
+        for (int i = 1; i <= count; ++i)
+        {
+            int target = (count + current + (reverse ? -i : i)) % count;
+            if (enabled(target)) return target;
+        }
+        return null;
     }
 }
 

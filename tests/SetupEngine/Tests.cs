@@ -5,7 +5,7 @@ using System.Security.Cryptography;
 
 namespace AllInOne.Setup
 {
-    // Change process/game pins and inject failures only in disposable copies of the RC2 scripts.
+    // Change process/game pins and inject failures only in disposable copies of the RC3 scripts.
     internal static class Payload
     {
         internal static string[] Archives;
@@ -41,7 +41,15 @@ namespace AllInOne.Setup
                     else
                     {
                         const string write = "Set-Plugin $dll \"$package/$relative/$dll\" $plan.After[$dll] $plan.Before[$dll]";
-                        source = source.Replace(write, write + "\nthrow 'fixture after first write'");
+                        if (failure == "exit")
+                        {
+                            // Confirm last.txt already points at this snapshot, then terminate
+                            // the disposable PowerShell child without running its catch block.
+                            string probe = "$last = Get-ChildItem -LiteralPath \"$env:LOCALAPPDATA/AllInOne/Setup\" -Recurse -Filter last.txt\n" +
+                                "if ([IO.File]::ReadAllText($last.FullName).Trim() -cne \"update|$([IO.Path]::GetFileName($backup))|$ManifestHash\") { throw 'missing receipt' }\n";
+                            source = source.Replace(write, probe + write + "\n[Environment]::Exit(91)");
+                        }
+                        else source = source.Replace(write, write + "\nthrow 'fixture after first write'");
                         if (failure == "partial")
                             source = source.Replace("function Restore-Snapshot {", "function Restore-Snapshot { throw 'fixture rollback failure'");
                     }
@@ -56,15 +64,24 @@ namespace AllInOne.Setup
             Console.WriteLine("PASS " + text);
         }
 
-        private static void Reject(Installer.Session session, string action)
+        private static void Reject(Installer.Session session, string action, Action<string> progress = null)
         {
-            try { session.Run(action, Console.WriteLine); }
+            try { session.Run(action, progress ?? Console.WriteLine); }
             catch (Exception ex)
             {
                 Check(!ex.Message.Contains(Game) && ex.Message.Length > 0, "safe rejection of " + action);
                 return;
             }
             throw new Exception("Expected rejection");
+        }
+
+        private static void BlockReceipt(Installer.Session session, string action, string receipt)
+        {
+            Directory.CreateDirectory(receipt);
+            try { Reject(session, action); }
+            finally { Directory.Delete(receipt); }
+            Check(!session.CanRollback() && Installer.Inspect(Game) == action,
+                "unwritable last.txt blocks " + action + " before any game change");
         }
 
         private static void IncompleteLoader(string expected)
@@ -77,6 +94,15 @@ namespace AllInOne.Setup
                 File.Move(path + ".off", path);
                 Check(Installer.Inspect(Game) == expected, "restored " + name);
             }
+            string runtime = Path.Combine(Game, @"dotnet\coreclr.dll");
+            byte[] original = File.ReadAllBytes(runtime);
+            File.WriteAllBytes(runtime, new byte[0]);
+            Check(Installer.Inspect(Game) == "conflict", expected + " empty runtime refused");
+            File.WriteAllBytes(runtime, original);
+            File.AppendAllText(runtime, "external edit");
+            Check(Installer.Inspect(Game) == "conflict", expected + " modified runtime refused");
+            File.WriteAllBytes(runtime, original);
+            Check(Installer.Inspect(Game) == expected, "restored exact runtime");
         }
 
         public static int Main(string[] args)
@@ -117,19 +143,21 @@ namespace AllInOne.Setup
                 Reject(session, "install");
                 Corrupt = false;
                 Check(!session.CanRollback(), "no receipt");
+                string receiptDir = Directory.GetDirectories(Path.Combine(root, "AllInOne", "Setup"))[0];
+                string receipt = Path.Combine(receiptDir, "last.txt");
+                BlockReceipt(session, "install", receipt);
                 Console.WriteLine(session.Run("install", Console.WriteLine));
                 Check(Installer.Inspect(Game) == "installed", "installed");
                 IncompleteLoader("installed");
                 Reject(session, "install");
                 session = new Installer.Session(Game, root);
                 Check(session.CanRollback(), "fresh session reads receipt");
-                string receipt = Directory.GetFiles(Path.Combine(root, "AllInOne", "Setup"), "last.txt", SearchOption.AllDirectories)[0];
                 string trusted = File.ReadAllText(receipt);
                 File.WriteAllText(receipt, trusted.Replace(trusted.Split('|')[1], @"..\other"));
                 Check(!session.CanRollback(), "no traversal through receipt");
                 Reject(session, "rollback");
                 File.WriteAllText(receipt, trusted);
-                string manifest = Directory.GetFiles(Path.Combine(root, "AllInOne", "Backups"), "manifest.json", SearchOption.AllDirectories)[0];
+                string manifest = Path.Combine(root, "AllInOne", "Backups", trusted.Split('|')[1], "manifest.json");
                 byte[] original = File.ReadAllBytes(manifest);
                 File.AppendAllText(manifest, "x");
                 Check(!session.CanRollback(), "manifest tampering");
@@ -146,22 +174,40 @@ namespace AllInOne.Setup
                 Directory.CreateDirectory(Path.Combine(Game, plugins));
                 foreach (string dll in Directory.GetFiles(Path.Combine(old, plugins), "*.dll"))
                     File.Copy(dll, Path.Combine(Game, plugins, Path.GetFileName(dll)));
-                Check(Installer.Inspect(Game) == "update", "RC1 recognized");
+                Check(Installer.Inspect(Game) == "update", "RC2 recognized");
                 IncompleteLoader("update");
-                Console.WriteLine(session.Run("update", Console.WriteLine));
-                Check(Installer.Inspect(Game) == "installed", "RC2 after update");
                 string mod = Path.Combine(Game, plugins, "AllInOne.Mod.dll");
                 string core = Path.Combine(Game, plugins, "AllInOne.Core.dll");
                 string oldMod = Path.Combine(old, plugins, "AllInOne.Mod.dll");
                 string oldCore = Path.Combine(old, plugins, "AllInOne.Core.dll");
+                BlockReceipt(session, "update", receipt);
+                failure = "partial";
+                BlockReceipt(session, "update", receipt);
+                failure = null;
+                string changed = null;
+                Reject(session, "update", delegate(string message) {
+                    if (message.StartsWith("Сохраняем прежнюю версию"))
+                    {
+                        File.AppendAllText(mod, "external edit");
+                        changed = Hash(mod);
+                    }
+                });
+                Check(changed != null && Hash(mod) == changed && Hash(core) == Hash(oldCore) && !session.CanRollback(),
+                    "pair changed after Inspect refused under lock");
+                File.Copy(oldMod, mod, true);
+                Console.WriteLine(session.Run("update", Console.WriteLine));
+                Check(Installer.Inspect(Game) == "installed", "RC3 after update");
                 string previous = File.ReadAllText(receipt);
                 File.Copy(oldMod, mod, true);
                 Check(Installer.Inspect(Game) == "conflict" && session.CanRollback(), "interrupted rollback of one DLL");
                 Console.WriteLine(new Installer.Session(Game, root).Run("rollback", Console.WriteLine));
-                Check(Installer.Inspect(Game) == "update", "RC1 after rollback");
+                Check(Installer.Inspect(Game) == "update", "RC2 after rollback");
 
                 // A previous receipt may survive if the original pair was restored outside this setup.
                 File.WriteAllText(receipt, previous);
+                using (File.OpenRead(receipt)) Reject(session, "update");
+                Check(Installer.Inspect(Game) == "update" && File.ReadAllText(receipt) == previous,
+                    "locked last.txt preserves both original DLLs and previous receipt");
                 string updates = Path.Combine(root, "AllInOne", "Updates");
                 int count = Directory.GetDirectories(updates).Length;
                 foreach (string mode in new[] { "before", "full", "partial" })
@@ -190,6 +236,15 @@ namespace AllInOne.Setup
                 Console.WriteLine(new Installer.Session(Game, root).Run("rollback", Console.WriteLine));
                 Check(!session.CanRollback() && Hash(mod) == Hash(oldMod) && Hash(core) == Hash(oldCore),
                     "recovery after partial auto-rollback restores both DLLs");
+                failure = "exit";
+                Reject(session, "update");
+                failure = null;
+                session = new Installer.Session(Game, root);
+                Check(session.CanRollback() && Hash(mod) == updated && Hash(core) == Hash(oldCore),
+                    "receipt persisted before first write survives abrupt child exit");
+                Console.WriteLine(session.Run("rollback", Console.WriteLine));
+                Check(!session.CanRollback() && Hash(mod) == Hash(oldMod) && Hash(core) == Hash(oldCore),
+                    "restarted session restores both DLLs after abrupt exit");
                 Check(File.ReadAllText(Path.Combine(Game, "slot.sav")) == "test", "foreign file preserved");
                 return 0;
             }

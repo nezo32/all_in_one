@@ -35,7 +35,8 @@ internal static class Checkpoints
         {
             var current = bridge.Current!.Value;
             Check(bridge.Submit(new SessionCommand(current.SessionId, current.Version,
-                Guid.NewGuid(), action, value)), "submit " + action);
+                Guid.NewGuid(), action, value, action == SessionAction.Hire ? 10000 : 0,
+                action == SessionAction.Hire ? 100 : 0)), "submit " + action);
         }
         void Apply(SessionAction action, long value)
         {
@@ -54,11 +55,17 @@ internal static class Checkpoints
         Apply(SessionAction.SetDailyBudget, 350);
         Apply(SessionAction.SetMinimumBalance, 100);
         Apply(SessionAction.Hire, (long)EmployeeRole.Buyer);
+        Check(ShopPanel.Read(EmployeeRole.Buyer) == "Бюджет 350" && ShopPanel.Read(EmployeeRole.Picker) == null,
+            "buyer activity only, without opening the computer");
         Apply(SessionAction.Hire, (long)EmployeeRole.Picker);
+        Check(ShopPanel.Read(EmployeeRole.Buyer) == "Бюджет 350" && ShopPanel.Read(EmployeeRole.Picker) == "Ждёт заказ",
+            "independent activities on the same runtime");
         var host = bridge.Host!;
         int wages = 0, orders = 0;
         bool Pay(long amount) { wages++; return true; }
         Check(host.TryPay(EmployeeRole.Buyer, 7, 100, Pay), "first payroll");
+        // The real StaffController publishes the new roster version after payroll.
+        bridge.Publish();
         float cash = 10;
         bool Buy(SessionHost owner, long transit)
         {
@@ -81,6 +88,9 @@ internal static class Checkpoints
 
         game.OnSaveRequested!.Invoke();
         Apply(SessionAction.SetDailyBudget, 999);
+        Check(ShopPanel.Read(EmployeeRole.Buyer) == "Бюджет 999" && ShopPanel.Read(EmployeeRole.Picker) == "Ждёт заказ" &&
+            Trace.Hires == 2 && Trace.Events.Count(e => e == "buyer created") == 1,
+            "refreshing staff does not recreate workers or repeat hiring");
         PickHistory.For(host.Roster.Ledger).Complete(ticket);
         File.WriteAllText(file, "checkpoint");
         game.OnSaveFinished!.Invoke();
@@ -89,8 +99,12 @@ internal static class Checkpoints
         game.LoadLast();
         Check(!plugin.CanPurchase(), "reload blocks checkout immediately");
         runtime.Update();
-        Check(bridge.Current == null && bridge.Pending == null && RackController.Layout == null,
+        Check(bridge.Current == null && bridge.Pending == null && RackController.Layout == null &&
+            ShopPanel.Read(EmployeeRole.Buyer) == null && ShopPanel.Read(EmployeeRole.Picker) == null,
             "same-room reload drops old actions and visuals");
+        runtime.Update();
+        Check(bridge.Current == null && !plugin.CanPurchase(), "old loaded flag cannot resume an unfinished load");
+        game.OnSaveLoaded!.Invoke();
         runtime.Update();
         var restored = bridge.Host!;
         var state = restored.Snapshot();
@@ -98,6 +112,9 @@ internal static class Checkpoints
             state.UnloadingLimit == 24 && state.DailyBudget == 350 && state.MinimumBalance == 100 &&
             state.Roster.BuyerHired && state.Roster.PickerHired && Trace.Hires == 2,
             "snapshot taken before later actions, with no rehire");
+        Check(ShopPanel.Read(EmployeeRole.Buyer) == "Бюджет 350" && ShopPanel.Read(EmployeeRole.Picker) == "Ждёт заказ",
+            "restored workers publish fresh activity");
+        Console.WriteLine("PASS runtime activity routing, refresh, reset and restore without rehire");
         Check(!restored.TryPay(EmployeeRole.Buyer, 7, 100, Pay) && wages == 1 &&
             !Buy(restored, 5) && !Buy(restored, 0) && orders == 1 && cash == 8,
             "paid period and spent budget preserved");
@@ -122,8 +139,7 @@ internal static class Checkpoints
         Trace.FailCapture = false;
         using (File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
         {
-            game.OnSaveRequested.Invoke();
-            game.OnSaveFinished.Invoke();
+            game.Save();
             Check(ShopPanel.Notice()?.Contains("не записан") == true, "unavailable storage warning");
             Reload();
             Check(!plugin.CanPurchase() && bridge.Current == null && ShopPanel.Notice()?.Contains("недоступно") == true,
@@ -151,7 +167,9 @@ internal static class Checkpoints
         runtime.Update();
         runtime.Update();
         Check(bridge.Current is { DailyBudget: 0, OrderLimit: 3, Roster.BuyerHired: false } &&
-            !RackController.Layout!.HasChoices && ShopPanel.Review() == null, "fresh shop in occupied slot");
+            !RackController.Layout!.HasChoices && ShopPanel.Review() == null &&
+            ShopPanel.Read(EmployeeRole.Buyer) == null && ShopPanel.Read(EmployeeRole.Picker) == null,
+            "fresh shop in occupied slot");
         game.OnSaveRequested.Invoke();
         game.OnSaveFinished.Invoke();
         Check(good.SequenceEqual(File.ReadAllBytes(path)), "new shop cannot replace untouched checkpoint");
@@ -160,9 +178,73 @@ internal static class Checkpoints
         game.OnSaveFinished.Invoke();
         Reload();
         Check(bridge.Current?.DailyBudget == 0 && ShopPanel.Notice() == null, "fresh first confirmed save");
+        var first = PickHistory.For(bridge.Host!.Roster.Ledger);
+        game.OnSaveRequested.Invoke();
+        var loose = new PickCheckpoint(PickStage.Loose);
+        loose.Lines.Add(3, (2, 1));
+        first.Record(ticket, loose);
+        File.WriteAllText(file, "first withdrawal during save");
+        game.OnSaveFinished.Invoke();
+        Check(ShopPanel.Notice() == null, "first withdrawal captured");
+        Reload();
+        var afterPick = PickHistory.For(bridge.Host!.Roster.Ledger);
+        afterPick.Review(ticket);
+        Check(afterPick.Touched(ticket) && afterPick.Pending(ticket)?.Stage == PickStage.Review &&
+            ShopPanel.Review() == 42 && !bridge.Host.Roster.Ledger.Uncertain,
+            "first withdrawal of one of two units during save cannot be repeated on reload");
+
+        var sealedBag = new PickCheckpoint(PickStage.Sealed);
+        sealedBag.Lines.Add(3, (2, 2));
+        var unrelated = new PickTicket(42, 8, 9);
+        var completed = new PickTicket(43, 7, 9);
+        var newDuringSave = new PickTicket(44, 7, 9);
+        afterPick.Record(ticket, sealedBag);
+        afterPick.Record(unrelated, sealedBag);
+        afterPick.Mark(completed);
+        afterPick.Complete(completed);
+        game.OnSaveRequested.Invoke();
+        afterPick.Complete(ticket);
+        afterPick.Record(newDuringSave, sealedBag);
+        afterPick.Complete(newDuringSave);
+        File.WriteAllText(file, "handover during save");
+        game.OnSaveFinished.Invoke();
+        Reload();
+        var afterHandover = PickHistory.For(bridge.Host!.Roster.Ledger);
+        Check(afterHandover.Pending(ticket)?.Stage == PickStage.Review &&
+            afterHandover.Pending(newDuringSave)?.Stage == PickStage.Review &&
+            afterHandover.Pending(unrelated)?.Stage == PickStage.Sealed &&
+            afterHandover.Pending(unrelated)?.Lines[3] == (2, 2) &&
+            afterHandover.Touched(completed) && afterHandover.Pending(completed) == null &&
+            !afterHandover.Touched(new PickTicket(45, 7, 9)) && !bridge.Host.Roster.Ledger.Uncertain,
+            "handover during save invalidates only disputed tickets, including newly completed orders");
+        Check(afterPick.Pending(ticket) == null, "checkpoint review does not mutate live history");
+        Console.WriteLine("PASS first withdrawal and handover during save, unrelated sealed and completed tickets preserved");
         File.WriteAllText(file, "checkpoint");
         Reload();
         Check(bridge.Current?.DailyBudget == 350 && Trace.Hires == 2, "rollback restores correct shop");
+        // A charge racing native serialization could leave either balance
+        // on disk. A new digest says nothing about which balance was written.
+        foreach (int nativeBalance in new[] { 875, 900 })
+        {
+            int balance = 900, debits = 0;
+            bool Charge(long amount) { balance -= (int)amount; debits++; return true; }
+            game.OnSaveRequested.Invoke();
+            Check(bridge.Host!.TryPay(EmployeeRole.Buyer, 8, 25, Charge), "pay while saving");
+            bridge.Publish();
+            File.WriteAllText(file, "day 8, balance " + nativeBalance);
+            game.OnSaveFinished.Invoke();
+            Reload();
+            balance = nativeBalance;
+            Check(bridge.Host!.Roster.Ledger.Uncertain && bridge.Current?.Roster.BuyerPaidPeriod == 7 &&
+                ShopPanel.Notice()?.Contains("Сверьте") == true &&
+                !bridge.Host.TryPay(EmployeeRole.Buyer, 8, 25, Charge) && balance == nativeBalance && debits == 1,
+                "ambiguous payroll requires review, no replay or invented paid period");
+            File.WriteAllText(file, "checkpoint");
+            Reload();
+            Check(!bridge.Host!.Roster.Ledger.Uncertain && bridge.Current?.Roster.BuyerPaidPeriod == 7,
+                "review is limited to the affected checkpoint");
+        }
+        Console.WriteLine("PASS payroll during save with either native balance, no repeated debit, isolated review");
         Apply(SessionAction.SetDailyBudget, 123);
         var ledger = bridge.Host!.Roster.Ledger;
         for (int i = 0; i < 65536 && !ledger.HistoryFull; i++)

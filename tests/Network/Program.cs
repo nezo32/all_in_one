@@ -66,7 +66,7 @@ peer.AcceptFrom(1, broadcast);
 peer.AcceptFrom(3, receipt);
 peer.AcceptFrom(1, SessionReply.Encode(Guid.NewGuid(), CommandResult.Applied, master.State));
 var inconsistent = (byte[])receipt.Clone();
-inconsistent[22 + 29] = 61; // v1 reply prefix and snapshot header precede OrderLimit
+inconsistent[22 + 29] = 61; // Reply prefix and snapshot header precede OrderLimit
 peer.AcceptFrom(1, inconsistent);
 var contradictory = (byte[])receipt.Clone();
 contradictory[22 + 33] = 81; // Same version and requested value, different unloading limit.
@@ -112,8 +112,12 @@ peer.Frame();
 Check(peer.Refreshing && results.Count == 1, "Delayed response falsely confirmed action");
 now += 3001;
 peer.Frame();
-Check(peer.Take(1).SequenceEqual(read), "Read retry changed identity");
-master.AcceptFrom(2, read);
+var retry = peer.Take(1);
+Check(SessionReply.TryRequest(retry, out var retryId) && retryId != readId, "Read retry reused a nonce");
+peer.AcceptFrom(1, SessionReply.Encode(readId, null, master.State));
+peer.Frame();
+Check(peer.Refreshing && !peer.HasFreshSnapshot, "Superseded reply released the new read");
+master.AcceptFrom(2, retry);
 master.Frame();
 peer.AcceptFrom(1, master.Take(2));
 peer.Frame();
@@ -228,7 +232,7 @@ Check(PhotonAuthority.IsLocalMaster && online.SessionId != solo.SessionId && onl
     "Solo leaked into multiplayer");
 var handle = NetworkingClient.Handlers.Single();
 var hireData = SessionCodec.Encode(new SessionCommand(online.SessionId, online.Version, Guid.NewGuid(),
-    SessionAction.Hire, (long)EmployeeRole.Buyer));
+    SessionAction.Hire, (long)EmployeeRole.Buyer, 10000, 2500));
 handle.Invoke(new(175, 2, new Il2CppStructArray<byte>(hireData)));
 Array.Clear(hireData); // PUN may recycle event buffers before Update.
 bridge.Update(() => true);
@@ -243,7 +247,7 @@ CurrentRoom = new Room(2);
 bridge.Update(() => true);
 Check(original.Handlers.Count == 0 && bridge.IsHost && creations == 3, "New room could not start");
 var latest = bridge.Current!.Value;
-var intent = new SessionCommand(latest.SessionId, latest.Version, Guid.NewGuid(), SessionAction.Hire, 0);
+var intent = new SessionCommand(latest.SessionId, latest.Version, Guid.NewGuid(), SessionAction.Hire, 0, 10000, 2500);
 Check(bridge.Submit(intent), "Pending host action");
 var interrupted = new List<Guid>();
 bridge.Uncertain += interrupted.Add;
@@ -283,6 +287,7 @@ Check(NetworkingClient.Handlers.Count == 0, "Photon subscription leaked");
 Console.WriteLine("PASS Photon authority, pooled packet, targeted reply, migration, room recovery and cleanup");
 
 Restoration.Run();
+Freshness.Run();
 
 sealed class Endpoint : SessionChannel
 {
@@ -292,7 +297,8 @@ sealed class Endpoint : SessionChannel
     public Endpoint(Func<SessionHost> host, Func<long> clock) : base(host, () => (60, 80, 2000, 700), clock) { }
     public SessionSnapshot State => Current ?? throw new InvalidOperationException("Missing state");
     public SessionCommand Command(SessionAction action, long value) =>
-        new(State.SessionId, State.Version, Guid.NewGuid(), action, value);
+        new(State.SessionId, State.Version, Guid.NewGuid(), action, value,
+            action == SessionAction.Hire ? 10000 : 0, action == SessionAction.Hire ? 2500 : 0);
     public void Join(int self, int master) => Enter(self, master);
     public void Exit() => Leave();
     public void Frame() => Tick();

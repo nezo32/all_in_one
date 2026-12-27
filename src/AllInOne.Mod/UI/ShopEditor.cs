@@ -13,10 +13,12 @@ internal sealed class ShopEditor : IDisposable
 {
     private const string Applied = "Применено в магазине. Прогресс записывается при сохранении игры.";
     private const string Updated = "Применено. Магазин уже обновлён.";
+    private const string Blocked = "Платёж не подтверждён. Сверьте штат и баланс. Наём приостановлен.";
     private readonly SessionChannel bridge;
     private readonly Func<EmployeeRole, Quote?> quote;
     private long version;
-    private Guid? sent;
+    private SessionCommand? sent;
+    private (Guid Shop, bool Staff)? review;
     private string message = "";
 
     public ShopEditor(SessionChannel bridge, Func<EmployeeRole, Quote?> quote)
@@ -36,11 +38,23 @@ internal sealed class ShopEditor : IDisposable
     public string Text { get; set; } = "";
     public bool IsLimit => Editing is SessionAction.SetOrderLimit or SessionAction.SetUnloadingLimit;
     public bool Conflict => Editing.HasValue && version != bridge.Current?.Version;
-    public bool Busy => bridge.Current == null || bridge.Pending.HasValue || bridge.Refreshing;
+    public bool Busy => !bridge.HasFreshSnapshot || bridge.Pending.HasValue;
     public bool CanRefresh => !bridge.Pending.HasValue && !Confirming.HasValue;
-    public string Status => bridge.Current == null ? ""
-        : bridge.Pending.HasValue ? "Ждём ответа…"
-        : bridge.Refreshing ? "Проверяем состояние магазина…" : message;
+    public string HiringStatus => !Busy && bridge.Current is { PaymentBlocked: true } ? Blocked : Status;
+    public Quote? Price(EmployeeRole role) => bridge.Current is { PaymentBlocked: false } ? quote(role) : null;
+    public string Status
+    {
+        get
+        {
+            if (bridge.Current is not { } state) return "";
+            if (bridge.Pending.HasValue) return "Ждём ответа…";
+            if (!bridge.HasFreshSnapshot) return "Проверяем состояние магазина…";
+            if (state.PaymentBlocked && message.Length == 0) return Blocked;
+            if (message.Length > 0 || review is not { } check || check.Shop != state.SessionId) return message;
+            return check.Staff ? "Ответ не получен. Сверьте штат и баланс магазина."
+                : "Ответ не получен. Проверьте настройки магазина.";
+        }
+    }
 
     public static long Value(SessionSnapshot state, SessionAction field) => field switch
     {
@@ -71,7 +85,8 @@ internal sealed class ShopEditor : IDisposable
     {
         if (Busy || Editing.HasValue || Confirming.HasValue || bridge.Current is not { } state) return;
         bool hired = Hired(state, role);
-        Offer = hired ? null : quote(role);
+        if (!hired && state.PaymentBlocked) { message = Blocked; return; }
+        Offer = hired ? null : Price(role);
         if (!hired && !Offer.HasValue) { message = "Данные сотрудника пока недоступны."; return; }
         Confirming = role;
         version = state.Version;
@@ -82,7 +97,7 @@ internal sealed class ShopEditor : IDisposable
     {
         // A confirmation without an offer is strictly a dismissal, never a hire.
         if (Confirming is { } role && (bridge.Current is not { } state || version != state.Version ||
-            Hired(state, role) != (Offer == null) || (Offer.HasValue && Offer != quote(role))))
+            Hired(state, role) != (Offer == null) || (Offer.HasValue && Offer != Price(role))))
         {
             Cancel();
             message = "Условия изменились. Проверьте данные сотрудника.";
@@ -92,6 +107,7 @@ internal sealed class ShopEditor : IDisposable
     public void Refresh()
     {
         if (!CanRefresh) return;
+        if (bridge.HasFreshSnapshot) review = null;
         message = "";
         bridge.Refresh();
     }
@@ -146,14 +162,16 @@ internal sealed class ShopEditor : IDisposable
             action = Hired(state, role) ? SessionAction.Fire : SessionAction.Hire;
             value = (long)role;
         }
-        var command = new SessionCommand(state.SessionId, shownVersion, Guid.NewGuid(), action, value);
+        var command = new SessionCommand(state.SessionId, shownVersion, Guid.NewGuid(), action, value,
+            Offer?.Cost ?? 0, Offer?.Wage ?? 0);
         if (!bridge.Submit(command))
         {
             if (Confirming.HasValue) Cancel();
             message = "Не удалось отправить. Обновите данные.";
             return false;
         }
-        sent = command.CommandId;
+        sent = command;
+        review = null;
         Confirming = null;
         Offer = null;
         message = "";
@@ -162,13 +180,14 @@ internal sealed class ShopEditor : IDisposable
 
     private void OnSnapshot(SessionSnapshot state)
     {
+        if (review?.Shop != state.SessionId) review = null;
         if (Confirming.HasValue) CheckOffer();
         else message = message == Applied ? Updated : "";
     }
 
     private void Complete(Guid id, CommandResult result, long acknowledged)
     {
-        if (id != sent) return;
+        if (id != sent?.CommandId) return;
         sent = null;
         if (result is CommandResult.Applied or CommandResult.Duplicate) Cancel();
         message = result switch
@@ -178,16 +197,22 @@ internal sealed class ShopEditor : IDisposable
             CommandResult.Conflict => "Магазин обновлён. Проверьте текущие значения.",
             CommandResult.Duplicate => "Проверьте текущее состояние магазина.",
             CommandResult.Busy => "Магазин занят. Повторите после обновления.",
+            CommandResult.TermsChanged => "Цена или ставка изменилась. Проверьте условия найма ещё раз.",
+            CommandResult.StaffUnavailable => "Не удалось разместить сотрудника. Проверьте проходы в магазине.",
+            CommandResult.InsufficientFunds => "В магазине недостаточно денег для найма.",
+            CommandResult.PaymentBlocked => Blocked,
             _ => "Изменение не принято."
         };
     }
 
     private void Uncertain(Guid id)
     {
-        if (id != sent) return;
+        if (sent is not { } command || id != command.CommandId) return;
         sent = null;
         Cancel();
-        message = "Ответ не получен. Проверьте текущее состояние магазина.";
+        // A read restores the roster, but cannot prove whether this operation was paid.
+        // Keep the warning across reset and redraw only for the originating shop.
+        review = (command.SessionId, command.Action is SessionAction.Hire or SessionAction.Fire);
     }
 
     private void Reset()

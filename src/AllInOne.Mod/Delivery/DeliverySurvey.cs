@@ -9,12 +9,17 @@ internal static class DeliverySurvey
 {
     // The physics and NavMesh queries run on the game thread. Bound the work even
     // for malformed scene extents. No game objects are changed by surveying.
-    private const int MaxCells = 4096;
+    public const int MaxCells = 4096;
     public const int AisleMm = 900;
 
     public static Landing[]? Plan(int count, int sideMm, int columns, int rows,
-        Func<int, int, Landing?> inspect)
+        Func<int, int, Landing?> inspect) => Plan(count, sideMm, columns, rows, inspect, out _, out _);
+
+    public static Landing[]? Plan(int count, int sideMm, int columns, int rows,
+        Func<int, int, Landing?> inspect, out int probes, out int best,
+        Func<Landing[], bool>? accessible = null, (int X, int Z) prior = default)
     {
+        probes = best = 0;
         if (count <= 0 || sideMm <= 0 || sideMm > int.MaxValue / MaxCells - AisleMm ||
             columns <= 0 || rows <= 0 ||
             count > MaxCells || (long)columns * rows < count) return null;
@@ -23,16 +28,29 @@ internal static class DeliverySurvey
         // must not hide usable ground one step away from the marker.
         int stride = sideMm + AisleMm;
         var result = new Landing[count];
-        int found = 0, probes = 0;
-        foreach (var (x, z) in Outwards(columns, rows))
+        // A marker near a kerb can put the whole grid astride the only usable
+        // strip. Try half cells, then quarter rows under the same budget.
+        // A row includes the aisle, so its phase matters even on a wide lot.
+        // Keep grids independent so boxes and aisles cannot overlap.
+        for (int phase = -1; phase < 8; ++phase)
         {
-            var point = inspect(Offset(x) * sideMm, Offset(z) * stride);
-            if (point != null)
+            int dx = phase < 0 ? prior.X : (phase & 1) != 0 ? sideMm / 2 : 0;
+            int dz = phase < 0 ? prior.Z :
+                (phase / 2) switch { 1 => stride / 2, 2 => stride / 4, 3 => -stride / 4, _ => 0 };
+            if (phase >= 0 && (dx, dz) == prior) continue;
+            int found = 0;
+            foreach (var (x, z) in Outwards(columns, rows))
             {
+                if (probes == MaxCells) return null;
+                ++probes;
+                var point = inspect(Offset(x) * sideMm + dx, Offset(z) * stride + dz);
+                if (point == null) continue;
                 result[found++] = point.Value;
-                if (found == count) return result;
+                best = Math.Max(best, found);
+                if (found != count) continue;
+                if (accessible == null || accessible(result)) return result;
+                break;
             }
-            if (++probes == MaxCells) break;
         }
         return null;
     }

@@ -9,7 +9,11 @@ public enum SessionAction : byte
     Hire = 5, Fire = 6
 }
 
-public enum CommandResult { Invalid, Applied, Conflict, Duplicate, Rejected, Busy }
+public enum CommandResult
+{
+    Invalid, Applied, Conflict, Duplicate, Rejected, Busy, TermsChanged, StaffUnavailable, InsufficientFunds,
+    PaymentBlocked
+}
 
 /// <summary>Use a new ID for each intent. Retransmissions must preserve the entire command.</summary>
 public readonly struct SessionCommand
@@ -19,17 +23,23 @@ public readonly struct SessionCommand
     public Guid CommandId { get; }
     public SessionAction Action { get; }
     public long Value { get; }
+    public long HiringCost { get; }
+    public long DailyWage { get; }
 
-    public SessionCommand(Guid sessionId, long expectedVersion, Guid commandId, SessionAction action, long value)
+    public SessionCommand(Guid sessionId, long expectedVersion, Guid commandId, SessionAction action, long value,
+        long hiringCost = 0, long dailyWage = 0)
     {
         SessionId = sessionId;
         ExpectedVersion = expectedVersion;
         CommandId = commandId;
         Action = action;
         Value = value;
+        HiringCost = hiringCost;
+        DailyWage = dailyWage;
     }
 
     public bool IsValid => SessionId != Guid.Empty && ExpectedVersion >= 0 && CommandId != Guid.Empty &&
+        (Action == SessionAction.Hire ? HiringCost > 0 && DailyWage > 0 : HiringCost == 0 && DailyWage == 0) &&
         Value >= 0 && (Action switch
         {
             SessionAction.SetOrderLimit or SessionAction.SetUnloadingLimit => Value <= int.MaxValue,
@@ -50,9 +60,10 @@ public readonly struct SessionSnapshot
     public long DailyBudget { get; }
     public long MinimumBalance { get; }
     public RosterSnapshot Roster { get; }
+    public bool PaymentBlocked { get; }
 
     internal SessionSnapshot(Guid sessionId, long version, int orderLimit, int unloadingLimit,
-        long dailyBudget, long minimumBalance, RosterSnapshot roster)
+        long dailyBudget, long minimumBalance, RosterSnapshot roster, bool paymentBlocked = false)
     {
         SessionId = sessionId;
         Version = version;
@@ -61,6 +72,7 @@ public readonly struct SessionSnapshot
         DailyBudget = dailyBudget;
         MinimumBalance = minimumBalance;
         Roster = roster;
+        PaymentBlocked = paymentBlocked;
     }
 
     internal bool IsValid => SessionId != Guid.Empty && Version >= 0 && OrderLimit >= 0 &&

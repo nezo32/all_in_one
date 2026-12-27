@@ -14,25 +14,28 @@ internal readonly record struct PickTicket(int Id, int Day, float Time)
 
 internal sealed class PickReservation
 {
-    private bool requested;
+    private long? requestedAt;
+    public bool Requested => requestedAt.HasValue;
 
     public bool Available(bool claimed, bool offline, Func<bool> soleWorker) =>
-        !claimed && (!requested || offline || soleWorker());
+        !claimed && (!requestedAt.HasValue || offline || soleWorker());
+
+    public bool AwaitingConfirmation(long now) => requestedAt is long sent && now - sent < 5000;
 
     // A send is not a confirmation. Wait at least one scan and require the
     // host's working set to contain exactly this worker before taking stock.
-    public bool Reserve(Action register)
+    public bool Reserve(Action register, long now = 0)
     {
-        if (requested) return true;
-        requested = true;
+        if (requestedAt.HasValue) return true;
+        requestedAt = now;
         register();
         return false;
     }
 
     public bool Release()
     {
-        if (!requested) return false;
-        requested = false;
+        if (!requestedAt.HasValue) return false;
+        requestedAt = null;
         return true;
     }
 }

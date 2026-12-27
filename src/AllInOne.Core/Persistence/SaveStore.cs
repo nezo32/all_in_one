@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Security;
+using System.Text;
 
 namespace AllInOne.Core.Persistence;
 
@@ -22,41 +23,78 @@ public sealed class SaveStore
 
     public SaveRead Load(SaveKey key, out ShopState? state)
     {
-        lock (Gate)
+        lock (Gate) return Inspect(key, out state, out _);
+    }
+
+    private SaveRead Inspect(SaveKey key, out ShopState? state, out bool interrupted)
+    {
+        state = null;
+        interrupted = false;
+        if (File.Exists(directory)) return SaveRead.Unavailable;
+        string path = PathFor(key);
+        var primary = Read(path, key, out var current);
+        var backup = Read(path + ".bak", key, out var mirror);
+        // An interrupted upgrade may leave a newer schema in either copy.
+        if (primary == SaveRead.Unsupported || backup == SaveRead.Unsupported) return SaveRead.Unsupported;
+        if (primary == SaveRead.Unavailable || backup == SaveRead.Unavailable) return SaveRead.Unavailable;
+
+        // Removing the undo file commits both copies. After a crash before
+        // that point, neither newly published copy is authoritative.
+        var undo = Read(path + ".rollback", key, out var previous, undo: true);
+        if (undo != SaveRead.Missing)
         {
-            if (File.Exists(directory))
-            {
-                state = null;
-                return SaveRead.Unavailable;
-            }
-            string path = PathFor(key);
-            var primary = Read(path, key, out state);
-            if (primary != SaveRead.Invalid && primary != SaveRead.Missing) return primary;
-            var backup = Read(path + ".bak", key, out state);
-            return backup switch
-            {
-                SaveRead.Loaded => SaveRead.Recovered,
-                SaveRead.Missing => primary,
-                _ => backup
-            };
+            interrupted = true;
+            if (undo != SaveRead.Loaded) return undo;
+            state = previous;
+            return previous == null ? SaveRead.Missing : SaveRead.Recovered;
         }
+        if (primary == SaveRead.Loaded)
+        {
+            state = current;
+            return SaveRead.Loaded;
+        }
+        state = mirror;
+        return backup == SaveRead.Loaded ? SaveRead.Recovered :
+            backup == SaveRead.Missing ? primary : backup;
     }
 
     public bool Save(SaveKey key, ShopState state)
     {
         lock (Gate)
         {
-            if (state == null || Load(key, out _) is SaveRead.Invalid or SaveRead.Unavailable or SaveRead.Unsupported)
+            if (state == null || Inspect(key, out var old, out var interrupted)
+                is SaveRead.Invalid or SaveRead.Unavailable or SaveRead.Unsupported)
                 return false;
             try
             {
                 byte[] data = SaveCodec.Encode(key, state);
                 Directory.CreateDirectory(directory);
                 string path = PathFor(key);
-                // Mirror the same generation, not an older ledger that could replay a payment.
-                // Publish the primary last. Readers always prefer a valid primary.
-                Publish(path + ".bak", data);
-                Publish(path, data);
+                string undo = path + ".rollback";
+                // Flush a verified old generation (or a key-specific absence
+                // marker on first save) before changing either public file.
+                byte[] prior = old == null ? MissingMarker(key) : SaveCodec.Encode(key, old);
+                if (!interrupted) Publish(undo, prior, replace: false);
+                bool swapped = false;
+                try
+                {
+                    Publish(path, data);
+                    swapped = true;
+                    Publish(path + ".bak", data);
+                }
+                catch
+                {
+                    // Restore the old primary if the mirror was locked. If
+                    // rollback itself fails, the undo file still wins on load.
+                    if (swapped)
+                    {
+                        if (old == null) File.Delete(path);
+                        else Publish(path, prior);
+                    }
+                    if (!interrupted) File.Delete(undo);
+                    throw;
+                }
+                File.Delete(undo);
                 return true;
             }
             catch (Exception error) when (StorageFailure(error) || error is InvalidDataException or ArgumentException)
@@ -66,7 +104,9 @@ public sealed class SaveStore
         }
     }
 
-    private static void Publish(string path, byte[] data)
+    private static byte[] MissingMarker(SaveKey key) => Encoding.ASCII.GetBytes("Absent:" + key.Token);
+
+    private static void Publish(string path, byte[] data, bool replace = true)
     {
         string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
@@ -76,24 +116,28 @@ public sealed class SaveStore
                 file.Write(data, 0, data.Length);
                 file.Flush(true);
             }
-            if (File.Exists(path)) File.Replace(temp, path, null);
+            if (replace && File.Exists(path)) File.Replace(temp, path, null);
             else File.Move(temp, path);
         }
-        finally
+        catch
         {
             File.Delete(temp);
+            throw;
         }
     }
 
-    private static SaveRead Read(string path, SaveKey key, out ShopState? state)
+    private static SaveRead Read(string path, SaveKey key, out ShopState? state, bool undo = false)
     {
         state = null;
         try
         {
             using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-            if (file.Length == 0 || file.Length > SaveCodec.MaxSize) return SaveRead.Invalid;
             using var reader = new BinaryReader(file);
+            if (file.Length >= 8 && SaveCodec.UnknownVersion(reader)) return SaveRead.Unsupported;
+            if (file.Length == 0 || file.Length > SaveCodec.MaxSize) return SaveRead.Invalid;
+            file.Position = 0;
             byte[] data = reader.ReadBytes((int)file.Length);
+            if (undo && data.AsSpan().SequenceEqual(MissingMarker(key))) return SaveRead.Loaded;
             return SaveCodec.Decode(key, data, out state);
         }
         catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)

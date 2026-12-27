@@ -76,6 +76,19 @@ Check(DeliverySurvey.Plan(1, side, int.MaxValue, int.MaxValue,
 Check(DeliverySurvey.Plan(1, int.MaxValue, 2, 2, Probe) == null, "invalid spacing");
 Console.WriteLine("PASS bounded outward search, wide blocked row, narrow and uneven lots");
 
+var shifted = DeliverySurvey.Plan(2, side, 5, 5, (x, z) => z == -stride / 2 &&
+    Math.Abs(x) == side / 2 ? new Landing(x, 0, z) : null, out probes, out var best);
+Check(shifted is { Length: 2 } && best == 2 && probes <= 100, "two-axis grid shift");
+Check(DeliverySurvey.Plan(2, side, 5, 5, (x, z) => x == 0 && (z == 0 || z == stride / 2)
+    ? new Landing(x, 0, z) : null, out probes, out best) == null && best == 1 && probes == 200,
+    "overlapping phases mixed");
+Check(DeliverySurvey.Plan(1, side, 50, 50, (_, _) => null, out probes, out best) == null &&
+    probes == 4096 && best == 0, "shifted search multiplied budget");
+Check(DeliverySurvey.Plan(3, side, 3, 3, (x, z) => new Landing(x, 0, z), out probes,
+    out best, cells => cells[0].Z != 0, (3, 0)) is { Length: 3 } && probes == 12,
+    "route rejection did not advance from prior to alternate grids");
+Console.WriteLine("PASS shifted layouts remain independent and share one probe budget");
+
 var order = new DeliveryManifest();
 order.Existing(44);
 Check(order.Add(2, 1, 12, 1) && order.Add(2, 1, 12, 1) && order.Add(3, 1, 5, 2), "cart");
@@ -89,3 +102,4 @@ Check(order.Claim(45, 2, 12, 1, -1, -1) && !order.Claim(45, 2, 12, 1, -1, -1) &&
     order.Claim(46, 3, 5, 2, -1, -1) && order.Claim(47, 2, 12, 1, -1, -1) &&
     !order.Claim(48, 2, 12, 1, -1, -1) && order.Placed == order.Total, "batch accounting");
 Console.WriteLine("PASS current purchase only, repeated lines, UID, view, slot, product, pack and size");
+HostTests.Run();

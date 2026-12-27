@@ -1,0 +1,286 @@
+extern alias unity;
+
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using AllInOne.Mod.Delivery;
+using AllInOne.Mod.Network;
+using HarmonyLib;
+using Photon.Pun;
+using unity::UnityEngine;
+using unity::UnityEngine.AI;
+
+static class HostTests
+{
+    delegate void Begin(DeliveryManager manager, CartData cart, ref bool state);
+    delegate void Place(NetworkObjectGenerator generator, ref Vector3 point, Quaternion rotation,
+        BoxData box, int view, int slot);
+    static T Hook<T>(string name) where T : Delegate =>
+        AccessTools.Method(typeof(DeliveryController), name).CreateDelegate<T>();
+
+    public static void Run()
+    {
+        var begin = Hook<Begin>("Begin");
+        var place = Hook<Place>("Place");
+        var end = Hook<Action<bool>>("End");
+        List<string> log = [];
+        using var controller = new DeliveryController(() => true, log.Add);
+        controller.Update();
+        int uid = 1;
+        var street = StorageStreet.Instance;
+        var catalog = IDManager.Instance;
+        var prefab = catalog.Boxes[0].BoxPrefab;
+        void Check(bool ok, string test)
+        {
+            if (!ok) throw new Exception(test + " " + string.Join(" / ", log));
+        }
+
+        bool Open(int count, bool mixed = false)
+        {
+            log.Clear();
+            bool state = false;
+            var cart = new CartData { ProductInCarts = [new(0, count)] };
+            if (mixed) cart.FurnituresInCarts.Add(new(4, 1));
+            begin(DeliveryManager.Instance, cart, ref state);
+            return state;
+        }
+
+        BoxData Spawn(bool expected, int? known = null, int view = -1, int slot = -1,
+            BoxSize size = BoxSize.Standard)
+        {
+            var point = new Vector3(111, 222, 333);
+            var box = new BoxData { UID = known ?? uid++, Size = size, ProductID = (int)size };
+            place(NetworkObjectGenerator.Instance, ref point, Quaternion.identity, box, view, slot);
+            if (!expected)
+                Check(box.Transform == null && point.x == 111, "unexpected rewrite");
+            else
+            {
+                Check(box.Transform?.Position.Equals(point) == true && point.x != 111,
+                    "missing or inconsistent network position");
+                var shape = catalog.Boxes.Single(entry => entry.BoxSize == size).BoxPrefab;
+                var bounds = new Bounds(point, shape.Component?.size ?? shape.LocalBounds.size);
+                Check(street.IsWithinRestockableArea(bounds.min) &&
+                    street.IsWithinRestockableArea(bounds.max) &&
+                    street.Stock.All(old => !bounds.Intersects(old.Bounds)), "outside or overlapping");
+                Check(Math.Abs(bounds.min.y - .02f) < .001f, "box did not land on ground");
+                street.Stock.Add(new Box { Data = box, Bounds = bounds });
+                InventoryManager.Instance.Boxes.Add(box);
+            }
+            return box;
+        }
+
+        void Receive(int count)
+        {
+            var state = Open(count);
+            for (int i = 0; i < count; ++i) Spawn(true);
+            end(state);
+            Check(log.Single().Contains($"Assigned {count} "), "wrong batch accounting");
+        }
+
+        void EmptyStreet()
+        {
+            street.Stock.Clear();
+            InventoryManager.Instance.Boxes.Clear();
+        }
+
+        void Reject(string reason, bool mixed = false)
+        {
+            var state = Open(1, mixed);
+            Spawn(false);
+            end(state);
+            Check(log.Single().Contains(reason), "expected distinct rejection " + reason);
+            if (reason.EndsWith('='))
+                Check(!log.Single().Contains(reason + "0"), "missing rejection count " + reason);
+        }
+
+        street.m_RestockableArea = (10, 6);
+        foreach (var z in new[] { 0, .4f, -.4f })
+        foreach (int count in new[] { 49, 50, 51, 52 })
+        {
+            EmptyStreet();
+            DeliveryManager.Instance.m_DeliveryPosition.position = new Vector3(0, 0, z);
+            Receive(count);
+            var saved = street.Stock.Select(b => (b.Bounds, b.Data.UID)).ToArray();
+            if (count == 49) Receive(2);
+            if (count == 50) Receive(1);
+            if (count < 52) Receive(1);
+            Check(street.Stock.Count == 52 &&
+                saved.SequenceEqual(street.Stock.Take(count).Select(b => (b.Bounds, b.Data.UID))),
+                "offset marker lost an earlier box or a usable cell");
+        }
+        Console.WriteLine("PASS 10x6 lot, Z=0/+0.4/-0.4, 49 through 52 including 49+2 and 50+1+1");
+
+        EmptyStreet();
+        DeliveryManager.Instance.m_DeliveryPosition.position = new Vector3(.35f, 0, .4f);
+        Receive(52);
+        EmptyStreet();
+        DeliveryManager.Instance.m_DeliveryPosition.position = default;
+        InventoryManager.Instance.Boxes.Add(new BoxData { UID = uid++,
+            Transform = new TransformData(new Vector3(0, 4, 0), Quaternion.identity) });
+        Receive(52);
+        EmptyStreet();
+        EmployeeManager.HasInstance = false;
+        Receive(3);
+        Check(street.Stock.All(b => Math.Abs(b.Bounds.center.x) > .8f ||
+            Math.Abs(b.Bounds.center.z) > .8f), "blocked fallback route origin");
+        EmployeeManager.HasInstance = true;
+        Console.WriteLine("PASS two-axis marker, different floor and missing restocker post");
+
+        EmptyStreet();
+        Receive(1);
+        var pending = street.Stock.Single();
+        street.Stock.Clear(); // The UID and spawn transform arrive before street registration.
+        Receive(1);
+        Check(!pending.Bounds.Intersects(street.Stock.Single().Bounds) &&
+            InventoryManager.Instance.Boxes.Count == 2, "reused a pending inventory position");
+        pending.Data.Transform = new TransformData(new Vector3(float.NaN, 0, 0), Quaternion.identity);
+        Reject("Invalid pending");
+        street.Stock.Add(pending); // Live geometry takes precedence over obsolete inventory transforms.
+        Receive(1);
+        Console.WriteLine("PASS pending inventory bounds, invalid pose and live street precedence");
+
+        EmptyStreet();
+        street.m_RestockableArea = (.9f, 8);
+        var sideWall = new Bounds(new Vector3(.55f, 1, 0), new Vector3(.2f, 2, 8));
+        var otherWall = new Bounds(new Vector3(-.55f, 1, 0), new Vector3(.2f, 2, 8));
+        var endWall = new Bounds(new Vector3(0, 1, -4.1f), new Vector3(1.1f, 2, .2f));
+        Physics.Blocked = b => sideWall.Intersects(b) || otherWall.Intersects(b) || endWall.Intersects(b);
+        NavMesh.Route = (from, to) => from.z >= 4 && Math.Abs(to.x) < .05f;
+        bool trapped = Open(3);
+        for (int i = 0; i < 3; ++i) Spawn(false);
+        end(trapped);
+        Check(log.Single().Contains("cutOff=") && !log.Single().Contains("cutOff=0") &&
+            street.Stock.Count == 0, "batch sealed the only entrance");
+        Receive(1);
+        Reject("cutOff=");
+        EmptyStreet();
+        NavMesh.Route = (_, _) => true;
+        Physics.Blocked = _ => false;
+        NavMesh.Obstructed = (_, _) => true;
+        trapped = Open(3);
+        Spawn(false);
+        end(trapped);
+        Check(log.Single().Contains("cutOff="), "detour crossed a NavMesh gap");
+        NavMesh.Obstructed = (_, _) => false;
+        Receive(3);
+        Console.WriteLine("PASS single-entry batches, prior access, blocked and open side detours");
+
+        EmptyStreet();
+        street.m_RestockableArea = (20, 20);
+        Receive(50);
+        var old = street.Stock.Select(b => (b.Bounds, b.Data.UID)).ToArray();
+        street.Stock[0].Data.ProductCount = 3;
+        Receive(1);
+        Receive(1);
+        Check(street.Stock.Count == 52 && street.Stock[0].Data.ProductCount == 3 &&
+            old.SequenceEqual(street.Stock.Take(50).Select(b => (b.Bounds, b.Data.UID))), "old load changed");
+        Console.WriteLine("PASS host 50+1+1 network positions and partially filled previous load");
+
+        EmptyStreet();
+        Receive(49);
+        Receive(2);
+        var large = new Box { LocalBounds = new Bounds(default, new Vector3(.85f, .7f, .6f)) };
+        catalog.Boxes.Add(new BoxSO { BoxSize = BoxSize.Large, BoxPrefab = large });
+        var lanes = street.Stock.SelectMany(b => new[] { -1, 1 }.Select(d =>
+            new Bounds(b.Bounds.center + Vector3.forward * (d * (b.Bounds.extents.z + .45f)),
+                new Vector3(.7f, 2, .9f)))).ToArray();
+        bool state = false;
+        log.Clear();
+        begin(DeliveryManager.Instance, new CartData { ProductInCarts = [new(0, 2), new(1, 2)] }, ref state);
+        for (int i = 0; i < 2; ++i) { Spawn(true, size: BoxSize.Large); Spawn(true); }
+        end(state);
+        Check(log.Single().Contains("Assigned 4 ") && street.Stock.Count == 55 &&
+            street.Stock.Skip(51).All(box => lanes.All(lane => !box.Bounds.Intersects(lane))),
+            "new sizes blocked old aisles");
+        catalog.Boxes.RemoveAt(1);
+        Console.WriteLine("PASS host 49+2 then different sizes preserve both approaches to earlier loads");
+
+        EmptyStreet();
+        // The catalog points to a template whose runtime fields are initialized in Awake.
+        prefab.Size = BoxSize.Large;
+        prefab.LocalBounds = default;
+        prefab.Component = new BoxCollider(prefab.transform) { size = new Vector3(.45f, .4f, .45f) };
+        Receive(1);
+        prefab.Size = BoxSize.Standard;
+        prefab.LocalBounds = new Bounds(default, prefab.Component.size);
+        EmptyStreet();
+        street.m_RestockableArea = (.8f, .8f);
+        DeliveryManager.Instance.m_DeliveryPosition.position = new Vector3(.36f, 0, 0);
+        Receive(1);
+        Reject("blocked=");
+        EmptyStreet();
+        DeliveryManager.Instance.m_DeliveryPosition.position = default;
+        state = Open(2);
+        Spawn(false);
+        Spawn(false);
+        end(state);
+        Check(log.Single().Contains("best=1/2"), "layout leaked a partial plan");
+        NavMesh.Agent = catalog.m_Restockers[0].RestockerPrefab.m_NavmeshAgent.agentTypeID = 7;
+        NavMesh.Elevation = .16f;
+        NavMesh.Route = (from, to) => from.z == 8 && to.z < 0;
+        NavMesh.Corners = (from, to) => [from, new Vector3(1, from.y, 1), new Vector3(1, to.y, to.z), to];
+        Receive(1);
+        NavMesh.Corners = (from, to) => [from, to];
+        Console.WriteLine("PASS catalog collider, offset grid, raised custom restocker mesh and reverse aisle");
+        EmptyStreet();
+        NavMesh.Route = (_, _) => false;
+        Reject("route=");
+        NavMesh.Route = (_, _) => true;
+        NavMesh.Drift = .16f;
+        Reject("route=");
+        NavMesh.Drift = 0;
+        Physics.Floor = _ => null;
+        Reject("floor=");
+        Physics.Floor = p => p.x > .3f ? .06f : 0;
+        Reject("floor=");
+        Physics.Floor = _ => 0;
+        Physics.Blocked = _ => true;
+        Reject("blocked=");
+        Physics.Blocked = _ => false;
+        Reject("Mixed", mixed: true);
+        catalog.Boxes.Add(new());
+        Reject("Ambiguous");
+        catalog.Boxes.RemoveAt(1);
+        street.m_RestockableArea = (20, 20);
+        state = Open(4097);
+        Spawn(false);
+        end(state);
+        Check(log.Single().Contains("budget"), "missing planning bound");
+        Console.WriteLine("PASS route, floor, step, obstacle, mixed cart, ambiguous catalog and work budget");
+
+        state = Open(2);
+        Spawn(false, view: 8);
+        Spawn(false, slot: 1);
+        Spawn(true);
+        end(state);
+        Check(log.Single().Contains("1/2"), "partial delivery");
+        Spawn(false);
+        state = Open(1);
+        Spawn(false, known: street.Stock.Single().Data.UID);
+        end(state);
+        Check(log.Single().Contains("Unrecognized"), "replayed UID");
+        state = Open(1);
+        bool nested = Open(1);
+        Spawn(false);
+        end(nested);
+        Spawn(false);
+        end(state);
+        Check(!nested && log.Single().Contains("Nested"), "nested delivery stole the outer plan");
+        state = Open(2);
+        Spawn(true);
+        ++PhotonNetwork.CurrentRoom.Pointer;
+        Spawn(false);
+        end(state);
+        Check(log.Single().Contains("authority"), "stale room");
+        PhotonAuthority.IsLocalMaster = false;
+        controller.Update();
+        state = Open(1);
+        Spawn(false);
+        end(state);
+        Check(!state && log.Count == 0, "client opened a plan");
+        PhotonAuthority.IsLocalMaster = PhotonAuthority.IsOfflineRoom = true;
+        controller.Update();
+        Receive(1);
+        Console.WriteLine("PASS partial batch, restoration, replay, room change, client and offline recovery");
+    }
+}

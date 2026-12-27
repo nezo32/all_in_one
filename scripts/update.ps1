@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory)] [string] $GamePath,
     [Parameter(ParameterSetName = 'Update')] [string] $PackagePath = [IO.Path]::GetDirectoryName($PSScriptRoot),
     [Parameter(ParameterSetName = 'Update')] [string] $BackupRoot = "$env:LOCALAPPDATA\AllInOne\Updates",
+    [Parameter(ParameterSetName = 'Update')] [switch] $WaitForReceipt,
     [Parameter(ParameterSetName = 'Verify', Mandatory)] [string] $Verify,
     [Parameter(ParameterSetName = 'Rollback', Mandatory)] [string] $Rollback,
     [Parameter(ParameterSetName = 'Verify', Mandatory)]
@@ -23,8 +24,15 @@ $pinned = @{
     'GameAssembly.dll' = '10C762A3A9565D84698629CB00B172D285DF85A3FC1418285F50725525A7CB52'
     'Supermarket Simulator_Data/il2cpp_data/Metadata/global-metadata.dat' = 'D021CCC7B5F0DE451C8C833DAA6448AA8B0877D2051ABACD8F2E87503161AEF6'
     'winhttp.dll' = '0F39399EBA05DEA9419781187AE2A6B0555AFCDF1859F1319B6213BE7729013B'
+    'dotnet/coreclr.dll' = '04377968C540F704AAE92ECB0EC9BBFD5FDDFE226DFCA30AA3EEB52006A44FD8'
     'BepInEx/core/BepInEx.Core.dll' = '8C3FF9591881426EB4A271CDD1969EEC5B7E3F29F164EE070FBDDAED18A465AF'
     'BepInEx/core/BepInEx.Unity.IL2CPP.dll' = 'E46B8D51D34F09317897AD0797302055E193C5FDAD7DD2CAC8710C41C28A76B7'
+}
+# Exact Mod -> Core pairs accepted by the EXE, in order RC2, RC1 and 0.1.0.
+$supportedPairs = @{
+    '90B3311AB93BC3498C822200A613B57DD2A165942ACE2C0F5F65F3BAEA6B1E9D' = 'FBC5CA14BAD7365416C12CBA9B4D5EDD07D31A2FD27247748B0DB2CDC75A0ACF'
+    '177BB73D8BFCF7DF22010AF805072C6949E9A8236EF587376D0C6386756DFB10' = '01748BD36B98C4877B8AE3FE916B5158FE34E67E51A9AF89649C6BC7916209F6'
+    '3C205E454D815DA556FCA4977CD9B70996751AA82A16E1012B1AC6BDEB110945' = '3E92328BC25242511716E6B718F1D0D33B677F816B845E9F598BEB0B6B76067B'
 }
 
 function Assert-GameStopped {
@@ -115,6 +123,9 @@ function Get-PackagePair {
 function New-Snapshot {
     $after = Get-PackagePair
     $before = Get-Pair $target -Installed
+    if ($supportedPairs[$before['AllInOne.Mod.dll']] -ne $before['AllInOne.Core.dll']) {
+        throw 'Unsupported installed plugin pair.'
+    }
     $null = [IO.Directory]::CreateDirectory($backup)
     foreach ($dll in $plugins) {
         [IO.File]::Copy("$target/$dll", "$backup/$dll")
@@ -206,8 +217,15 @@ try {
     $identity = Get-GameIdentity
     if ($mode -eq 'Update') {
         $ManifestHash = New-Snapshot
-        Write-Host "Backup: $backup"
-        Write-Host "Manifest SHA-256: $ManifestHash"
+        if ($WaitForReceipt) {
+            # Keep the game lock while the EXE persists the original digest.
+            [Console]::WriteLine("update|$([IO.Path]::GetFileName($backup))|$ManifestHash")
+            if ([Console]::OpenStandardInput().ReadByte() -ne 1) { throw 'Setup receipt not confirmed.' }
+        }
+        else {
+            Write-Host "Backup: $backup"
+            Write-Host "Manifest SHA-256: $ManifestHash"
+        }
     }
     $plan = Read-Snapshot
     if ($mode -eq 'Rollback') { Restore-Snapshot }

@@ -54,14 +54,19 @@ try
     for (int i = 0; i < 100; i++) Check(binding.Update(true), "steady session");
     Check(game.SlotLookups == reads && loads.Count == 1, "no per-frame hashing");
     limit = 72;
-    game.OnSaveRequested!.Invoke();
-    limit = 73;
-    game.OnSaveFinished!.Invoke();
+    game.DuringSave = () => limit = 73;
+    game.Save();
+    game.DuringSave = null;
     Check(saves.Count == 1 && File.ReadAllText(file) == "original" &&
         store.Load(saves[0], out var captured) == SaveRead.Loaded && captured!.OrderLimit == 72,
         "save mod-only changes on unchanged bytes, capture settings on request");
-    game.OnSaveRequested.Invoke();
-    game.OnSaveFinished.Invoke();
+    game.OnSaveRequested!.Invoke();
+    // A real rewrite with identical bytes is independent evidence when
+    // the callbacks are asynchronous and no Save frame is available.
+    var written = File.GetLastWriteTimeUtc(file);
+    File.WriteAllText(file, "original");
+    File.SetLastWriteTimeUtc(file, written.AddSeconds(2));
+    game.OnSaveFinished!.Invoke();
     Check(saves.Count == 2 && saves[0] == saves[1] &&
         store.Load(saves[0], out captured) == SaveRead.Loaded && captured!.OrderLimit == 73,
         "same exact snapshot tracks last confirmed settings");
@@ -127,6 +132,9 @@ try
     game.CurrentSaveFilePath = game.GetSlotPath(1);
     var otherFile = Path.Combine(dir.FullName, game.CurrentSaveFilePath);
     File.WriteAllText(otherFile, "11");
+    Check(!binding.Update(true) && !binding.Update(true) && !binding.MatchesCurrentShop(),
+        "stale IsSaveFileLoaded cannot reactivate a shop before OnSaveLoaded");
+    game.OnSaveLoaded!.Invoke();
     Check(binding.Update(true), "load second shop while saving first");
     Request(12);
     game.OnSaveFinished.Invoke();
@@ -228,14 +236,17 @@ try
         "no new-shop data over untouched old bytes");
     NativeSave("fresh shop", 66);
     game.LoadLast();
+    game.OnSaveLoaded.Invoke();
     Check(restarted.Update(true) && limit == 66, "new shop first save");
     game.CreateLoadNewSave_MP(game.m_SlotInfo);
     Check(restarted.Update(true) && loads.Last() == null, "new multiplayer shop");
     game.Load(game.m_SlotInfo);
+    game.OnSaveLoaded.Invoke();
     Check(restarted.Update(true) && limit == 66, "explicit same slot load");
     game.OnSaveRequested!.Invoke();
     game.LoadLast();
     game.OnSaveFinished!.Invoke();
+    game.OnSaveLoaded.Invoke();
     Check(saves.Count == 3 && restarted.Update(true) && limit == 66, "load cancels pending checkpoint");
     game.OnSaveRequested!.Invoke();
     game.ShowSaveErrorMessage("failure");
@@ -288,11 +299,156 @@ try
     var late = game.OnSaveFinished!;
     SaveManager.Instance = new SaveManager(2) { IsSaveFileLoaded = true, CurrentSaveFilePath = backup };
     Check(restarted.Update(true) && game.OnSaveRequested == null && limit == 45, "replace native manager");
-    SaveManager.Instance.OnSaveRequested!.Invoke();
-    late.Invoke();
-    Check(saves.Count == 3, "old manager cannot finish new manager's capture");
-    SaveManager.Instance.OnSaveFinished!.Invoke();
+    SaveManager.Instance.DuringSave = () =>
+    {
+        late.Invoke();
+        Check(saves.Count == 3, "old manager cannot finish new manager's capture");
+    };
+    SaveManager.Instance.Save();
     Check(saves.Count == 4, "independent manager has an unambiguous capture");
     Console.WriteLine("PASS damaged and missing saves, sanitized logging, manager replacement");
+
+    var current = SaveManager.Instance;
+    current.DuringSave = null;
+    var previous = saves.Last();
+    limit = 101;
+    current.Save(new SaveInfo { SlotIndex = 1 });
+    current.Save("slot1.es3");
+    Check(saves.Count == 4 && restarted.CheckpointFailed, "foreign Save arguments cannot confirm unchanged file");
+    current.DuringSave = () =>
+    {
+        current.OnSaveFinished!.Invoke();
+        Check(saves.Count == 4, "wait for outermost Save");
+        throw new IOException("save failed after callback");
+    };
+    try { current.Save(); }
+    catch (IOException) { }
+    Check(saves.Count == 4 && restarted.CheckpointFailed, "failed outer Save rejects early callback");
+    current.DuringSave = null;
+    current.Save();
+    Check(saves.Count == 5 && saves.Last() == previous && !restarted.CheckpointFailed,
+        "same bytes, same modification time, confirmed native invocation");
+    limit = 102;
+    current.OnSaveRequested!.Invoke();
+    current.OnSaveFinished!.Invoke();
+    Check(saves.Count == 5 && store.Load(previous, out var untouched) == SaveRead.Loaded &&
+        untouched!.OrderLimit == 101, "duplicate cannot overwrite previous version");
+    current.CurrentSaveFilePath = "./backup.es3";
+    File.WriteAllText(backup, "after duplicate");
+    current.OnSaveFinished.Invoke();
+    Check(saves.Count == 6 && restarted.MatchesCurrentShop() && saves.Last() != previous &&
+        store.Load(saves.Last(), out var newer) == SaveRead.Loaded && newer!.OrderLimit == 102,
+        "real finish after duplicate and equivalent path");
+    foreach (bool error in new[] { false, true })
+    {
+        int confirmed = saves.Count;
+        current.OnSaveRequested.Invoke();
+        if (error) current.ShowSaveErrorMessage("disk");
+        else File.WriteAllText(backup, "unconfirmed");
+        for (int i = 0; i < 120; i++) Check(restarted.Update(true), "loaded while awaiting finish");
+        Check(restarted.CheckpointFailed && saves.Count == confirmed, "missing Finish warns without publishing");
+        limit++;
+        current.OnSaveRequested.Invoke();
+        current.OnSaveFinished.Invoke();
+        Check(saves.Count == confirmed, "late callback after timeout is not write evidence");
+        File.WriteAllText(backup, "recovered " + limit);
+        current.OnSaveFinished.Invoke();
+        Check(!restarted.CheckpointFailed && saves.Count == confirmed + 1 &&
+            store.Load(saves.Last(), out var recovery) == SaveRead.Loaded && recovery!.OrderLimit == limit,
+            "isolated save recovers after lost finish");
+    }
+    int complete = saves.Count;
+    current.OnSaveRequested.Invoke();
+    for (int i = 0; i < 120; i++) restarted.Update(true);
+    current.OnSaveRequested.Invoke();
+    File.WriteAllText(backup, "late writer");
+    current.OnSaveFinished.Invoke();
+    File.WriteAllText(backup, "ambiguous writer");
+    current.OnSaveFinished.Invoke();
+    Check(saves.Count == complete && restarted.CheckpointFailed,
+        "timeout cannot identify a writer that is still running");
+    current.Save();
+    Check(saves.Count == complete && restarted.CheckpointFailed,
+        "unchanged unbound file cannot be adopted by Save");
+    current.DuringSave = () =>
+    {
+        current.OnSaveFinished.Invoke();
+        Check(saves.Count == complete, "duplicate waits for normal native return");
+        File.WriteAllText(backup, "new complete version");
+    };
+    current.Save();
+    Check(saves.Count == complete + 1 && !restarted.CheckpointFailed,
+        "next completed outer Save recovers after ambiguity");
+    Console.WriteLine("PASS Save scope, foreign target, exception, duplicate, equivalent path and lost finish recovery");
+
+    void BeginSave(int value)
+    {
+        limit = value;
+        HarmonyLib.Harmony.InvokeSave(current, null, () => current.OnSaveRequested!.Invoke());
+    }
+    complete = saves.Count;
+    BeginSave(10);
+    BeginSave(80);
+    File.WriteAllText(backup, "first native save 10");
+    current.OnSaveFinished.Invoke();
+    Check(saves.Count == complete && restarted.CheckpointFailed,
+        "late first Finish cannot attach limit 80 to the first file");
+    File.WriteAllText(backup, "second native save 80");
+    current.OnSaveFinished.Invoke();
+    Check(saves.Count == complete && restarted.CheckpointFailed, "both overlapping writes stay unbound");
+    BeginSave(90);
+    File.WriteAllText(backup, "isolated save 90");
+    current.OnSaveFinished.Invoke();
+    Check(saves.Count == complete + 1 && !restarted.CheckpointFailed &&
+        store.Load(saves.Last(), out var isolated) == SaveRead.Loaded && isolated!.OrderLimit == 90,
+        "first isolated outer invocation after both finishes is accepted");
+    complete = saves.Count;
+    BeginSave(91);
+    for (int i = 0; i < 120; i++) restarted.Update(true);
+    BeginSave(92);
+    File.WriteAllText(backup, "delayed 91");
+    current.OnSaveFinished.Invoke();
+    BeginSave(93);
+    File.WriteAllText(backup, "delayed 92");
+    current.OnSaveFinished.Invoke();
+    File.WriteAllText(backup, "delayed 93");
+    current.OnSaveFinished.Invoke();
+    Check(saves.Count == complete && restarted.CheckpointFailed,
+        "timeout without write evidence cannot forget either outstanding writer");
+    BeginSave(94);
+    File.WriteAllText(backup, "missing finish 94");
+    for (int i = 0; i < 120; i++) restarted.Update(true);
+    BeginSave(95);
+    File.WriteAllText(backup, "recovery 95");
+    current.OnSaveFinished.Invoke();
+    Check(saves.Count == complete + 1 && !restarted.CheckpointFailed &&
+        store.Load(saves.Last(), out isolated) == SaveRead.Loaded && isolated!.OrderLimit == 95,
+        "lost callback after an observed outer write allows later recovery");
+    Console.WriteLine("PASS delayed Finish across two outer Save calls, no settings attached to the wrong file");
+
+    var detached = DetachTemporaryManager(restarted);
+    GC.Collect();
+    GC.WaitForPendingFinalizers();
+    GC.Collect();
+    Check(!detached.IsAlive, "binding must release detached manager and callback closures");
+    GC.KeepAlive(restarted);
+    Console.WriteLine("PASS detached manager unsubscribed and collectible while binding remains live");
 }
 finally { dir.Delete(true); }
+
+[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+static WeakReference DetachTemporaryManager(SaveBinding binding)
+{
+    var previous = SaveManager.Instance;
+    var next = SaveManager.Instance = new SaveManager(3);
+    binding.Update(false);
+    Check(previous.OnSaveLoaded == null && previous.OnSaveRequested == null && previous.OnSaveFinished == null &&
+        next.OnSaveLoaded != null && next.OnSaveRequested != null && next.OnSaveFinished != null,
+        "manager replacement transfers all subscriptions");
+    SaveManager.HasInstance = false;
+    binding.Update(false);
+    SaveManager.Instance = previous;
+    Check(next.OnSaveLoaded == null && next.OnSaveRequested == null && next.OnSaveFinished == null,
+        "manager detach removes all subscriptions");
+    return new WeakReference(next);
+}

@@ -28,6 +28,8 @@ internal sealed class RackIndex
 
     public void Add(RackAnchor anchor)
     {
+        // A repeated list entry for the same live object is unambiguous.
+        if (positions.TryGetValue(anchor.Key, out var previous) && previous == anchor) return;
         if (!positions.TryAdd(anchor.Key, anchor)) positions[anchor.Key] = default;
         if (!views.TryAdd(anchor.View, anchor)) views[anchor.View] = default;
     }
@@ -112,7 +114,9 @@ internal sealed class RackLayout
                 if (choice.Left == null || choice.Right == null) continue;
                 var pair = new RackPair(choice.Left.Value.View, choice.Right.Value.View);
                 bool? fits = compatible(pair);
-                if (fits == null && !choice.Active.Valid) continue; // Still materializing.
+                // Both anchors are still unique and unchanged. A temporarily
+                // unavailable view hides the frame without undoing the join.
+                if (fits == null) continue;
                 if (fits == true && (choice.Active.Valid || Pairs.Apply(Pairs.Edit(pair, true), _ => true)))
                 {
                     choice.Active = pair;

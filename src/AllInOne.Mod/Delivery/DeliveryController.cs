@@ -73,11 +73,11 @@ internal sealed class DeliveryController : IDisposable
                 __0?.ProductInCarts == null || __0.ProductInCarts.Count == 0) return;
             __state = self.delivering = true;
             self.manifest = new DeliveryManifest();
-            self.survey = StreetSurvey.Read(__instance, __0, self.manifest);
-            self.plan = self.survey?.Plan(self.manifest.Total);
-            if (self.plan == null) self.StopPlan("No complete accessible delivery layout");
+            self.survey = StreetSurvey.Read(__instance, __0, self.manifest, out var reason);
+            if (self.survey != null) self.plan = self.survey.Plan(self.manifest.Total, out reason);
+            if (self.plan == null) self.StopPlan(reason);
         }
-        catch (Exception error) { self.StopPlan(error.GetType().Name); }
+        catch (Exception error) { self.StopPlan($"Delivery survey failed ({error.GetType().Name})"); }
     }
 
     // Change only the arguments of the game's own fresh network spawn.
@@ -114,7 +114,7 @@ internal sealed class DeliveryController : IDisposable
             __2.Transform = new TransformData(point, __1);
             __0 = point;
         }
-        catch (Exception error) { self.StopPlan(error.GetType().Name); }
+        catch (Exception error) { self.StopPlan($"Delivery placement failed ({error.GetType().Name})"); }
     }
 
     private static void End(bool __state)

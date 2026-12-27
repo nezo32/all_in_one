@@ -27,7 +27,7 @@ $sidecar = "AllInOne/$('A' * 64).aio"
 $originals = @(
     'Supermarket Simulator.exe', 'UnityPlayer.dll', 'GameAssembly.dll',
     'Supermarket Simulator_Data/il2cpp_data/Metadata/global-metadata.dat',
-    'winhttp.dll', 'BepInEx/core/BepInEx.Core.dll', 'BepInEx/core/BepInEx.Unity.IL2CPP.dll',
+    'winhttp.dll', 'dotnet/coreclr.dll', 'BepInEx/core/BepInEx.Core.dll', 'BepInEx/core/BepInEx.Unity.IL2CPP.dll',
     'BepInEx/config/settings.cfg', 'BepInEx/plugins/Other.dll', 'slot.sav',
     $sidecar, "$sidecar.bak", "$relative/legacy.aio"
 )
@@ -55,7 +55,7 @@ function Get-GameFiles([switch] $ExcludePair) {
     return ($items | Sort-Object) -join [Environment]::NewLine
 }
 
-function Set-FixtureScript([string] $ProcessName = $id) {
+function Set-FixtureScript([string] $ProcessName = $id, [switch] $Next) {
     # Replace only the fixture process and pins in an isolated copy.
     $copy = [IO.File]::ReadAllText("$repo/scripts/update.ps1")
     $copy = $copy.Replace('$processName = ''Supermarket Simulator''', ('$processName = ''' + $ProcessName + ''''))
@@ -63,6 +63,14 @@ function Set-FixtureScript([string] $ProcessName = $id) {
         $pattern = "'" + [regex]::Escape($name) + "' = '[A-F0-9]{64}'"
         $hash = (Get-FileHash -LiteralPath "$game/$name").Hash
         $copy = $copy -creplace $pattern, "'$name' = '$hash'"
+    }
+    # Real older releases must pass the production allowlist. The fake prior and the
+    # simulated next release each have one extra source pair in their own script.
+    if ($Next -or !$PreviousPath) {
+        $sourceMod = if ($Next) { (Get-FileHash -LiteralPath "$ReleasePath/$mod").Hash } else { $prior[$mod] }
+        $sourceCore = if ($Next) { (Get-FileHash -LiteralPath "$ReleasePath/$core").Hash } else { $prior[$core] }
+        $marker = '$supportedPairs = @{'
+        $copy = $copy.Replace($marker, $marker + [Environment]::NewLine + "    '$sourceMod' = '$sourceCore'")
     }
     [IO.File]::WriteAllText($script, $copy)
 }
@@ -120,10 +128,21 @@ try {
     Set-Content -LiteralPath $acf -Value ($steam -replace '27571183', '123')
     Assert-Rejected { & $script @params } 'Expected Steam build'
     Set-Content -LiteralPath $acf -Value $steam
-    foreach ($name in 'GameAssembly.dll', 'winhttp.dll') {
+    foreach ($name in 'GameAssembly.dll', 'winhttp.dll', 'dotnet/coreclr.dll') {
         [IO.File]::AppendAllText("$game/$name", 'modified')
         Assert-Rejected { & $script @params } 'SHA-256 mismatch'
         [IO.File]::WriteAllText("$game/$name", "Fixture $name")
+    }
+    [IO.File]::WriteAllText("$game/dotnet/coreclr.dll", '')
+    Assert-Rejected { & $script @params } 'SHA-256 mismatch'
+    [IO.File]::WriteAllText("$game/dotnet/coreclr.dll", 'Fixture dotnet/coreclr.dll')
+    foreach ($dll in $plugins) {
+        $bytes = [IO.File]::ReadAllBytes("$target/$dll")
+        [IO.File]::AppendAllText("$target/$dll", 'external edit')
+        $external = Get-GameFiles
+        Assert-Rejected { & $script @params } 'Unsupported installed plugin pair'
+        Assert-True ((Get-GameFiles) -eq $external) "unknown $dll left intact"
+        [IO.File]::WriteAllBytes("$target/$dll", $bytes)
     }
     Add-Content -LiteralPath $sums -Value (Get-Content -LiteralPath $sums)[0]
     Assert-Rejected { & $script @params } 'duplicate SHA256SUMS'
@@ -162,7 +181,15 @@ try {
     $first = Get-GameFiles
     $verified = & $script @read -Verify $backup
     Assert-True ($verified.Action -eq 'Verify') 'verify installed pair'
+    foreach ($content in '', 'external edit') {
+        [IO.File]::WriteAllText("$game/dotnet/coreclr.dll", $content)
+        Assert-Rejected { & $script @read -Verify $backup } 'SHA-256 mismatch'
+        Assert-Rejected { & $script @read -Rollback $backup } 'SHA-256 mismatch'
+    }
+    [IO.File]::WriteAllText("$game/dotnet/coreclr.dll", 'Fixture dotnet/coreclr.dll')
+    Assert-True ((Get-GameFiles) -eq $first) 'invalid runtime blocks Verify and Rollback before writes'
     foreach ($dll in $plugins) { [IO.File]::AppendAllText("$release/$dll", 'next') }
+    Set-FixtureScript -Next
     Set-Checksums
     $next = & $script @params -PackagePath $package
     Assert-Rejected { & $script @read -Rollback $backup } 'Unexpected installed file'

@@ -26,6 +26,29 @@ Check(!size.Fits(size with { Width = float.NaN }, 1.65f, 0, 0, 1), "invalid foot
 Check(!size.Fits(size, float.NaN, 0, 0, 1), "invalid transform");
 Console.WriteLine("PASS paired rack geometry and rejected placements");
 
+static RackApproaches Approaches(params (float X, float Z)[] points)
+{
+    var result = new RackApproaches();
+    foreach (var point in points) result.Add(point.X, point.Z);
+    return result;
+}
+
+var row = Approaches((-1.5f, 1), (-.5f, 1), (.5f, 1), (1.5f, 1));
+Check(row.WidthAlongX(4, .75f) == true, "off-center first approach still yields a four metre front");
+Check(Approaches((1.5f, -1), (1.5f, -1), (-1.5f, -.99f)).WidthAlongX(4, .75f) == true,
+    "reversed row, repeated references, slight depth jitter");
+Check(Approaches((-1, -1.5f), (-1, 1.5f)).WidthAlongX(.75f, 4) == false, "width on local Z");
+Check(Approaches((0, 1), (0, 1)).WidthAlongX(4, .75f) == true, "shared centered approach");
+Check(Approaches((2.5f, 0)).WidthAlongX(4, .75f) == false, "central approach on the narrow face");
+foreach (var unclear in new[] {
+    Approaches(), Approaches((-1.5f, 1)), Approaches((0, 0)), Approaches((-1, 0), (1, 0)),
+    Approaches((-1, -1), (1, 1)), Approaches((-1, 1), (1, 1), (1, -1)),
+    Approaches((0, 1), (float.NaN, 1)), Approaches((0, float.PositiveInfinity))
+})
+    Check(unclear.WidthAlongX(4, .75f) == null, "unknown or conflicting front must not choose an axis");
+Check(row.WidthAlongX(float.NaN, .75f) == null && row.WidthAlongX(4, 0) == null, "invalid scale");
+Console.WriteLine("PASS rack width from all interaction points, shared approach and ambiguous geometry");
+
 var host = new RackPairs();
 var guest = new RackPairs();
 var first = new RackPair(17, 20);
@@ -154,6 +177,34 @@ Check(SaveAndLoad(loaded).Racks.Count == 0 && lateClient.Restore(loaded.Pairs.Ca
     !lateClient.All.Any(), "split persists and propagates without rejoining");
 Console.WriteLine("PASS XL host serializer, delayed sections, view remapping, client split and reload");
 
+var fourth = Rack(5.95f, 80, 700);
+var all = Scan(left, right, third, fourth);
+var second = new RackPair(third.View, fourth.View);
+var stable = new RackLayout(saved);
+stable.Reconcile(all, _ => true);
+Check(stable.Apply(stable.Pairs.Edit(second, true), () => all, _ => true), "join adjacent pair");
+int stableRevision = stable.Pairs.Revision;
+stable.Reconcile(Scan(left, right, left, third, fourth), pair => pair == live ? null : true);
+var paused = SaveAndLoad(stable);
+Check(paused.Racks.Count == 2 && stable.Pairs.Revision == stableRevision &&
+    stable.Pairs.Contains(live) && stable.Pairs.Contains(second), "save while one unchanged pair cannot be inspected");
+stable.Reconcile(all, _ => true);
+var resumed = new RackLayout(paused);
+resumed.Reconcile(all, _ => true);
+Check(stable.Pairs.Revision == stableRevision && resumed.Pairs.All.ToHashSet().SetEquals([live, second]),
+    "resuming or reloading preserves both pairs without a new join");
+stable.Reconcile(all, _ => null);
+Check(stable.Apply(stable.Pairs.Edit(live, false), () => null, _ => false), "split during unknown inspection");
+stable.Reconcile(all, _ => true);
+Check(stable.Pairs.All.Single() == second && SaveAndLoad(stable).Racks.Single() == (third.Key, fourth.Key),
+    "inspection recovery cannot resurrect a split");
+resumed.Reconcile(all, pair => pair != live);
+resumed.Reconcile(all, _ => true);
+Check(resumed.Pairs.All.Single() == second && SaveAndLoad(resumed).Racks.Count == 1,
+    "definitively incompatible active pair is removed");
+Console.WriteLine("PASS XL transient view loss, repeated references, save during inspection and explicit removal");
+
+foreach (bool? inspection in new bool?[] { true, null })
 foreach (var changed in new[] {
     Scan(left), Scan(left, Rack(5, right.View, right.Instance)),
     Scan(left, right with { Instance = 701 }), Scan(left, right, right with { View = 61, Instance = 702 }),
@@ -162,7 +213,7 @@ foreach (var changed in new[] {
 {
     var layout = new RackLayout(saved);
     layout.Reconcile(complete, _ => true);
-    layout.Reconcile(changed, _ => true);
+    layout.Reconcile(changed, _ => inspection);
     layout.Reconcile(complete, _ => true);
     Check(!layout.HasChoices && !layout.Pairs.All.Any(), "removed, moved, replaced or ambiguous stays split");
 }

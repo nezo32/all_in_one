@@ -30,7 +30,7 @@ internal readonly record struct NativeSnapshot(SaveKey Key, DateTime Written)
         catch (DirectoryNotFoundException) { return null; }
     }
 
-    private static string Resolve(string root, string path)
+    internal static string Resolve(string root, string path)
     {
         if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(root))
             throw new InvalidDataException();

@@ -30,6 +30,16 @@ internal sealed class SaveManager(int id)
     public int SlotLookups;
     public string GetSlotPath(int slot) { SlotLookups++; return $"slot{slot}.es3"; }
 
+    public Action? DuringSave { get; set; }
+    public void Save() => Harmony.InvokeSave(this, null, () => Save(m_SlotInfo));
+    public void Save(SaveInfo info) => Harmony.InvokeSave(this, info, () => Save(CurrentSaveFilePath));
+    public void Save(string file) => Harmony.InvokeSave(this, file, () =>
+    {
+        OnSaveRequested?.Invoke();
+        DuringSave?.Invoke();
+        OnSaveFinished?.Invoke();
+    });
+
     public void CreateLoadNewSave(SaveInfo info)
     {
         Harmony.Invoke(this, nameof(CreateLoadNewSave), false);
@@ -78,8 +88,15 @@ namespace HarmonyLib
     {
         public Harmony(string id) { }
         private static readonly Dictionary<(string, bool), MethodInfo> Hooks = new();
-        public MethodInfo Patch(MethodInfo method, HarmonyMethod? prefix, HarmonyMethod? postfix)
+        private static readonly Dictionary<MethodInfo, (MethodInfo Enter, MethodInfo Leave)> Saves = new();
+        public MethodInfo Patch(MethodInfo method, HarmonyMethod? prefix = null, HarmonyMethod? postfix = null,
+            HarmonyMethod? finalizer = null)
         {
+            if (finalizer != null)
+            {
+                Saves.Add(method, (prefix!.Method, finalizer.Method));
+                return method;
+            }
             if (prefix != null) Hooks.Add((method.Name, false), prefix.Method);
             if (postfix != null) Hooks.Add((method.Name, true), postfix.Method);
             return method;
@@ -89,6 +106,17 @@ namespace HarmonyLib
             var method = Hooks[(name, after)];
             method.Invoke(null, method.GetParameters().Length == 0 ? null : new object[] { manager });
         }
-        public void UnpatchSelf() => Hooks.Clear();
+        public static void InvokeSave(SaveManager manager, object? target, Action save)
+        {
+            Type[] signature = target == null ? Type.EmptyTypes : new[] { target.GetType() };
+            var hooks = Saves[typeof(SaveManager).GetMethod(nameof(SaveManager.Save), signature)!];
+            object?[] parameters = target == null ? new object?[] { manager, null } : new[] { manager, target, null };
+            hooks.Enter.Invoke(null, parameters);
+            Exception? error = null;
+            try { save(); }
+            catch (Exception caught) { error = caught; throw; }
+            finally { hooks.Leave.Invoke(null, new[] { parameters[^1], error }); }
+        }
+        public void UnpatchSelf() { Hooks.Clear(); Saves.Clear(); }
     }
 }

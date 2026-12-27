@@ -16,6 +16,25 @@ Run("Immutable scans, duplicate product and shared daily ledger", Rescan);
 Run("Delayed native request, wrong debit and cross-worker lockout", Delayed);
 Run("Loaded shipment, transit, invoice history and daily spending", Loaded);
 Run("Save during partial delivery or pending payment blocks retries", Pending);
+Run("Closed PC and disabled manual cart, two products, one delivery and one debit", ControllerTests.Closed);
+Run("Four stock sources and recheck after walking to PC", ControllerTests.Rescan);
+Run("Unique physical rack slots, shared approach, duplicate references and removal en route", ControllerTests.RackCapacity);
+Run("Budget, reserve, limits, time, licenses and PC block and recover", ControllerTests.Gates);
+Run("Missing and invalid data, shipping tiers and changing network limit", ControllerTests.Data);
+Run("Host, route, conflicting stock, timeout, diagnostics and retry", ControllerTests.Route);
+Run("Automatic native payment, reentry and partial delivery", ControllerTests.Payment);
+Run("Alternate label, other product, unreachable shop, recovery and one-box cap", ControllerTests.Alternatives);
+Run("Paid UID missing, carried by a clerk, overlapping lists, then real sale", ControllerTests.Carried);
+Run("Split manual shipment, reversed order, coalesced payments, PC and budget pauses, real sale", ControllerTests.SplitSupply);
+Run("Box filled on the exact delay boundary, earlier UID reappears after handoff", ControllerTests.SupplyBoundary);
+Run("Manual supply debit during route, delayed UID, unrelated item purchased once", ControllerTests.ExternalSupply);
+Run("Manual debit before first scan, early or delayed arrival, PC and budget gates, recovery", ControllerTests.EarlySupply);
+Run("A pre-existing box and its transfer cannot confirm a new manual payment", ControllerTests.ExistingSupply);
+Run("Loading inventory, manual supply received and consumed while budget is zero", ControllerTests.PausedSupply);
+Run("Manual receipt while PC is occupied cannot release the next payment", ControllerTests.OccupiedSupply);
+Run("Initial scan with loaded carrier, handoff gap, empty box and actual sale", ControllerTests.RestoredTransit);
+Run("Tier boundary and fee on 50+1, single 51, precision checked before route", ControllerTests.Shipping);
+Run("Observed deferred supply request on game or other thread blocks extra debit", ControllerTests.PendingPayment);
 
 static void Run(string test, Action check)
 {

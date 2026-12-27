@@ -6,6 +6,7 @@ using AllInOne.Core.Employees;
 using AllInOne.Core.Persistence;
 using AllInOne.Core.Session;
 using AllInOne.Mod.Network;
+using AllInOne.Mod.Staff;
 using Photon.Pun;
 using SupermarketSimulator.Courier;
 using unity::UnityEngine;
@@ -20,18 +21,23 @@ internal sealed class PickingController : IDisposable
     private readonly Action<EmployeeRole, bool> work;
     private readonly Action<EmployeeRole> stop;
     private readonly Action<string> log;
+    private readonly Action<string>? activity;
     private readonly Func<bool>? canAct;
     private readonly Dictionary<int, PickerBag> jobs = new();
     private readonly string worker = "aio-picker-" + Guid.NewGuid().ToString("N");
-    private long nextScan, timeout;
-    private PickerBag? walking;
+    private long nextScan, nextRecovery, timeout;
+    private PickerBag? walking, carrying;
+    private bool fetchingBag;
+    private Courier? walkingTo;
     private Vector3 destination;
     private IntPtr room;
-    private bool disposed, active, reported;
+    private bool disposed, active;
+    private string? status;
+    private long nextDiagnostic;
 
     public PickingController(EmployeeRoster roster, Func<EmployeeRole, Vector3, bool> moveTo,
         Action<EmployeeRole, bool> work, Action<EmployeeRole> stop, Action<string> log,
-        Func<bool>? canAct = null)
+        Func<bool>? canAct = null, Action<string>? activity = null)
     {
         this.roster = roster;
         this.moveTo = moveTo;
@@ -39,9 +45,12 @@ internal sealed class PickingController : IDisposable
         this.stop = stop;
         this.log = log;
         this.canAct = canAct;
+        this.activity = activity;
     }
 
-    private bool Host => PhotonAuthority.IsLocalMaster && (canAct == null || canAct());
+    private bool Host => PhotonAuthority.IsLocalMaster && (canAct == null || canAct()) &&
+        (room == IntPtr.Zero || room == PhotonNetwork.CurrentRoom?.Pointer);
+    private bool Authorized() => Host;
 
     public static void Restore(EmployeeRoster roster, ShopState state) =>
         PickHistory.For(roster.Ledger).Restore(state);
@@ -51,57 +60,147 @@ internal sealed class PickingController : IDisposable
 
     public static int? ReviewOrder(EmployeeRoster roster) => PickHistory.For(roster.Ledger).ReviewOrder;
 
-    public void Update(SessionSnapshot snapshot)
+    private void Report(string message)
+    {
+        if (status == message) return;
+        status = message;
+        try { activity?.Invoke(message); }
+        catch (Exception error) { Diagnostic($"Picker status unavailable ({error.GetType().Name})."); }
+    }
+
+    private void Diagnostic(string message)
+    {
+        long now = Environment.TickCount64;
+        if (now < nextDiagnostic) return;
+        nextDiagnostic = now + 30000;
+        log(message);
+    }
+
+    public void Update(SessionSnapshot snapshot) => Tick(snapshot, Environment.TickCount64);
+
+    // Interrupted orders survive reconnects, but each host session gets its
+    // own retry deadline. Recovery runs even before the picker is active.
+    private bool RecoverOrders(bool hired, long now)
+    {
+        if (now >= nextRecovery)
+        {
+            try
+            {
+                if (PickRecovery.Reconcile(room, roster.Ledger, Authorized)) return true;
+            }
+            catch (Exception error)
+            {
+                nextRecovery = now + 3000;
+                Diagnostic($"Picker recovery interrupted ({error.GetType().Name}).");
+            }
+            if (!Host) return false;
+        }
+        if (hired && roster.IsHired(Role))
+            Report(now < nextRecovery ? "Сбой восстановления. Повторю позже" : "Жду восстановления заказов");
+        else status = null;
+        return false;
+    }
+
+    internal void Tick(SessionSnapshot snapshot, long now)
     {
         if (disposed || !Host) return;
         if (room == IntPtr.Zero) room = PhotonNetwork.CurrentRoom.Pointer;
-        if (room != PhotonNetwork.CurrentRoom.Pointer) return;
-        if (!snapshot.Roster.PickerHired || !roster.IsHired(Role))
-        {
-            if (active) Suspend();
-            if (OrderManager.HasInstance && Environment.TickCount64 >= nextScan)
-            {
-                nextScan = Environment.TickCount64 + 900;
-                RefreshReview(OrderManager.Instance);
-            }
-            return;
-        }
-        active = true;
-        long now = Environment.TickCount64;
-        if (now < nextScan || Time.timeScale <= 0) return;
         try
         {
-            if (walking != null)
+            if (PickRecovery.Pending && !RecoverOrders(snapshot.Roster.PickerHired, now)) return;
+            if (!snapshot.Roster.PickerHired || !roster.IsHired(Role))
             {
-                if (now >= timeout)
+                if (active) Suspend();
+                if (OrderManager.HasInstance && now >= nextScan)
                 {
-                    walking.RetryAfter = now + 30000;
-                    if (walking.Progress.Count == 0) walking.ReleaseReservation();
-                    stop(Role);
+                    nextScan = now + 900;
+                    RefreshReview(OrderManager.Instance);
                 }
-                else if (!moveTo(Role, destination)) return;
-                walking = null;
-            }
-            nextScan = now + 900;
-            if (!OrderManager.HasInstance || !NetworkOrderManager.HasInstance || !CourierManager.HasInstance ||
-                !EmployeeManager.HasInstance || !DisplayManager.HasInstance || !RackManager.HasInstance ||
-                !DayCycleManager.HasInstance || DayCycleManager.Instance.EndOfDay) return;
-            var manager = OrderManager.Instance;
-            var interaction = manager.m_Interaction;
-            if (!interaction || !interaction.m_NetworkOrderInteraction || interaction.m_MaxBagItemCount <= 0)
                 return;
-            Scan(manager, interaction, now);
+            }
+            if (!active) nextScan = now;
+            active = true;
+            if (now < nextScan) return;
+            if (Time.timeScale <= 0) { Report("Игра на паузе"); return; }
+            if (walking != null && !EndWalk(walking, now)) return;
+            nextScan = now + 900;
+            if (!DayCycleManager.HasInstance) { Report("Жду начала дня"); return; }
+            if (DayCycleManager.Instance.EndOfDay) { Report("День окончен"); return; }
+            if (!OrderManager.HasInstance) { Report("Служба заказов недоступна"); return; }
+            var manager = OrderManager.Instance;
             RefreshReview(manager);
-            reported = false;
+            if (manager.GeneratedOrderLists == null) { Report("Список заказов недоступен"); return; }
+            if (!NetworkOrderManager.HasInstance) { Report("Нет связи с заказами"); return; }
+            if (!CourierManager.HasInstance) { Report("Служба курьеров недоступна"); return; }
+            if (!EmployeeManager.HasInstance) { Report("Список сотрудников недоступен"); return; }
+            Scan(manager, now);
         }
         catch (Exception error)
         {
             nextScan = now + 3000;
+            if (walking != null)
+            {
+                Retire(walking);
+                if (walking.Progress.Count == 0 && !walking.Ticket.Touched(roster.Ledger))
+                    jobs.Remove(walking.Ticket.Id);
+            }
             walking = null;
-            stop(Role);
-            if (!reported) log($"Picker scan interrupted ({error.GetType().Name}).");
-            reported = true;
+            walkingTo = null;
+            Stop();
+            if (active) Report("Ошибка проверки заказов");
+            Diagnostic($"Picker scan interrupted ({error.GetType().Name}).");
         }
+    }
+
+    private void Stop()
+    {
+        carrying = null;
+        stop(Role);
+    }
+
+    private bool EndWalk(PickerBag job, long now)
+    {
+        bool cancelled = !job.CurrentNetwork || !OrderManager.HasInstance || !CourierManager.HasInstance ||
+            !EmployeeManager.HasInstance || !DayCycleManager.HasInstance || DayCycleManager.Instance.EndOfDay ||
+            job.Obstacle() != null ||
+            (carrying == job && StaffController.PickerHands is Vector3 current && !job.Nearby(current)) ||
+            (walkingTo is not null &&
+                (!PickerBag.FreeCourier(walkingTo) || !EmployeeManager.Instance.ActiveCouriers.Contains(walkingTo) ||
+                 Vector3.Distance(walkingTo.transform.position, destination) > .15f));
+        if (!cancelled && (now >= timeout || StaffController.IsBlocked(Role)))
+        {
+            if (fetchingBag)
+            {
+                job.Blocked = "Нет пути к пакету";
+                job.RetryAfter = now + 30000;
+                job.ReleaseReservation();
+            }
+            else if (walkingTo is not null) job.FailedCouriers.Add(destination);
+            else job.FailedRoutes.Add(destination);
+            cancelled = true;
+        }
+        if (!cancelled)
+        {
+            bool arrived = moveTo(Role, destination);
+            if (carrying == job && StaffController.PickerHands is Vector3 hands)
+                job.Carry(hands, arrived);
+            if (!arrived) return false;
+            if (fetchingBag)
+            {
+                carrying = job;
+                work(Role, true);
+            }
+        }
+        else
+        {
+            if (carrying == job && !job.Order.IsExpired && job.CurrentNetwork &&
+                OrderManager.HasInstance && CourierManager.HasInstance && EmployeeManager.HasInstance)
+                job.FinishCarry();
+            Stop();
+        }
+        walking = null;
+        walkingTo = null;
+        return true;
     }
 
     private void RefreshReview(OrderManager manager)
@@ -120,105 +219,213 @@ internal sealed class PickingController : IDisposable
         }
     }
 
-    private void Scan(OrderManager manager, OnlineOrderInteraction interaction, long now)
+    private void Scan(OrderManager manager, long now)
     {
         foreach (var pair in jobs)
         {
             var current = manager.GetOrder(pair.Key);
-            if (current != null && current.Pointer == pair.Value.Order.Pointer && !current.IsExpired &&
+            if (pair.Value.CurrentNetwork && current != null && current.Pointer == pair.Value.Order.Pointer &&
+                !current.IsExpired &&
                 pair.Value.Ticket == new PickTicket(current.ID, current.OrderDay, current.OrderTime)) continue;
             if (!pair.Value.Retired) Retire(pair.Value);
             jobs.Remove(pair.Key);
         }
 
+        // GeneratedOrderLists contains issued orders, including already read
+        // ones. PlannedOrderTimeLists contains times, not pickable orders.
         var orders = manager.GeneratedOrderLists;
+        string? blocked = null, assigned = null;
+        PickTools? tools = null;
         for (int i = 0; i < orders.Count; ++i)
         {
+            if (!Host) return;
             var order = orders[i];
             if (order == null || order.IsExpired) continue;
-            var items = order.OrderItems == null ? null : ReadItems(order, interaction.m_MaxBagItemCount);
+            var items = ReadItems(order, out int size);
+            if (items == null) { blocked ??= "Проверьте состав заказа"; continue; }
             if (!jobs.TryGetValue(order.ID, out var job))
             {
                 var ticket = new PickTicket(order.ID, order.OrderDay, order.OrderTime);
-                if (items == null || !ticket.Valid) continue;
+                if (!ticket.Valid) { blocked ??= "Проверьте данные заказа"; continue; }
                 OrderPaperBag? restored = null;
                 if (ticket.Touched(roster.Ledger))
                 {
                     var saved = PickHistory.For(roster.Ledger).Pending(ticket);
-                    if (saved?.Stage != PickStage.Sealed || !manager.m_Initialized) continue;
+                    if (saved == null) { assigned ??= "Проверьте статус заказа"; continue; }
+                    if (saved.Stage != PickStage.Sealed || !manager.m_Initialized)
+                    {
+                        blocked ??= "Проверьте пакет заказа";
+                        continue;
+                    }
                     try { restored = PickerBag.FindSealed(order, items, saved); }
                     catch (Exception error)
                     {
                         ticket.Mark(roster.Ledger);
-                        log($"Picker bag unavailable ({error.GetType().Name}). Check order {order.ID}.");
+                        Diagnostic($"Picker bag unavailable ({error.GetType().Name}). Check order {order.ID}.");
+                        blocked ??= "Проверьте пакет заказа";
                         continue;
                     }
-                    if (!restored) continue;
+                    if (!restored) { blocked ??= "Не найден пакет заказа"; continue; }
                 }
-                else if (order.IsAttachedToBag) continue;
-                job = new PickerBag(roster, worker, order, items, restored);
+                else if (order.IsAttachedToBag) { assigned ??= "Заказ уже упакован"; continue; }
+                job = new PickerBag(roster, worker, Authorized, order, items, restored);
                 jobs.Add(order.ID, job);
             }
-            if (job.Retired || job.Order.Pointer != order.Pointer) continue;
-            if (items == null || !job.Progress.Matches(items))
+            if (job.Retired || job.Order.Pointer != order.Pointer)
+            {
+                if (job.Progress.Order.Status == OnlineOrderStatus.HandedOff)
+                    assigned ??= "Заказ уже передан";
+                else blocked ??= "Проверьте пакет заказа";
+                continue;
+            }
+            if (!job.Progress.Matches(items))
             {
                 Retire(job);
                 if (job.Progress.Count == 0) jobs.Remove(order.ID);
+                blocked ??= "Состав заказа изменился";
                 continue;
             }
-            if (job.RetryAfter <= now && Advance(job, interaction, now)) return;
+            if (job.RetryAfter <= now)
+            {
+                if (job.Progress.Order.Status != OnlineOrderStatus.Packed)
+                {
+                    tools ??= PickTools.Read(manager);
+                    var access = tools.Value;
+                    if (access.Capacity <= 0) { blocked ??= "Неизвестна вместимость пакета"; continue; }
+                    if (size > access.Capacity) { blocked ??= "Заказ не помещается в пакет"; continue; }
+                    if (!access.CanBroadcast) { blocked ??= "Нет связи с упаковкой"; continue; }
+                    if (!access.Prefab && job.Progress.Count == 0) { blocked ??= "Нет модели пакета"; continue; }
+                    if (!DisplayManager.HasInstance) { blocked ??= "Полки недоступны"; continue; }
+                    if (!RackManager.HasInstance) { blocked ??= "Склад недоступен"; continue; }
+                }
+                if (Advance(job, tools.GetValueOrDefault(), now)) return;
+            }
+            blocked ??= job.Blocked;
         }
-        stop(Role);
+        if (!Host) return;
+        Stop();
+        Report(blocked ?? assigned ?? "Нет активных заказов");
     }
 
-    private static Dictionary<int, int>? ReadItems(OrderListData order, int capacity)
+    private static Dictionary<int, int>? ReadItems(OrderListData order, out int size)
     {
+        size = 0;
         var items = new Dictionary<int, int>();
         var lines = order.OrderItems;
+        if (lines == null) return null;
         for (int i = 0; i < lines.Count; ++i)
         {
             var line = lines[i];
             if (line == null || line.ProductID < 0 || line.ProductCount <= 0 ||
-                line.ProductCount > capacity) return null;
-            capacity -= line.ProductCount;
+                line.ProductCount > int.MaxValue - size) return null;
+            size += line.ProductCount;
             items[line.ProductID] = items.GetValueOrDefault(line.ProductID) + line.ProductCount;
         }
         return items.Count > 0 ? items : null;
     }
 
-    private bool Advance(PickerBag job, OnlineOrderInteraction interaction, long now)
+    private bool Advance(PickerBag job, PickTools tools, long now)
     {
-        var sources = new PickSources();
-        bool occupied = false;
+        var sources = new PickSources(job.FailedRoutes, job.CanAct);
+        bool occupied = false, readingStock = false;
+        PickerAction? action = null;
+        string phase = "Ошибка проверки заказа";
+        job.Blocked = null;
+        void Walk(Vector3 point, string message, Courier? courier = null, bool fetch = false)
+        {
+            destination = point;
+            walking = job;
+            walkingTo = courier;
+            fetchingBag = fetch;
+            timeout = now + 45000;
+            nextScan = now;
+            occupied = true;
+            Report(message);
+        }
         bool Perform(PickerStep step)
         {
-            if (!Host || !job.Available()) return false;
-            if (!job.Reserve())
+            readingStock = false;
+            action = step.Action;
+            if (!Host || (job.Blocked = job.Obstacle()) != null) return false;
+            phase = "Ошибка проверки курьера";
+            Courier? courier = null;
+            if (step.Action == PickerAction.HandOff)
+            {
+                courier = FindCourier(job);
+                if (!courier)
+                {
+                    if (job.FailedCouriers.Count != 0)
+                    {
+                        job.FailedCouriers.Clear();
+                        job.RetryAfter = now + 30000;
+                        job.Blocked = "Нет пути к курьеру";
+                    }
+                    else job.Blocked = EmployeeManager.Instance.ActiveCouriers.Count == 0
+                        ? "Нужен курьер" : "Жду свободного курьера";
+                    job.ReleaseReservation();
+                    return false;
+                }
+            }
+            phase = "Ошибка резерва заказа";
+            if (!job.Reserve(now))
             {
                 occupied = true;
+                Report("Принимаю заказ");
                 return false;
             }
-            if (step.Action == PickerAction.Pack) return job.Seal(interaction);
-            var courier = step.Action == PickerAction.HandOff ? FreeCourier() : null;
-            if (step.Action == PickerAction.HandOff && !courier) return false;
+            phase = "Ошибка подхода к пакету";
+            if (job.BagPosition is Vector3 parked && (carrying != job ||
+                StaffController.PickerHands is Vector3 current && !job.Nearby(current)))
+            {
+                carrying = null;
+                if (!moveTo(Role, parked))
+                {
+                    Walk(parked, "Иду за пакетом", fetch: true);
+                    return false;
+                }
+                if (StaffController.PickerHands is Vector3 hands && !job.Nearby(hands))
+                {
+                    job.Blocked = "Не удалось дойти до пакета";
+                    job.ReleaseReservation();
+                    return false;
+                }
+                carrying = job;
+                work(Role, true);
+            }
+            if (step.Action == PickerAction.Pack)
+            {
+                phase = "Ошибка упаковки";
+                job.Blocked = "Упаковка недоступна";
+                return job.Seal(tools);
+            }
+            phase = "Ошибка маршрута";
             var point = courier ? courier!.transform.position :
                 sources.Position(step.ProductId!.Value, step.Action);
+            if (job.Progress.Count == 0) carrying = null;
             if (!moveTo(Role, point))
             {
-                destination = point;
-                walking = job;
-                timeout = now + 45000;
-                nextScan = now;
-                occupied = true;
+                Walk(point, courier ? "Иду к курьеру" : step.Action == PickerAction.TakeFromShelf
+                    ? "Иду к полке" : "Иду на склад", courier);
                 return false;
             }
-            return courier ? job.GiveTo(courier!) : job.Take(sources, step, point, interaction);
+            if (!Host || (job.Blocked = job.Obstacle()) != null) return false;
+            if (carrying == job) job.Carry(StaffController.PickerHands ?? point + Vector3.up, true);
+            phase = courier ? "Ошибка передачи курьеру" : "Ошибка сбора в пакет";
+            job.Blocked = courier ? "Курьер недоступен" : "Товар не удалось взять";
+            return courier ? job.GiveTo(courier!, point) : job.Take(sources, step, point, tools);
         }
 
         try
         {
-            if (!job.Available())
+            if ((job.Blocked = job.Obstacle()) != null)
             {
+                // RegisterWorking can complete asynchronously. Do not cancel
+                // and re-register at every scan while the host awaits its echo.
+                if (job.Blocked == PickerBag.Unconfirmed && job.AwaitingConfirmation(now))
+                {
+                    job.Blocked = "Жду подтверждения резерва";
+                    return false;
+                }
                 if (job.Progress.Count > 0) Retire(job);
                 else
                 {
@@ -227,41 +434,76 @@ internal sealed class PickingController : IDisposable
                 }
                 return false;
             }
+            phase = "Ошибка проверки запасов";
+            readingStock = true;
             bool advanced = job.Progress.Advance(sources.Observe, Perform);
+            readingStock = false;
             if (!Host) return false;
+            phase = "Ошибка сохранения пакета";
             job.Park();
             if (advanced)
             {
                 bool done = job.Progress.Order.Status == OnlineOrderStatus.HandedOff;
+                carrying = done ? null : job;
                 if (done) Retire(job);
+                Report(done ? "Передал заказ курьеру" :
+                    job.Progress.Order.Status == OnlineOrderStatus.Packed ? "Заказ упакован" :
+                    action == PickerAction.TakeFromShelf ? $"С полки · собрано {job.Progress.Count} шт." :
+                    action == PickerAction.TakeFromWarehouse ? $"Со склада · собрано {job.Progress.Count} шт." :
+                    $"Собрано {job.Progress.Count} шт.");
                 work(Role, !done);
                 return true;
             }
             if (!occupied)
             {
+                if (job.Progress.Shortage is { } need)
+                {
+                    if (sources.Unreachable.Contains(need.Product))
+                    {
+                        // Every accessible combination was exhausted. Back off
+                        // for this order only, then try the live layout again.
+                        job.FailedRoutes.Clear();
+                        job.RetryAfter = now + 30000;
+                        job.Blocked = "Не удалось дойти до цели";
+                    }
+                    else job.Blocked = sources.Blocked.Contains(need.Product)
+                        ? $"Товар №{need.Product} недоступен" : $"№{need.Product} ещё {need.Missing} шт.";
+                }
+                job.Blocked ??= "Жду обработки заказа";
                 if (job.Progress.Count == 0) job.ReleaseReservation();
-                if (job.Progress.Order.Status != OnlineOrderStatus.Waiting) job.RetryAfter = now + 3000;
+                if (job.Progress.Order.Status != OnlineOrderStatus.Waiting && job.RetryAfter <= now)
+                    job.RetryAfter = now + 3000;
             }
             return occupied;
         }
         catch (Exception error)
         {
-            // A native call may have applied before throwing. Retain this order
-            // as a tombstone, and continue serving other orders on later scans.
-            Retire(job);
-            log($"Picker order paused ({error.GetType().Name}). Check its bag, stock and courier.");
-            return true;
+            // Observation failures can be retried. Never replay a native
+            // mutation after an ambiguous exception, even in a new scan.
+            job.Blocked = phase;
+            if (readingStock && job.Progress.Order.Status != OnlineOrderStatus.Uncertain)
+                job.RetryAfter = now + 3000;
+            else
+            {
+                Retire(job);
+                if (job.Progress.Count == 0 && !job.Ticket.Touched(roster.Ledger))
+                    jobs.Remove(job.Ticket.Id);
+            }
+            Diagnostic($"Picker order {job.Ticket.Id}: {phase} ({error.GetType().Name}).");
+            return false;
         }
     }
 
-    private static Courier? FreeCourier()
+    private static Courier? FindCourier(PickerBag job)
     {
         var couriers = EmployeeManager.Instance.ActiveCouriers;
         for (int i = 0; i < couriers.Count; ++i)
         {
             var courier = couriers[i];
-            if (courier && courier.NetworkCourier && courier.IsWaitingAtStore &&
-                courier.CanReceiveBag && courier.ParcelCount == 0) return courier;
+            if (!PickerBag.FreeCourier(courier)) continue;
+            var point = courier.transform.position;
+            if (!job.FailedCouriers.Exists(failed => Vector3.Distance(failed, point) <= .15f))
+                return courier;
         }
         return null;
     }
@@ -270,14 +512,16 @@ internal sealed class PickingController : IDisposable
     {
         if (!Host) return;
         try { job.Retire(); }
-        catch (Exception error) { log($"Picker cleanup interrupted ({error.GetType().Name})."); }
+        catch (Exception error) { Diagnostic($"Picker cleanup interrupted ({error.GetType().Name})."); }
     }
 
     private void Suspend()
     {
         active = false;
+        status = null;
         walking = null;
-        stop(Role);
+        walkingTo = null;
+        Stop();
         foreach (var pair in jobs)
         {
             if (pair.Value.Retired) continue;
@@ -290,7 +534,8 @@ internal sealed class PickingController : IDisposable
     {
         if (disposed) return;
         disposed = true;
-        if (active && Host && room == PhotonNetwork.CurrentRoom.Pointer) Suspend();
+        if (active && Host) Suspend();
+        else foreach (var job in jobs.Values) job.Interrupt(room);
         jobs.Clear();
     }
 }

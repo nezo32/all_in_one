@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using AllInOne.Core.Employees;
 
 namespace AllInOne.Mod.Staff;
@@ -40,20 +41,28 @@ internal sealed class StaffFunds
 
     // Harmony observes requests during the synchronous call, even when their
     // effect on Money is deferred. An unchanged balance alone is not permission
-    // to issue another debit. Ignore traffic outside this thread and call.
+    // to issue another debit. Outside the current payment only invalidate
+    // the buyer's stock observation. Never attach a manual order to a bill.
     [ThreadStatic] private static Payment? current;
+    private static long supplyRevision;
+    public static long SupplyRevision => Interlocked.Read(ref supplyRevision);
     private sealed class Payment
     {
         public float Amount;
         public bool Supply;
         public int Transitions, Requests;
         public bool Mismatch;
+        public Action<string>? Trace;
     }
 
     public static void Observe(float delta, bool staff, bool supply, bool request = false)
     {
         var payment = current;
-        if (payment == null) return;
+        if (payment == null)
+        {
+            if (supply && delta < 0) Interlocked.Increment(ref supplyRevision);
+            return;
+        }
         if (request)
         {
             if (payment.Transitions != 1) payment.Mismatch = true;
@@ -61,6 +70,7 @@ internal sealed class StaffFunds
         }
         else payment.Transitions++;
         if (delta != -payment.Amount || !(payment.Supply ? supply : staff)) payment.Mismatch = true;
+        payment.Trace?.Invoke(request ? "request" : "transition");
     }
 
     public static long Cents(float value)
@@ -69,8 +79,20 @@ internal sealed class StaffFunds
         return checked((long)Math.Round(value * 100d, MidpointRounding.AwayFromZero));
     }
 
+    public static bool CanDebit(long cents, long reserve, float before)
+    {
+        if (cents <= 0 || reserve < 0 || !float.IsFinite(before) || before >= long.MaxValue / 100d) return false;
+        float amount = (float)(cents / 100d);
+        float expected = before - amount;
+        if (before < amount || before <= expected ||
+            Math.Abs(((double)before - expected) * 100d - cents) >= 0.5d) return false;
+        return Cents(amount) == cents && Cents(expected) >= reserve &&
+            Cents(before) - Cents(expected) == cents;
+    }
+
     public bool TryDebit(long cents, Func<float> balance, Action<float> withdraw,
-        string? invoice = null, long reserve = 0, float? quoted = null, Func<bool>? deliver = null)
+        string? invoice = null, long reserve = 0, float? quoted = null, Func<bool>? deliver = null,
+        Action<string>? trace = null)
     {
         if (current != null || cents <= 0 || reserve < 0) return false;
         float amount = (float)(cents / 100d);
@@ -79,27 +101,29 @@ internal sealed class StaffFunds
         {
             before = balance();
             expected = before - amount;
-            if (!float.IsFinite(before) || (quoted.HasValue && quoted.Value != before) ||
-                before < amount || before <= expected || before >= long.MaxValue / 100d ||
-                Math.Abs(((double)before - expected) * 100d - cents) >= 0.5d) return false;
-            return Cents(amount) == cents && Cents(expected) >= reserve &&
-                Cents(before) - Cents(expected) == cents;
+            return (!quoted.HasValue || quoted.Value == before) && CanDebit(cents, reserve, before);
         }
         bool Commit()
         {
-            var payment = current = new Payment { Amount = amount, Supply = deliver != null };
+            long revision = SupplyRevision;
+            var payment = current = new Payment { Amount = amount, Supply = deliver != null, Trace = trace };
             try
             {
                 if (deliver != null && !deliver()) return false;
                 if (payment.Transitions == 0 && payment.Requests == 0)
                 {
-                    if (balance() != before || payment.Transitions != 0 || payment.Requests != 0) return false;
+                    if (balance() != before || payment.Transitions != 0 || payment.Requests != 0 ||
+                        (deliver != null && SupplyRevision != revision)) return false;
+                    trace?.Invoke("issuing debit");
                     withdraw(amount);
                 }
                 float after = balance();
-                return payment.Transitions == 1 && payment.Requests <= 1 && !payment.Mismatch &&
+                bool confirmed = payment.Transitions == 1 && payment.Requests <= 1 && !payment.Mismatch &&
+                    (deliver == null || SupplyRevision == revision) &&
                     (after == expected || after == (float)(Cents(expected) / 100d)) &&
                     Cents(after) == Cents(expected);
+                trace?.Invoke(confirmed ? "balance verified" : "unconfirmed debit");
+                return confirmed;
             }
             finally { current = null; }
         }

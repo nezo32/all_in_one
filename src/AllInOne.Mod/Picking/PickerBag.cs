@@ -13,27 +13,41 @@ namespace AllInOne.Mod.Picking;
 internal sealed class PickerBag
 {
     private readonly string worker;
+    private readonly Func<bool> canAct;
+    private readonly IntPtr orderPointer;
     private readonly ShopLedger shop;
     private PickHistory History => PickHistory.For(shop);
     private readonly NetworkOrderManager network;
     private OrderPaperBag? bag;
+    private Vector3? parked;
+    private bool inTransit;
     private readonly PickReservation reservation = new();
     private readonly BagHandover handover = new();
     public OrderListData Order { get; }
     public PickTicket Ticket { get; }
     public PickProgress Progress { get; }
+    public HashSet<Vector3> FailedRoutes { get; } = new();
+    public List<Vector3> FailedCouriers { get; } = new();
+    public Vector3? BagPosition => bag ? bag!.transform.position : null;
+    public bool CurrentNetwork => network && NetworkOrderManager.HasInstance && network == NetworkOrderManager.Instance;
+    public bool CanAct() => canAct() && CurrentNetwork;
     public bool Retired { get; private set; }
     public long RetryAfter { get; set; }
+    public string? Blocked { get; set; }
+    public const string Unconfirmed = "Резерв не подтверждён";
 
-    public PickerBag(EmployeeRoster roster, string worker, OrderListData order, Dictionary<int, int> items,
+    public PickerBag(EmployeeRoster roster, string worker, Func<bool> canAct, OrderListData order, Dictionary<int, int> items,
         OrderPaperBag? restored = null)
     {
         this.worker = worker;
+        this.canAct = canAct;
         shop = roster.Ledger;
         network = NetworkOrderManager.Instance;
         Order = order;
+        orderPointer = order.Pointer;
         Ticket = new PickTicket(order.ID, order.OrderDay, order.OrderTime);
         bag = restored;
+        parked = BagPosition;
         Progress = new PickProgress(roster, order.ID.ToString(), items,
             restored == null ? null : Contents(restored));
     }
@@ -78,35 +92,121 @@ internal sealed class PickerBag
         return false;
     }
 
-    public bool Available()
+    private bool OwnTag => bag && bag!.IsTagAttached && bag.OrderData?.Pointer == Order.Pointer &&
+        Ticket == new PickTicket(bag.OrderData.ID, bag.OrderData.OrderDay, bag.OrderData.OrderTime);
+
+    // A loose bag is deliberately accessible between actions. A player's
+    // label on that bag is independent of the label flag on our own order.
+    private bool ExpectedTag => Progress.Order.Status == OnlineOrderStatus.Packed
+        ? OwnTag : bag && (!bag!.IsTagAttached || (Progress.Order.Status == OnlineOrderStatus.Uncertain && OwnTag));
+
+    public string? Obstacle()
     {
-        if (!PhotonAuthority.IsLocalMaster || !network || network != NetworkOrderManager.Instance ||
+        if (!CanAct() || !OrderManager.HasInstance ||
             Order.IsExpired || Ticket != new PickTicket(Order.ID, Order.OrderDay, Order.OrderTime) ||
-            OrderManager.Instance.GetOrder(Ticket.Id)?.Pointer != Order.Pointer) return false;
-        bool claimed = WithCourier(Order.ID) ||
-            network.IsBeingWorkedOn(Order.ID, worker, out _) ||
+            OrderManager.Instance.GetOrder(Ticket.Id)?.Pointer != Order.Pointer) return "Заказ изменился";
+        if (WithCourier(Order.ID)) return "Заказ уже у курьера";
+        bool claimed = network.IsBeingWorkedOn(Order.ID, worker, out _) ||
             CourierManager.Instance.m_PlayerClaimedOrders?.Contains(Order.ID) == true;
-        if (!reservation.Available(claimed, PhotonAuthority.IsOfflineRoom, SoleWorker)) return false;
+        if (!reservation.Available(claimed, PhotonAuthority.IsOfflineRoom, SoleWorker))
+            return claimed ? "Заказ занят" : Unconfirmed;
         if (bag is not null && (!bag || !bag.NetworkOrderPaperBag ||
             (bag.NetworkOrderPaperBag.HasHolder ? bag.NetworkOrderPaperBag.m_Holder != worker :
-                OnlineOrderPaperBagContainer.IsCarried(bag)))) return false;
+                OnlineOrderPaperBagContainer.IsCarried(bag)))) return "Пакет недоступен";
+        if (bag is not null && !ExpectedTag) return "Проверьте этикетку";
+        if (bag is not null && (!AtLastPosition() || bag.OnPlacementArea ||
+            (!PhotonAuthority.IsOfflineRoom && !bag.NetworkOrderPaperBag.photonView.IsMine)))
+            return "Пакет перемещён";
         if (Progress.Order.Status == OnlineOrderStatus.Packed)
-            return bag && bag!.IsTagAttached && bag.OrderData?.Pointer == Order.Pointer;
-        return !Order.IsAttachedToBag && !OnlineOrderPaperBagContainer.HasAttachedOrder(Order);
+            return bag && Order.IsAttachedToBag && OnlineOrderPaperBagContainer.HasAttachedOrder(Order)
+                ? null : "Проверьте этикетку";
+        return Order.IsAttachedToBag || OnlineOrderPaperBagContainer.HasAttachedOrder(Order)
+            ? "Заказ уже упакован" : null;
     }
+
+    private bool Available() => Obstacle() == null;
+
+    // Gravity may settle a dropped bag on the floor. A bag moved across
+    // the shop, put on a counter or taken by a player is no longer ours.
+    private bool AtLastPosition()
+    {
+        if (parked is not Vector3 previous) return true;
+        var current = bag!.transform.position;
+        float dx = current.x - previous.x, dz = current.z - previous.z;
+        return dx * dx + dz * dz <= .25f * .25f &&
+            current.y >= previous.y - 1.9f && current.y <= previous.y + .25f;
+    }
+
+    public bool Nearby(Vector3 hands)
+    {
+        if (BagPosition is not Vector3 current) return false;
+        float dx = current.x - hands.x, dz = current.z - hands.z;
+        return dx * dx + dz * dz <= 2f * 2f && Math.Abs(current.y - hands.y) <= 2.5f;
+    }
+
+    // Keep the registered world object saveable between ticks. Only the
+    // actual withdrawal, seal and handoff take the native holder lock.
+    public void Carry(Vector3 hands, bool arrived)
+    {
+        if (!FreeBag() || !Available() || bag!.ProductCount != Progress.Count ||
+            OnlineOrderPaperBagContainer.m_PaperBags?.Contains(bag) != true)
+            throw new InvalidOperationException("Bag moved during approach");
+        if (!inTransit || arrived)
+        {
+            CheckContents();
+            if (Progress.Order.Status == OnlineOrderStatus.Packed) VerifySealed(History.Pending(Ticket));
+        }
+        // Don't accumulate a fall for the entire walk. Leave gravity and
+        // kinematic state intact so interruption needs no later cleanup.
+        var body = bag.m_Rigidbody;
+        if (body && !body.isKinematic)
+        {
+            body.linearVelocity = default;
+            body.angularVelocity = default;
+        }
+        if (!bag.transform.position.Equals(hands))
+        {
+            inTransit = true;
+            bag.transform.position = hands;
+            parked = hands;
+        }
+        if (arrived) FinishCarry();
+    }
+
+    public void FinishCarry()
+    {
+        if (!inTransit) return;
+        inTransit = false;
+        // Normal movement uses the prefab's transform synchronizer. Flush
+        // the endpoint once, without creating or placing another room bag.
+        if (PhotonAuthority.IsOfflineRoom || !FreeBag() || !Available()) return;
+        var sync = bag!.gameObject.GetComponent<PhotonTransformViewOptimized>();
+        if (sync && sync.SyncEnabled) sync.BroadcastCurrentTransform();
+    }
+
+    private bool HoldsBag() => CanAct() && ExpectedTag &&
+        bag!.NetworkOrderPaperBag && bag.NetworkOrderPaperBag.m_Holder == worker;
 
     private bool SoleWorker() => network.m_WorkInfo != null &&
         network.m_WorkInfo.TryGetValue(Order.ID, out var workers) &&
         workers != null && workers.Count == 1 && workers.Contains(worker);
 
-    public bool Reserve() => reservation.Reserve(() => network.RegisterWorking(worker, Order.ID));
+    public bool Reserve(long now) => reservation.Reserve(() => network.RegisterWorking(worker, Order.ID), now);
+    public bool AwaitingConfirmation(long now) => reservation.AwaitingConfirmation(now);
+
+    public void Interrupt(IntPtr room)
+    {
+        bool disputed = Ticket.Touched(shop) && Progress.Order.Status != OnlineOrderStatus.HandedOff;
+        if (reservation.Requested || disputed)
+            new PickRecovery(room, worker, Ticket, orderPointer, disputed).Remember();
+    }
 
     public void ReleaseReservation()
     {
-        if (!reservation.Release()) return;
+        if (!canAct() || !reservation.Release()) return;
         try
         {
-            if (!handover.Started && Progress.Count == 0 && bag && !bag!.HasProduct && !bag.IsTagAttached &&
+            if (CurrentNetwork && !handover.Started && Progress.Count == 0 && bag && !bag!.HasProduct && !bag.IsTagAttached &&
                 bag.NetworkOrderPaperBag.m_Holder == worker)
             {
                 PhotonNetwork.Destroy(bag.gameObject);
@@ -115,14 +215,15 @@ internal sealed class PickerBag
         }
         finally
         {
-            if (network) network.UnregisterWorking(worker, Ticket.Id);
+            if (CanAct()) network.UnregisterWorking(worker, Ticket.Id);
+            else if (canAct() && NetworkOrderManager.HasInstance)
+                PickRecovery.ReleaseIfPresent(NetworkOrderManager.Instance, worker, Ticket.Id);
         }
     }
 
-    private void Create(Vector3 point)
+    private void Create(Vector3 point, OrderPaperBag prefab)
     {
-        var prefab = OrderManager.Instance.m_OrderPaperBagPrefab;
-        if (!prefab) throw new InvalidOperationException("Missing bag prefab");
+        if (!Available() || !prefab) throw new InvalidOperationException("Cannot create bag");
         var instance = PhotonNetwork.InstantiateRoomObject(prefab.gameObject.name, point + Vector3.up,
             Quaternion.identity, 0, null);
         if (!instance) throw new InvalidOperationException("Missing room bag");
@@ -130,8 +231,10 @@ internal sealed class PickerBag
         if (!bag || !bag.NetworkOrderPaperBag || bag.NetworkOrderPaperBag.photonView.ViewID <= 0 ||
             bag.HasProduct || bag.IsTagAttached || bag.NetworkOrderPaperBag.HasHolder)
         {
+            bool empty = bag && bag.NetworkOrderPaperBag && !bag.HasProduct &&
+                !bag.IsTagAttached && !bag.NetworkOrderPaperBag.HasHolder;
             bag = null;
-            PhotonNetwork.Destroy(instance);
+            if (empty && CanAct()) PhotonNetwork.Destroy(instance);
             throw new InvalidOperationException("Invalid room bag");
         }
         Acquire();
@@ -146,10 +249,13 @@ internal sealed class PickerBag
     private void Acquire()
     {
         if (!Available()) throw new InvalidOperationException("Bag unavailable");
+        CheckContents();
         if (bag!.NetworkOrderPaperBag.m_Holder == worker) return;
         SetHolder(worker);
-        if (bag.NetworkOrderPaperBag.m_Holder != worker) throw new InvalidOperationException("Bag claimed");
+        if (!Available() || bag.NetworkOrderPaperBag.m_Holder != worker)
+            throw new InvalidOperationException("Bag claimed");
         bag.OnHeld();
+        if (!HoldsBag()) throw new InvalidOperationException("Bag claimed");
         bag.SetInteractable(false);
         if (!bag.IsTagAttached && !bag.IsOpen) bag.Open();
     }
@@ -159,27 +265,36 @@ internal sealed class PickerBag
     public void Park()
     {
         if (!bag || bag!.NetworkOrderPaperBag.m_Holder != worker || handover.Started) return;
+        if (!Available()) throw new InvalidOperationException("Bag changed");
         CheckContents();
         if (Progress.Count == 0) return;
         try { SetHolder(string.Empty); }
-        finally { if (Unheld()) Drop(); }
-        if (!Unheld()) throw new InvalidOperationException("Bag release failed");
+        finally { if (FreeBag()) Drop(); }
+        if (!FreeBag()) throw new InvalidOperationException("Bag release failed");
+        if (!AtLastPosition()) throw new InvalidOperationException("Bag moved on release");
+        parked = BagPosition;
         Publish();
         History.Record(Ticket, PickCheckpoint.Read(Progress));
     }
 
     private void SetHolder(string value)
     {
+        if (!CanAct() || !ExpectedTag) throw new InvalidOperationException("Bag changed");
         var link = bag!.NetworkOrderPaperBag;
         link.SetHolder(value);
+        if (!CanAct() || !ExpectedTag ||
+            (value.Length == 0 ? link.HasHolder : link.m_Holder != value))
+            throw new InvalidOperationException("Holder changed");
         if (!PhotonAuthority.IsOfflineRoom) link.SetHolder_Broadcast(value);
     }
 
     private void Publish()
     {
+        if (!FreeBag()) throw new InvalidOperationException("Bag changed");
         if (PhotonAuthority.IsOfflineRoom) return;
         var data = bag!.CreateInstanceDataCopy();
-        int orderId = bag.IsTagAttached ? Order.ID : OrderListData.Empty.ID;
+        if (!FreeBag()) throw new InvalidOperationException("Bag changed");
+        int orderId = bag.IsTagAttached ? bag.OrderData.ID : OrderListData.Empty.ID;
         network.photonView.RPC(nameof(NetworkOrderManager.UpdatePaperBagData_RPC), RpcTarget.Others,
             bag.NetworkOrderPaperBag.photonView.ViewID, orderId, data.Cast<Il2CppSystem.Object>(), true);
     }
@@ -206,46 +321,86 @@ internal sealed class PickerBag
                 throw new InvalidOperationException("Bag contents");
     }
 
-    public bool Take(PickSources sources, PickerStep step, Vector3 point, OnlineOrderInteraction interaction)
+    public bool Take(PickSources sources, PickerStep step, Vector3 point, PickTools tools)
     {
-        if (bag is null) Create(point);
+        if (bag is null) Create(point, tools.Prefab!);
         else Acquire();
         CheckContents();
-        bag!.transform.position = point + Vector3.up;
-        if (!Available()) return false;
-        return History.Attempt(Ticket, () => sources.Take(step.ProductId!.Value, step.Action, bag, interaction));
+        if (!HoldsBag()) throw new InvalidOperationException("Bag claimed");
+        if (Progress.Count == 0)
+        {
+            bag!.transform.position = point + Vector3.up;
+            parked = bag.transform.position;
+        }
+        if (!HoldsBag() || !Available()) return false;
+        return History.Attempt(Ticket, () =>
+            sources.Take(step.ProductId!.Value, step.Action, point, bag!, tools, HoldsBag));
     }
 
-    public bool Seal(OnlineOrderInteraction interaction)
+    public bool Seal(PickTools tools)
     {
         CheckContents();
-        var link = interaction.m_NetworkOrderInteraction;
-        if (!link) return false;
+        if (!tools.CanBroadcast) return false;
         Acquire();
+        if (!Available()) throw new InvalidOperationException("Bag changed");
         Ticket.Mark(shop);
-        OnlineOrderService.SealBag(bag!, Order, new Action<int, bool>(link.RequestLabelIconEvent_All));
-        if (!bag!.IsTagAttached || bag.OrderData?.ID != Order.ID)
+        OnlineOrderService.SealBag(bag!, Order, new Action<int, bool>((id, value) =>
+        {
+            if (!CanAct() || id != Ticket.Id || (bag!.IsTagAttached && !OwnTag))
+                throw new InvalidOperationException("Label changed");
+            tools.BroadcastLabel(id, value);
+        }));
+        if (!OwnTag || !Order.IsAttachedToBag || !OnlineOrderPaperBagContainer.HasAttachedOrder(Order))
             throw new InvalidOperationException("Unconfirmed label");
         return true;
     }
 
-    public bool GiveTo(Courier courier)
+    public static bool FreeCourier(Courier courier) => courier && courier.NetworkCourier &&
+        courier.IsWaitingAtStore && !courier.IsFull && courier.CanReceiveBag &&
+        !courier.CurrentBag && courier.ClaimedOrder == null && courier.ParcelCount == 0;
+
+    private void VerifySealed(PickCheckpoint? saved)
     {
-        CheckContents();
-        if (!courier.CanReceiveBag || courier.ParcelCount != 0 || !courier.IsWaitingAtStore ||
-            courier.IsFull || !Available()) return false;
-        var saved = History.Pending(Ticket);
         if (saved == null || FindSealed(Order, Progress.Order.Requested, saved)?.Pointer != bag!.Pointer)
             throw new InvalidOperationException("Label no longer unique");
+    }
+
+    public bool GiveTo(Courier courier, Vector3 point)
+    {
+        CheckContents();
+        bool Ready() => Available() && FreeCourier(courier) &&
+            EmployeeManager.Instance.ActiveCouriers.Contains(courier) &&
+            Vector3.Distance(courier.transform.position, point) <= .15f &&
+            Vector3.Distance(bag!.transform.position, point + Vector3.up) <= 2f;
+        if (!Ready()) return false;
+        var saved = History.Pending(Ticket);
+        VerifySealed(saved);
         Acquire();
         if (!Courier.TryResolveHandOverOrder(bag!, out var resolved) || resolved?.Pointer != Order.Pointer)
             throw new InvalidOperationException("Courier cannot resolve order");
         int viewId = bag!.NetworkOrderPaperBag.photonView.ViewID;
         if (viewId <= 0) throw new InvalidOperationException("Missing bag view");
         Ticket.Mark(shop);
-        handover.Receive(() => SetHolder(string.Empty), Unheld, Drop, () => courier.ReceiveBag(bag));
+        handover.Receive(() =>
+        {
+            SetHolder(string.Empty);
+            if (!Ready()) throw new InvalidOperationException("Handover changed");
+            VerifySealed(saved);
+        }, FreeBag, Drop, () =>
+        {
+            if (courier.ReceiveBag(bag)) return true;
+            // A clean refusal can leave the parcel exactly where we released
+            // it, still disabled. Never reclaim a held, stowed or disputed bag.
+            if (FreeBag() && Available() && !courier.CurrentBag && courier.FindParcel(bag, viewId) == null &&
+                OnlineOrderPaperBagContainer.m_PaperBags?.Contains(bag) == true)
+            {
+                CheckContents();
+                bag.SetInteractable(true);
+            }
+            return false;
+        });
         var parcel = courier.FindParcel(bag, viewId);
-        if (parcel?.Order?.ID != Order.ID || parcel.BagViewId != viewId)
+        if (!CanAct() || parcel?.Order?.ID != Ticket.Id || parcel.BagViewId != viewId)
             throw new InvalidOperationException("Unconfirmed parcel");
         if (!courier.IsDispatched && (!courier.CanDispatch || !courier.RequestDispatch()))
             throw new InvalidOperationException("Courier dispatch pending");
@@ -253,7 +408,8 @@ internal sealed class PickerBag
         return true;
     }
 
-    private bool Unheld() => bag && !bag!.NetworkOrderPaperBag.HasHolder;
+    private bool FreeBag() => CanAct() && ExpectedTag && bag!.NetworkOrderPaperBag &&
+        !bag.NetworkOrderPaperBag.HasHolder && !OnlineOrderPaperBagContainer.IsCarried(bag);
 
     private void Drop()
     {
@@ -266,14 +422,18 @@ internal sealed class PickerBag
     {
         Retired = true;
         if (Ticket.Touched(shop) && Progress.Order.Status != OnlineOrderStatus.HandedOff)
+        {
             Ticket.Mark(shop);
+            if (!Order.IsExpired) History.Review(Ticket);
+        }
         try
         {
-            if (handover.Started || !bag || bag!.NetworkOrderPaperBag.m_Holder != worker) return;
+            if (!CanAct() || handover.Started || !ExpectedTag ||
+                bag!.NetworkOrderPaperBag.m_Holder != worker) return;
             if (bag.HasProduct || bag.IsTagAttached)
             {
                 try { SetHolder(string.Empty); }
-                finally { if (Unheld()) Drop(); }
+                finally { if (FreeBag()) Drop(); }
                 Publish();
             }
         }

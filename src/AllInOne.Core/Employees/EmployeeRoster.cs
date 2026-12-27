@@ -26,6 +26,9 @@ public sealed class ShopLedger
     internal IEnumerable<string> Invoices => invoices;
     private bool checking;
     public bool Uncertain { get; private set; }
+    // Nested saves must see Uncertain during a debit, but peers must only
+    // see a lasting block once the native call has actually returned.
+    public bool PaymentBlocked => Uncertain && !checking;
     // Procurement generates 32 ASCII digits per order, recorded in both sets.
     public bool HistoryFull => Placed.Count >= MaxEntries || invoices.Count >= MaxEntries ||
         historyBytes > HistoryBudget - 2 * (sizeof(ushort) + 32);

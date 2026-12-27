@@ -30,17 +30,31 @@ internal sealed partial class ShopPanel
             ? value == 0 ? "Без лимита" : value.ToString(CultureInfo.InvariantCulture)
             : "$" + ShopEditor.Money(value);
 
-    private static string Name(EmployeeRole role) =>
-        role == EmployeeRole.Buyer ? "Закупщик" : "Сборщик онлайн-заказов";
+    private bool inlineConfirmation;
 
-    private void Draw(PanelView ui)
+    private void Draw(PanelView ui, PanelFocus previous)
     {
         updateValidation = null;
+        bool wasConfirming = inlineConfirmation;
+        inlineConfirmation = false;
         float w = ui.Width, h = ui.Height;
         if (!open)
         {
-            ui.ActionButton(hiringActive ? "Сотрудники · F8" : "Закупки · F8",
-                w - 210, h - 54, 198, 44, () => Open(hiringActive));
+            if (hiringActive && hiring && ui.DockHiring(hiring!))
+            {
+                if (editor.Confirming is { } selected && bridge.Current is { } snapshot)
+                {
+                    inlineConfirmation = true;
+                    InlineConfirmation(ui, snapshot, selected);
+                }
+                else HiringRows(ui);
+                ui.RestoreFocus(previous.AfterRedraw(wasConfirming, inlineConfirmation, focusRow));
+            }
+            else
+            {
+                if (editor.Confirming.HasValue) editor.Cancel();
+                ui.Entrance(hiringActive ? "Сотрудники · F8" : "Закупки · F8", () => Open(hiringActive));
+            }
             return;
         }
 
@@ -48,20 +62,18 @@ internal sealed partial class ShopPanel
         ui.Box(0, 0, w, 98, Navy);
         ui.Label("Общий магазин", 28, 7, 400, 46, 34, true, Color.white);
         ui.Label("Изменения действуют для всех", 28, 50, 405, 35, 21, false, Color.white);
-        ui.ActionButton("Сотрудники", w - 525, 23, 178, 51, () => Open(true), selecting,
-            staff ? Primary : Muted);
+        if (hiringFallback)
+            ui.ActionButton("Сотрудники", w - 525, 23, 178, 51, () => Open(true), selecting,
+                staff ? Primary : Muted, darkBackground: true);
         ui.ActionButton("Закупки", w - 335, 23, 152, 51, () => Open(false), selecting,
-            !staff ? Primary : Muted);
-        var close = ui.ActionButton("Назад · Esc", w - 171, 23, 148, 51, Back, true, Muted);
+            !staff ? Primary : Muted, darkBackground: true);
+        var close = ui.ActionButton("Назад · Esc", w - 171, 23, 148, 51, Back, true, Muted, darkBackground: true);
         ui.ShowNotices(ReadNotices());
         Selectable? focus = null;
-        if (bridge.Current is { } state)
-        {
-            if (editor.Confirming is { } role)
-                focus = Confirmation(ui, state, role, editor.Offer);
-            else if (staff) focus = Employees(ui, state);
-            else focus = Settings(ui, state);
-        }
+        if (editor.Confirming is { } role && bridge.Current is { } current)
+            focus = Confirmation(ui, current, role, editor.Offer);
+        else if (staff) focus = Employees(ui);
+        else if (bridge.Current is { } state) focus = Settings(ui, state);
 
         ui.Box(0, h - 70, w, 70, Color.white);
         ui.Label(status.Length != 0 ? status : "Tab · выбор     Enter · действие     Esc · назад",
@@ -75,31 +87,91 @@ internal sealed partial class ShopPanel
         ui.Focus(focus ?? (refresh.Button.interactable ? refresh.Button : close.Button));
     }
 
-    private Selectable? Employees(PanelView ui, SessionSnapshot state)
+    private HiringRow Employee(int index) => HiringRow.For(
+        index == 0 ? EmployeeRole.Buyer : EmployeeRole.Picker, bridge.Current,
+        index == 0 ? buyer : picker, editor.Busy);
+
+    private void ReviewEmployee(EmployeeRole role)
     {
+        focusRow = (int)role;
+        editor.Confirm(role);
+        dirty = true;
+    }
+
+    private void HiringRows(PanelView ui)
+    {
+        ActivityChanged();
+        float step = status.Length == 0 ? 52 : 41;
+        float height = step - 3;
+        for (int i = 0; i < 2; ++i)
+        {
+            var row = Employee(i);
+            float y = 1 + i * step;
+            ui.Box(0, y, 828, height, Color.white).raycastTarget = false;
+            ui.Label(HiringRow.NameOf(row.Role), 10, y, 251, height, 19, true);
+            ui.Label(row.Activity(i == 0 ? buyerActivity : pickerActivity) ?? row.Terms,
+                268, y, 282, height, 18, row.Paused, row.Paused ? Danger : Ink);
+            ui.Label(row.Status, 556, y, 140, height, 18, true, row.Hired ? Primary : Muted,
+                TextAlignmentOptions.Center);
+            ui.ActionButton(row.Action, 702, y + 2, 122, height - 4, () => ReviewEmployee(row.Role),
+                row.Enabled, row.Hired ? Danger : Primary);
+        }
+        ui.ActionButton("Закупки · F8", 834, 1, 166, height, () => Open(false), true, Navy);
+        ui.ActionButton("Обновить", 834, step + 1, 166, height,
+            () => { editor.Refresh(); dirty = true; }, editor.CanRefresh && !bridge.Refreshing, Muted);
+        if (status.Length != 0)
+        {
+            ui.Box(0, 82, 1000, 22, Navy).raycastTarget = false;
+            ui.Label(status, 10, 82, 980, 22, 17, false, Color.white);
+        }
+    }
+
+    private void InlineConfirmation(PanelView ui, SessionSnapshot state, EmployeeRole role)
+    {
+        var row = HiringRow.For(role, state, editor.Offer, editor.Busy);
+        ui.Box(0, 2, 1000, 100, Color.white).raycastTarget = false;
+        ui.Label(row.Action + " · " + HiringRow.NameOf(role), 12, 4, 642, 30, 21, true,
+            row.Hired ? Danger : Ink);
+        ui.Label(row.Hired ? "Сотрудник перестанет получать задания и зарплату." : row.Terms,
+            12, 34, 642, 32, 19, true);
+        // The safe default comes first in keyboard order. The final payment
+        // target stays outside the original row buttons.
+        ui.ActionButton("Отмена", 666, 8, 156, 44, Back, true, Navy);
+        ui.ActionButton(row.Action, 834, 8, 156, 44,
+            () => { editor.Submit(state.Version); dirty = true; }, row.Enabled, row.Hired ? Danger : Primary);
+        if (!row.Hired && role == EmployeeRole.Buyer)
+        {
+            string budget = state.DailyBudget == 0 ? "При бюджете $0 заказов не будет."
+                : $"Бюджет ${ShopEditor.Money(state.DailyBudget)}.";
+            ui.Label(budget + $" Остаток ${ShopEditor.Money(state.MinimumBalance)}.",
+                12, 66, 642, 32, 18, false, state.DailyBudget == 0 ? Danger : Muted);
+            ui.ActionButton("Настроить закупки", 666, 58, 324, 38, () => { editor.Cancel(); Open(false); },
+                true, Muted);
+        }
+    }
+
+    private Selectable? Employees(PanelView ui)
+    {
+        ActivityChanged();
         var w = ui.Width;
         Selectable? focus = null;
         ui.BeginList(430);
         for (int i = 0; i < 2; ++i)
         {
-            var role = i == 0 ? EmployeeRole.Buyer : EmployeeRole.Picker;
-            var quote = i == 0 ? buyer : picker;
-            bool hired = ShopEditor.Hired(state, role);
+            var employee = Employee(i);
             float y = 18 + i * 206;
             ui.Box(20, y, w - 40, 189, Color.white);
-            ui.Label(Name(role), 42, y + 13, w - 298, 47, 28, true);
-            ui.Label(i == 0 ? "Заказывает недостающие товары. Ящики разносят грузчики."
-                : "Собирает и упаковывает заказы, передаёт их курьеру.",
-                42, y + 58, w - 295, 58, 22, false, Muted);
-            ui.Label(quote.HasValue
-                    ? $"Наём   ${ShopEditor.Money(quote.Value.Cost)}       Зарплата   ${ShopEditor.Money(quote.Value.Wage)} в день"
-                    : "Цена и ставка пока недоступны.",
-                42, y + 121, w - 298, 48, 23, true, quote.HasValue ? Ink : Danger);
-            ui.Label(hired ? "В штате" : "Вакансия", w - 237, y + 31, 194, 52, 22, true,
-                hired ? Primary : Muted, TextAlignmentOptions.Center);
-            var row = ui.ActionButton(hired ? "Уволить" : "Нанять", w - 237, y + 99, 194, 58,
-                () => { focusRow = (int)role; editor.Confirm(role); dirty = true; },
-                !editor.Busy && (hired || quote.HasValue), hired ? Danger : Primary);
+            ui.Label(HiringRow.NameOf(employee.Role), 42, y + 13, w - 298, 47, 28, true);
+            ui.Label(employee.Activity(i == 0 ? buyerActivity : pickerActivity) ??
+                (i == 0 ? "Заказывает недостающие товары. Ящики разносят грузчики."
+                : "Собирает и упаковывает заказы, передаёт их курьеру."),
+                42, y + 58, w - 295, 58, 22, employee.Paused, employee.Paused ? Danger : Muted);
+            ui.Label(employee.Terms, 42, y + 121, w - 298, 48, 23, true,
+                employee.Known && !employee.Price.HasValue ? Danger : Ink);
+            ui.Label(employee.Status, w - 237, y + 31, 194, 52, 22, true,
+                employee.Hired ? Primary : Muted, TextAlignmentOptions.Center);
+            var row = ui.ActionButton(employee.Action, w - 237, y + 99, 194, 58,
+                () => ReviewEmployee(employee.Role), employee.Enabled, employee.Hired ? Danger : Primary);
             if (row.Button.interactable && (focus == null || focusRow == i)) focus = row.Button;
         }
         ui.EndList();
@@ -112,7 +184,7 @@ internal sealed partial class ShopPanel
         float w = ui.Width;
         ui.BeginList(430);
         ui.Box(20, 18, w - 40, 396, Color.white);
-        ui.Label((fire ? "Увольнение" : "Наём") + " · " + Name(role), 48, 34, w - 96, 63,
+        ui.Label((fire ? "Увольнение" : "Наём") + " · " + HiringRow.NameOf(role), 48, 34, w - 96, 63,
             30, true, fire ? Danger : Ink);
         ui.Label(offer is { } price
             ? $"Разовый платёж   ${ShopEditor.Money(price.Cost)}      Зарплата   ${ShopEditor.Money(price.Wage)} в день"
@@ -123,7 +195,8 @@ internal sealed partial class ShopPanel
             ui.Label($"Бюджет на день   ${ShopEditor.Money(state.DailyBudget)}      Остаток   ${ShopEditor.Money(state.MinimumBalance)}",
                 48, 172, w - 96, 54, 22);
             if (state.DailyBudget == 0)
-                ui.Label("Закупщик не будет делать заказы.", 48, 231, w - 96, 55, 23, true, Danger);
+                ui.Label("Закупщик не будет делать заказы. Укажите сумму больше нуля в разделе «" +
+                    HiringRow.BudgetPath + "».", 48, 231, w - 96, 55, 23, true, Danger);
             ui.ActionButton("Настроить закупки", 48, 322, 270, 58, () => { editor.Cancel(); Open(false); });
         }
         var cancel = ui.ActionButton("Отмена", w - 476, 322, 192, 58, Back, true, Navy);

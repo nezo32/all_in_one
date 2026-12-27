@@ -26,6 +26,48 @@ internal readonly record struct RackSize(int Model, int Slots, float Width, floa
     }
 }
 
+// Without snap corners, a row of interaction points identifies the front
+// of the collider. Project into its local axes in world metres, ignoring Y.
+internal struct RackApproaches
+{
+    private float minX, maxX, minZ, maxZ;
+    private bool any;
+
+    public void Add(float x, float z)
+    {
+        if (!any)
+        {
+            minX = maxX = x;
+            minZ = maxZ = z;
+            any = true;
+            return;
+        }
+        minX = Math.Min(minX, x);
+        maxX = Math.Max(maxX, x);
+        minZ = Math.Min(minZ, z);
+        maxZ = Math.Max(maxZ, z);
+    }
+
+    public readonly bool? WidthAlongX(float sizeX, float sizeZ)
+    {
+        if (!any || !float.IsFinite(sizeX) || !float.IsFinite(sizeZ) || sizeX <= 0 || sizeZ <= 0 ||
+            !float.IsFinite(minX) || !float.IsFinite(maxX) ||
+            !float.IsFinite(minZ) || !float.IsFinite(maxZ)) return null;
+        // Require one straight row outside a face. A shared point is useful
+        // only if it is centered. Diagonals and conflicting faces are unknown.
+        static bool Row(float low, float high, float near, float far, float depth)
+        {
+            const float tolerance = .055f;
+            float edge = Math.Max(.1f, depth * .5f - tolerance);
+            return far - near <= tolerance && (near >= edge || far <= -edge) &&
+                (high - low >= .1f || (low >= -tolerance && high <= tolerance));
+        }
+        bool x = Row(minX, maxX, minZ, maxZ, sizeZ);
+        bool z = Row(minZ, maxZ, minX, maxX, sizeX);
+        return x == z ? null : x;
+    }
+}
+
 // Reliable, full snapshots. An edit states the intended result at a known
 // revision, so two simultaneous joins cannot toggle the same pair back off.
 internal sealed class RackPairs

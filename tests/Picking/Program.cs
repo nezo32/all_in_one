@@ -298,3 +298,6 @@ try { full.Attempt(new PickTicket(1, 13, 10), () => attempted = true); }
 catch (InvalidOperationException) { }
 Check(!attempted && Snapshot(full).Tickets.Count == 65536);
 Console.WriteLine("PASS oversized optional progress preserves tickets, full history cannot withdraw");
+
+HostTests.Run();
+RecoveryTests.Run();

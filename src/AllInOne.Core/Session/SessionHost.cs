@@ -7,31 +7,46 @@ namespace AllInOne.Core.Session;
 
 /// <summary>
 /// The host is the sole writer of this shop's roster. Dispatch on the game thread.
-/// changeEmployee(role, hire) must synchronously confirm the native action.
+/// changeEmployee must synchronously confirm the native action and its terms.
 /// </summary>
 public sealed class SessionHost
 {
     private readonly object gate = new();
     private readonly Guid sessionId = Guid.NewGuid();
     private readonly EmployeeRoster roster;
-    private readonly Func<EmployeeRole, bool, bool> changeEmployee;
+    private readonly Func<SessionCommand, CommandResult> changeEmployee;
     private readonly HashSet<(int Sender, Guid CommandId)> seen = new();
     private long version;
     private int orderLimit;
     private int unloadingLimit;
     private long dailyBudget;
     private long minimumBalance;
+    private bool paymentBlocked;
 
     public SessionHost(EmployeeRoster roster, Func<EmployeeRole, bool, bool> changeEmployee)
+        : this(roster, Adapt(changeEmployee)) { }
+
+    public SessionHost(EmployeeRoster roster, Func<SessionCommand, CommandResult> changeEmployee)
     {
         this.roster = roster ?? throw new ArgumentNullException(nameof(roster));
         this.changeEmployee = changeEmployee ?? throw new ArgumentNullException(nameof(changeEmployee));
+        paymentBlocked = roster.Ledger.PaymentBlocked;
+    }
+
+    private static Func<SessionCommand, CommandResult> Adapt(Func<EmployeeRole, bool, bool> changeEmployee)
+    {
+        if (changeEmployee == null) throw new ArgumentNullException(nameof(changeEmployee));
+        return command => changeEmployee((EmployeeRole)command.Value, command.Action == SessionAction.Hire)
+            ? CommandResult.Applied : CommandResult.Rejected;
     }
 
     public EmployeeRoster Roster => roster;
 
     // A loaded shop gets a new network identity, never the previous room's command history.
-    public static SessionHost Restore(ShopState? saved, Func<EmployeeRole, bool, bool> changeEmployee)
+    public static SessionHost Restore(ShopState? saved, Func<EmployeeRole, bool, bool> changeEmployee) =>
+        Restore(saved, Adapt(changeEmployee));
+
+    public static SessionHost Restore(ShopState? saved, Func<SessionCommand, CommandResult> changeEmployee)
     {
         if (saved == null) return new SessionHost(new EmployeeRoster(), changeEmployee);
         if (saved.OrderLimit < 0 || saved.UnloadingLimit < 0 || saved.DailyBudget < 0 || saved.MinimumBalance < 0)
@@ -71,7 +86,20 @@ public sealed class SessionHost
     public SessionSnapshot Snapshot()
     {
         lock (gate)
-            return new(sessionId, version, orderLimit, unloadingLimit, dailyBudget, minimumBalance, roster.Snapshot());
+        {
+            SyncPaymentBlock();
+            return new(sessionId, version, orderLimit, unloadingLimit, dailyBudget, minimumBalance, roster.Snapshot(),
+                paymentBlocked);
+        }
+    }
+
+    // A failed debit is a shop change even if no employee was added.
+    // Payroll and automatic purchases also use the same ledger.
+    private void SyncPaymentBlock()
+    {
+        if (paymentBlocked || !roster.Ledger.PaymentBlocked) return;
+        paymentBlocked = true;
+        if (version < long.MaxValue) version++;
     }
 
     /// <summary>sender comes from the transport, including for the host's own commands.</summary>
@@ -83,6 +111,7 @@ public sealed class SessionHost
             // Native callbacks may re-enter through Unity hooks on the same thread.
             if (roster.Applying) return CommandResult.Busy;
             if (!seen.Add((sender, command.CommandId))) return CommandResult.Duplicate;
+            SyncPaymentBlock();
             if (command.ExpectedVersion != version) return CommandResult.Conflict;
             if (version == long.MaxValue) return CommandResult.Rejected;
 
@@ -104,10 +133,16 @@ public sealed class SessionHost
                 case SessionAction.Fire:
                     var role = (EmployeeRole)command.Value;
                     var id = FormattableString.Invariant($"{sessionId:N}:{sender}:{command.CommandId:N}");
-                    bool changed = command.Action == SessionAction.Hire
-                        ? roster.TryHire(role, id, () => changeEmployee(role, true))
-                        : roster.TryFire(role, id, () => changeEmployee(role, false));
-                    if (!changed) return CommandResult.Rejected;
+                    bool hire = command.Action == SessionAction.Hire;
+                    if (hire && paymentBlocked) return CommandResult.PaymentBlocked;
+                    var result = CommandResult.Rejected;
+                    bool Change() => (result = changeEmployee(command)) == CommandResult.Applied;
+                    bool changed = hire ? roster.TryHire(role, id, Change) : roster.TryFire(role, id, Change);
+                    if (!changed)
+                    {
+                        SyncPaymentBlock();
+                        return hire && paymentBlocked ? CommandResult.PaymentBlocked : result;
+                    }
                     break;
                 default:
                     return CommandResult.Invalid;

@@ -9,9 +9,7 @@ using TMPro;
 using UnityEngine.InputSystem;
 using unity::UnityEngine;
 using __Project__.Scripts.Computer;
-using __Project__.Scripts.Computer.Management.CustomizationTab;
 using __Project__.Scripts.Computer.Management.Hiring_Tab;
-using __Project__.Scripts.Computer.Management.MusicPlayerTab;
 
 namespace AllInOne.Mod.UI;
 
@@ -29,12 +27,14 @@ internal sealed partial class ShopPanel : IDisposable
     private ComputerInteraction? interaction;
     private Computer? computer;
     private HiringTab? hiring;
-    private Component? anchor;
+    private readonly ComputerSurface surface = new();
     private RectTransform? host;
     private PanelView? view;
     private TMP_FontAsset? font;
-    private bool open, staff, dirty, hiringActive;
-    private long retryAt, nextSearch;
+    private bool open, staff, dirty, hiringActive, hiringFallback;
+    private bool HandlingCancel => view is { Alive: true } &&
+        view.Selection.CanCancel(open, view.HiringEmbedded && editor.Confirming.HasValue);
+    private long retryAt, nextDiagnostic;
     private int focusRow;
     private Rect geometry;
     private string status = "";
@@ -67,10 +67,10 @@ internal sealed partial class ShopPanel : IDisposable
     private static bool AllowCancel(ComputerInteraction __instance)
     {
         var panel = active;
-        if (panel == null || panel.interaction != __instance) return true;
-        if (panel.input.Used(Time.frameCount)) return false;
-        if (!panel.open || panel.view?.Alive != true) return true;
-        if (panel.input.TryUse(Time.frameCount)) panel.Back();
+        if (panel == null || panel.interaction != __instance || !panel.OwnsComputer()) return true;
+        if (panel.input.Cancelled(Time.frameCount)) return false;
+        if (!panel.HandlingCancel) return true;
+        if (panel.input.TryCancel(Time.frameCount)) panel.Back();
         return false;
     }
 
@@ -84,45 +84,21 @@ internal sealed partial class ShopPanel : IDisposable
         dirty = true;
     }
 
-    private bool TryActivate() => !dirty && host && anchor && input.TryActivate(bridge.Current, Time.frameCount);
+    private bool OwnsComputer()
+    {
+        try { return computer && ComputerSurface.Local(out _) == computer; }
+        catch (Exception) { return false; } // Do not interrupt the game's own OnCancel during teardown.
+    }
+
+    private bool TryActivate() => !dirty && host && OwnsComputer() &&
+        input.TryActivate(bridge.Current, Time.frameCount);
     private PanelNotices ReadNotices() => new(bridge.Current.HasValue, notice(), reviewOrder());
 
-    private bool FindManagement(Computer current)
+    private void Diagnostic(string reason)
     {
-        // AppWindow alone also matches unrelated apps. Require a known management tab.
-        if (host && anchor && (hiring || Environment.TickCount64 < nextSearch)) return true;
-        if (!host || !anchor)
-        {
-            if (view != null) Close();
-            host = null;
-            font = null;
-        }
-
-        nextSearch = Environment.TickCount64 + 500;
-        hiring = current.GetComponentInChildren<HiringTab>(true);
-        Component? tab = hiring;
-        if (!tab) tab = current.GetComponentInChildren<CustomizationTab>(true);
-        if (!tab) tab = current.GetComponentInChildren<MusicPlayerTab>(true);
-        if (!tab)
-        {
-            if (view != null) Close();
-            anchor = null;
-            host = null;
-            return false;
-        }
-        if (anchor == tab && host) return true;
-        anchor = tab;
-        var management = tab!.GetComponentInParent<AppWindow>(true);
-        host = (management ? management!.gameObject : tab.gameObject).GetComponent<RectTransform>();
-        if (!host)
-        {
-            if (view != null) Close();
-            return false;
-        }
-        var sample = tab.GetComponentInChildren<TMP_Text>(true);
-        font = sample ? sample!.font : null;
-        dirty = true;
-        return true;
+        if (Environment.TickCount64 < nextDiagnostic) return;
+        nextDiagnostic = Environment.TickCount64 + 2000;
+        log("Shop panel: " + reason);
     }
 
     public void Update()
@@ -139,12 +115,18 @@ internal sealed partial class ShopPanel : IDisposable
 
     private void UpdatePanel()
     {
-        var player = PlayerManager.HasInstance ? PlayerManager.Instance.LocalPlayer : null;
-        interaction = player ? player!.ComputerInteraction : null;
-        var current = interaction ? interaction!.CurrentComputer : null;
-        if (!current || !current!.m_IsOpen)
+        var keys = Keyboard.current;
+        bool f8 = keys != null && keys.f8Key.wasPressedThisFrame;
+        var current = ComputerSurface.Local(out interaction);
+        surface.HideHint(current);
+        if (!current)
         {
-            if (view != null || computer != null) Detach();
+            if (view != null || computer is not null) Detach();
+            if (f8)
+            {
+                surface.ShowHint();
+                Diagnostic("F8 outside local PC, showing hint.");
+            }
             return;
         }
 
@@ -153,26 +135,50 @@ internal sealed partial class ShopPanel : IDisposable
             Detach();
             computer = current;
         }
-        cart.Update(current, bridge.HasFreshSnapshot ? bridge.Current : null, log);
-        if (!FindManagement(current)) return;
-        if (!host!.gameObject.activeInHierarchy || host.rect.width < 1 || host.rect.height < 1)
+        cart.Update(current!, bridge.HasFreshSnapshot ? bridge.Current : null, log);
+        if (open && !dirty && editor.Editing.HasValue && view?.Field is { } field && field && !editor.Busy)
+            editor.Text = field.text;
+        var target = surface.Resolve(current!, f8, out var activeHiring);
+        bool switched = host != target || hiring != activeHiring || (!open && surface.SelectionChanged);
+        if (switched)
         {
-            if (view != null) Close();
+            if (!open && editor.Confirming.HasValue) editor.Cancel();
+            host = target;
+            hiring = activeHiring;
+            var sample = host.GetComponentInChildren<TMP_Text>(true);
+            font = sample ? sample!.font : null;
+            dirty = true;
+            if (surface.IsFallback) Diagnostic("No native PC canvas, using overlay.");
+        }
+
+        bool inHiring = hiring;
+        if (f8)
+        {
+            if (!open && input.TryUse(Time.frameCount))
+            {
+                if (editor.Confirming.HasValue) editor.Cancel();
+                Open(inHiring && view?.HiringEmbedded != true);
+            }
+            Diagnostic($"F8 local PC, hiring={inHiring}, overlay={surface.IsFallback}, snapshot={bridge.Current.HasValue}.");
+        }
+        if (keys != null && keys.escapeKey.wasPressedThisFrame && HandlingCancel &&
+            input.TryCancel(Time.frameCount)) Back();
+        // A new Canvas may not have a layout yet. Retain F8 for this PC only.
+        if (host!.rect.width < 1 || host.rect.height < 1)
+        {
+            view?.Dispose();
+            view = null;
             return;
         }
 
-        bool inHiring = hiring && hiring!.isActiveAndEnabled;
-        var keys = Keyboard.current;
-        if (!open && keys != null && keys.f8Key.wasPressedThisFrame && input.TryUse(Time.frameCount)) Open(inHiring);
-        if (open && keys != null && keys.escapeKey.wasPressedThisFrame && input.TryUse(Time.frameCount)) Back();
-        if (open && !dirty && editor.Editing.HasValue && view?.Field is { } field && field && !editor.Busy)
-            editor.Text = field.text;
-
-        var newBuyer = open && staff ? QuoteFor(EmployeeRole.Buyer) : null;
-        var newPicker = open && staff ? QuoteFor(EmployeeRole.Picker) : null;
+        bool showStaff = open ? staff : inHiring;
+        var newBuyer = showStaff ? editor.Price(EmployeeRole.Buyer) : null;
+        var newPicker = showStaff ? editor.Price(EmployeeRole.Picker) : null;
         editor.CheckOffer();
+        string currentStatus = showStaff ? editor.HiringStatus : editor.Status;
         if (dirty || view == null || !view.Alive || geometry != host.rect || inHiring != hiringActive ||
-            !input.Current(bridge.Current) || (open && (status != editor.Status ||
+            (showStaff && !editor.Confirming.HasValue && ActivityChanged()) ||
+            !input.Current(bridge.Current) || ((open || inHiring) && (status != currentStatus ||
                       newBuyer != buyer || newPicker != picker)))
         {
             buyer = newBuyer;
@@ -180,25 +186,31 @@ internal sealed partial class ShopPanel : IDisposable
             geometry = host.rect;
             hiringActive = inHiring;
             input.Bind(bridge.Current, Time.frameCount);
-            status = editor.Status;
+            status = currentStatus;
             dirty = false;
+            var previous = !open && !switched && view is { HiringEmbedded: true }
+                ? view.Selection : default;
             view?.Dispose();
             view = new PanelView(host, font, open, TryActivate);
-            Draw(view);
+            Draw(view, previous);
             return;
         }
-        if (!open) return;
-        view.ShowNotices(ReadNotices());
-        updateValidation?.Invoke();
-        view.UpdateFocus();
-        if (keys == null) return;
-        if (keys.tabKey.wasPressedThisFrame && input.TryUse(Time.frameCount)) view.Tab(keys.shiftKey.isPressed);
+        if (!open && !view.HiringEmbedded) return;
+        if (open)
+        {
+            view.ShowNotices(ReadNotices());
+            updateValidation?.Invoke();
+        }
+        var focus = view.UpdateFocus();
+        if (keys == null || !focus.CanTab(open, view.HiringEmbedded)) return;
+        if (keys.tabKey.wasPressedThisFrame && input.TryUse(Time.frameCount)) view.Tab(focus, keys.shiftKey.isPressed);
         if (keys.enterKey.wasPressedThisFrame || keys.numpadEnterKey.wasPressedThisFrame ||
             keys.spaceKey.wasPressedThisFrame) view.Activate();
     }
 
     private void Open(bool personnel)
     {
+        if (!open) hiringFallback = personnel || (hiring && view?.HiringEmbedded != true);
         staff = personnel && !editor.Editing.HasValue;
         open = dirty = true;
         focusRow = 0;
@@ -229,7 +241,7 @@ internal sealed partial class ShopPanel : IDisposable
         cart.Dispose();
         computer = null;
         host = null;
-        anchor = null;
+        surface.Dispose();
         hiring = null;
         font = null;
     }

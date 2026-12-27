@@ -19,6 +19,8 @@
     <Compile Include="../../src/AllInOne.Mod/Racks/RackPairs.cs" Link="RackPairs.cs" />
     <Compile Include="../../src/AllInOne.Mod/Buying/Procurement.cs" Link="Procurement.cs" />
     <Compile Include="../../src/AllInOne.Mod/Staff/StaffFunds.cs" Link="StaffFunds.cs" />
+    <Compile Include="../../src/AllInOne.Mod/Staff/StaffStatus.cs;../../src/AllInOne.Mod/Staff/StaffPose.cs" Link="%(Filename)%(Extension)" />
+    <Compile Include="../../src/AllInOne.Mod/UI/StaffActivity.cs" Link="StaffActivity.cs" />
     <Compile Include="../../src/AllInOne.Mod/Runtime/GameRuntime.cs" Link="GameRuntime.cs" />
   </ItemGroup>
 </Project>

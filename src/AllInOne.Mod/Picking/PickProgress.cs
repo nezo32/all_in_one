@@ -13,6 +13,7 @@ internal sealed class PickProgress
     private readonly Dictionary<(int, PickerAction), int> staged = new();
     public OnlineOrder Order { get; }
     public int Count { get; private set; }
+    public (int Product, int Missing)? Shortage { get; private set; }
 
     public PickProgress(EmployeeRoster roster, string id, IReadOnlyDictionary<int, int> requested,
         IReadOnlyDictionary<int, int>? sealedContents = null)
@@ -45,6 +46,7 @@ internal sealed class PickProgress
     // Restore the pre-step view for the planner until it can commit the batch.
     public bool Advance(Func<int, (long Shelf, long Warehouse)> observe, Func<PickerStep, bool> performOne)
     {
+        Shortage = null;
         foreach (var item in Order.Requested)
         {
             int id = item.Key, remaining = item.Value - Order.Picked[id];
@@ -52,6 +54,8 @@ internal sealed class PickProgress
             var (shelf, warehouse) = observe(id);
             int fromShelf = staged.GetValueOrDefault((id, PickerAction.TakeFromShelf));
             int fromRack = staged.GetValueOrDefault((id, PickerAction.TakeFromWarehouse));
+            long missing = remaining - fromShelf - fromRack - shelf - warehouse;
+            if (missing > 0) Shortage ??= (id, (int)missing);
             // Replenishment cannot displace a unit already inside the bag.
             stock.Set(new ProductStock(id, 0, 1, 1,
                 Math.Min(remaining - fromRack, shelf + fromShelf), warehouse + fromRack));

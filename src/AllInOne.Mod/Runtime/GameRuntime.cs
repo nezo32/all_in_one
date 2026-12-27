@@ -212,8 +212,10 @@ internal sealed class GameRuntime : IDisposable
             {
                 ReleaseWorkers();
                 roster = staff.Roster;
-                buying = new BuyingController(roster, staff.MoveTo, staff.Work, staff.Stop, log, IsHost);
-                picking = new PickingController(roster, staff.MoveTo, staff.Work, staff.Stop, log, IsHost);
+                buying = new BuyingController(roster, staff.MoveTo, staff.Work, staff.Stop, log, IsHost,
+                    status => staff.SetActivity(EmployeeRole.Buyer, status));
+                picking = new PickingController(roster, staff.MoveTo, staff.Work, staff.Stop, log, IsHost,
+                    status => staff.SetActivity(EmployeeRole.Picker, status));
             }
             buying!.Update(snapshot);
             picking!.Update(snapshot);

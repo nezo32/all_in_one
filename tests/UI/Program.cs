@@ -11,6 +11,29 @@ static void Check(bool condition, string scope)
     if (!condition) throw new InvalidOperationException(scope);
 }
 
+Check(ComputerAccess.Hint.Contains("компьютер") && ComputerAccess.Hint.Contains("F8") &&
+      ComputerAccess.Hint.Contains("Наём"), "Outside PC hint explains both entry points");
+Check(!ComputerAccess.Allowed(null, null, false, true, true) &&
+      !ComputerAccess.Allowed(false, true, false, true, true, directOpen: true) &&
+      !ComputerAccess.Allowed(true, false, false, true, true, directOpen: true),
+      "A stale reference or remote computer does not grant control");
+Check(ComputerAccess.Allowed(null, null, false, true, false, directOpen: true),
+      "Original local CurrentComputer + m_IsOpen path works before occupancy is populated");
+Check(!ComputerAccess.Allowed(true, true, true, true, true) &&
+      !ComputerAccess.Allowed(true, null, false, false, false) &&
+      !ComputerAccess.Allowed(null, true, false, false, true),
+      "No editing while placing the computer, watching the door, or outside the PC");
+Check(ComputerAccess.Allowed(true, null, false, true, false) &&
+      ComputerAccess.Allowed(null, true, false, true, false) &&
+      ComputerAccess.Allowed(true, true, false, false, true),
+      "Local open PC, replicated ownership, and late open flag with local active screen");
+Check(ComputerAccess.InHiring(true, true, null) && ComputerAccess.InHiring(true, null, true) &&
+      ComputerAccess.InHiring(true, null, null) && !ComputerAccess.InHiring(false, true, true) &&
+      !ComputerAccess.InHiring(true, false, true) && !ComputerAccess.InHiring(true, null, false),
+      "Current tab and visible hiring content, with fallback for standalone PC");
+Console.WriteLine("PASS F8 outside hint, local and remote computer guards, hiring tab selection");
+HiringTests.Run();
+
 int paidActions = 0;
 long now = 0;
 bool accept = true;
@@ -155,7 +178,8 @@ Check(client.Busy && peer.Refreshing && peer.Outbox.Count == 1 &&
 peer.Transfer(host);
 host.Transfer(peer);
 Check(!client.Busy && peer.State.Roster.PickerHired && paidActions == 5 &&
-      !client.Status.Contains("Применено") && !client.Status.Contains("Сохранено"), "No false receipt");
+      !client.Status.Contains("Применено") && !client.Status.Contains("Сохранено") &&
+      client.Status.Contains("штат") && client.Status.Contains("баланс"), "No false receipt after timeout");
 peer.CanSend = false;
 client.Confirm(EmployeeRole.Picker);
 Check(!client.CanRefresh && !client.Submit(peer.State.Version) && !client.Confirming.HasValue &&
@@ -217,6 +241,41 @@ client.Edit(SessionAction.SetDailyBudget);
 peer.Exit();
 Check(client.Busy && !client.Editing.HasValue && client.Text == "", "Room reset");
 Console.WriteLine("PASS timeout recovery, no false success, room reset");
+
+var reconnect = new Node(() => throw new Exception(), () => now);
+using var returning = new ShopEditor(reconnect, _ => offer);
+reconnect.Join(2);
+reconnect.Transfer(host);
+host.Transfer(reconnect);
+returning.Confirm(EmployeeRole.Buyer);
+Check(returning.Submit(reconnect.State.Version), "Hire before disconnect");
+reconnect.Transfer(host);
+host.Outbox.Clear();
+reconnect.Exit();
+returning.Cancel(); // Closing the PC while disconnected must not acknowledge an unseen warning.
+Check(returning.Status == "" && returning.Busy, "No old shop notice while offline");
+reconnect.Join(2);
+reconnect.Transfer(host);
+host.Transfer(reconnect);
+var review = returning.Status;
+Check(review.Contains("штат") && review.Contains("баланс") && reconnect.State.Roster.BuyerHired &&
+    paidActions == 6, "Check the roster and balance after an interrupted hire");
+owner.Edit(SessionAction.SetOrderLimit);
+owner.Text = "17";
+owner.Unlimited = false;
+Check(owner.Submit(host.State.Version), "Another edit after recovery");
+host.Frame();
+host.Transfer(reconnect);
+Check(reconnect.State.OrderLimit == 17 && returning.Status == review, "A later snapshot hid the warning");
+host.Exit();
+host.Join(1);
+host.Publish();
+host.Transfer(reconnect);
+reconnect.Transfer(host);
+host.Transfer(reconnect);
+Check(!returning.Busy && returning.Status == "" && !reconnect.State.Roster.BuyerHired &&
+    paidActions == 6, "Warning or command leaked to another shop");
+Console.WriteLine("PASS disconnected hire, same-shop warning across redraws, no replay or cross-shop notice");
 
 int roomLimit = 60;
 var other = new Node(() => new SessionHost(new EmployeeRoster(), (_, _) => true), () => now, () => roomLimit);

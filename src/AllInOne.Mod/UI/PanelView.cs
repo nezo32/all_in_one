@@ -13,7 +13,7 @@ using Object = unity::UnityEngine.Object;
 namespace AllInOne.Mod.UI;
 
 /// <summary>Owns one generation of controls on the game's world-space computer canvas.</summary>
-internal sealed class PanelView : IDisposable
+internal sealed partial class PanelView : IDisposable
 {
     public static readonly Color Ink = new(.08f, .17f, .25f);
     public static readonly Color Muted = new(.23f, .31f, .4f);
@@ -40,7 +40,7 @@ internal sealed class PanelView : IDisposable
     public float Width { get; }
     public float Height { get; }
     public TMP_InputField? Field { get; private set; }
-    public bool Alive => root && root.gameObject.activeInHierarchy;
+    public bool Alive => root && root.gameObject.activeInHierarchy && HiringCurrent();
 
     public PanelView(RectTransform host, TMP_FontAsset? font, bool open, Func<bool> tryActivate)
     {
@@ -150,7 +150,7 @@ internal sealed class PanelView : IDisposable
     }
 
     public (Button Button, TMP_Text Label) ActionButton(string text, float x, float y, float w, float h,
-        Action click, bool enabled = true, Color? tint = null)
+        Action click, bool enabled = true, Color? tint = null, bool darkBackground = false)
     {
         var background = Box(x, y, w, h, tint ?? Primary);
         var button = background.gameObject.AddComponent<Button>();
@@ -161,7 +161,7 @@ internal sealed class PanelView : IDisposable
         var label = Label(text, 8, 2, w - 16, h - 4, 21, true, Color.white, TextAlignmentOptions.Center);
         parent = previous;
         int index = controls.Count;
-        Track(button, click, parent == root && y < 98);
+        Track(button, click, darkBackground);
         UnityAction handler = new Action(() => Invoke(index));
         listeners.Add(handler);
         button.onClick.AddListener(handler);
@@ -192,31 +192,59 @@ internal sealed class PanelView : IDisposable
 
     private void Invoke(int index)
     {
-        if (disposed || !Alive || !controls[index].Control.interactable ||
+        if (disposed || !Alive || !controls[index].Control.IsInteractable() ||
             controls[index].Click is not { } click || !tryActivate()) return;
+        // Navigation.None does not select buttons on pointer down.
+        if (HiringEmbedded) Focus(controls[index].Control);
         click();
+    }
+
+    public void RestoreFocus(int? index)
+    {
+        if (index is not int i || i < 0 || i >= controls.Count) return;
+        if (controls[i].Control.IsInteractable()) Focus(controls[i].Control);
+        else Tab(new PanelFocus(i), false);
     }
 
     public void Focus(Selectable? target)
     {
-        if (!target || !target!.interactable || !EventSystem.current) return;
+        if (!target || !target!.IsInteractable() || !EventSystem.current) return;
         EventSystem.current.SetSelectedGameObject(target.gameObject);
         if (target == Field) Field!.ActivateInputField();
         UpdateFocus();
     }
 
-    public void UpdateFocus()
+    public PanelFocus Selection
     {
-        var system = EventSystem.current;
-        if (!system) return;
-        var focused = system.currentSelectedGameObject;
-        var index = controls.FindIndex(c => c.Control.gameObject == focused && c.Control.interactable);
-        if (selected == index) return;
+        get
+        {
+            var system = EventSystem.current;
+            if (!system) return new(null, Foreign: true);
+            var focused = system.currentSelectedGameObject;
+            if (!focused) return default;
+            for (int i = 0; i < controls.Count; ++i)
+            {
+                var control = controls[i].Control;
+                if (control && control.gameObject == focused)
+                    return control.IsInteractable() ? new(i) : default;
+            }
+            return new(null, Foreign: true);
+        }
+    }
+
+    public PanelFocus UpdateFocus()
+    {
+        var focus = Selection;
+        int index = focus.Index ?? -1;
+        if (selected == index) return focus;
         if (selected >= 0) controls[selected].Border.enabled = false;
         selected = index;
-        if (index < 0) return;
-        controls[index].Border.enabled = true;
-        RevealSelection();
+        if (index >= 0)
+        {
+            controls[index].Border.enabled = true;
+            RevealSelection();
+        }
+        return focus;
     }
 
     private void RevealSelection(float? previousHeight = null)
@@ -235,15 +263,10 @@ internal sealed class PanelView : IDisposable
         content.anchoredPosition = pos;
     }
 
-    public void Tab(bool reverse)
+    public void Tab(PanelFocus focus, bool reverse)
     {
-        int n = controls.Count;
-        int current = selected < 0 && reverse ? 0 : selected;
-        for (int i = 1; i <= n; ++i)
-        {
-            var target = controls[(n + current + (reverse ? -i : i)) % n].Control;
-            if (target.interactable) { Focus(target); return; }
-        }
+        if (focus.Next(controls.Count, reverse, i => controls[i].Control.IsInteractable()) is int target)
+            Focus(controls[target].Control);
     }
 
     public void Activate()
@@ -254,6 +277,7 @@ internal sealed class PanelView : IDisposable
     public void Dispose()
     {
         disposed = true;
+        RestoreHiring();
         if (root)
         {
             root.gameObject.SetActive(false);

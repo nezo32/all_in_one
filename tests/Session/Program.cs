@@ -32,7 +32,8 @@ static void Check(bool condition, [System.Runtime.CompilerServices.CallerArgumen
 static SessionHost Create() => new(new EmployeeRoster(), (_, _) => true);
 
 static SessionCommand Command(SessionSnapshot state, SessionAction action, long value, Guid? id = null) =>
-    new(state.SessionId, state.Version, id ?? Guid.NewGuid(), action, value);
+    new(state.SessionId, state.Version, id ?? Guid.NewGuid(), action, value,
+        action == Hire ? 10000 : 0, action == Hire ? 2500 : 0);
 
 static SessionSnapshot Send(SessionHost host, int sender, SessionAction action, long value)
 {
@@ -273,6 +274,10 @@ static void InvalidData()
         default, Command(state, SetOrderLimit, (long)int.MaxValue + 1),
         Command(state, SetMinimumBalance, -1), Command(state, SetDailyBudget, -1),
         Command(state, SetUnloadingLimit, -1), Command(state, Hire, 2), Command(state, Fire, 1L << 32),
+        new SessionCommand(state.SessionId, state.Version, Guid.NewGuid(), Hire, 0),
+        new SessionCommand(state.SessionId, state.Version, Guid.NewGuid(), Hire, 0, 10000, 0),
+        new SessionCommand(state.SessionId, state.Version, Guid.NewGuid(), Hire, 0, -1, 2500),
+        new SessionCommand(state.SessionId, state.Version, Guid.NewGuid(), Fire, 0, 10000, 2500),
         Command(state, (SessionAction)255, 0), Command(state, Hire, 0, Guid.Empty)
     })
     {
@@ -300,8 +305,27 @@ static void InvalidData()
             Reject(bad);
         }
     }
-    // v1 fields: invalid role, action code, signed values, roster flags and paid period sentinel.
-    foreach (int i in new[] { 28, 45, 46, 53 })
+    // A v1 hire has no prices. Neither legacy headers nor an extended fire are accepted.
+    var legacy = action[..54];
+    legacy[3] = 1;
+    Reject(legacy);
+    foreach (var bytes in new[] { request, action, snapshot })
+    {
+        var old = bytes.ToArray();
+        old[3] = 1;
+        Reject(old);
+    }
+    var extendedFire = action.ToArray();
+    extendedFire[45] = (byte)Fire;
+    Reject(extendedFire);
+    foreach (int i in new[] { 54, 62 })
+    {
+        var zero = action.ToArray();
+        Array.Clear(zero, i, 8);
+        Reject(zero);
+    }
+    // Invalid role, action code, signed values, roster flags and paid period sentinel.
+    foreach (int i in new[] { 28, 45, 46, 53, 61, 69 })
     {
         var bad = action.ToArray();
         bad[i] = 255;

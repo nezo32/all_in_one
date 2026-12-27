@@ -16,8 +16,9 @@ internal abstract class SessionChannel
     private readonly Dictionary<int, int> received = new();
     private SessionReplica replica = new();
     private int local, master;
-    private long windowEnd, deadline, nextRead, nextBroadcast, validUntil, readExpires;
-    private Guid? read;
+    private long windowEnd, deadline, nextBroadcast, validUntil;
+    private readonly SessionRead read = new(ReplicaLifetime);
+    private bool revoked, missedChange;
     private SessionCommand? pending;
 
     protected SessionChannel(Func<SessionHost> createHost,
@@ -30,11 +31,11 @@ internal abstract class SessionChannel
 
     public SessionSnapshot? Current => replica.Current;
     public bool HasFreshSnapshot => Connected && Current.HasValue &&
-        (IsHost || (!Refreshing && clock() < validUntil));
+        (IsHost || (!revoked && !Refreshing && clock() < validUntil && (!pending.HasValue || clock() < deadline)));
     public SessionHost? Host { get; private set; }
     public bool IsHost => Host != null;
     public Guid? Pending => pending?.CommandId;
-    public bool Refreshing => read.HasValue;
+    public bool Refreshing => read.Pending;
     public event Action<SessionSnapshot>? Changed;
     public event Action? Reset;
     public event Action<Guid, CommandResult, long>? Completed;
@@ -84,10 +85,11 @@ internal abstract class SessionChannel
         replica = new SessionReplica();
         inbox.Clear();
         received.Clear();
-        read = null;
+        read.Clear();
+        revoked = missedChange = false;
         pending = null;
-        Reset?.Invoke();
         if (outstanding.HasValue) Uncertain?.Invoke(outstanding.Value);
+        Reset?.Invoke();
     }
 
     public bool Submit(SessionCommand command)
@@ -120,19 +122,17 @@ internal abstract class SessionChannel
             Publish();
             return;
         }
-        if (!read.HasValue || clock() >= readExpires)
-        {
-            read = Guid.NewGuid();
-            readExpires = clock() + ReplicaLifetime;
-        }
-        nextRead = clock() + 3000;
-        Send(master, SessionReply.Request(read.Value));
+        if (read.Request(clock()) is { } nonce) Send(master, SessionReply.Request(nonce));
     }
 
     protected void Receive(int sender, byte[] data)
     {
         if (local == 0 || sender <= 0 || sender == local || (!IsHost && sender != master) ||
-            inbox.Count >= 128 || data.Length is < 5 or > 128 || !IsMember(sender)) return;
+            data.Length is < 5 or > 128 || !IsMember(sender)) return;
+        // PUN can call us before native checkout or a button handler in this frame.
+        // Revoke immediately, but keep game effects and callbacks inside Tick.
+        bool changed = !IsHost && Current is { } current && Revokes(current, data);
+        revoked |= changed;
         var now = clock();
         if (now >= windowEnd)
         {
@@ -140,20 +140,35 @@ internal abstract class SessionChannel
             received.Clear();
         }
         received.TryGetValue(sender, out int count);
-        if (count >= (IsHost ? 16 : 128)) return;
+        if (inbox.Count >= 128 || count >= (IsHost ? 16 : 128))
+        {
+            // During a read even the very first pause may qualify a queued answer.
+            missedChange |= changed || Refreshing;
+            return;
+        }
         received[sender] = count + 1;
         inbox.Enqueue((sender, data));
+    }
+
+    private bool Revokes(SessionSnapshot current, byte[] data)
+    {
+        if (SessionReply.TryPause(data, out var paused)) return paused == current.SessionId;
+        if (!SessionCodec.TryDecodeSnapshot(data, out var state))
+        {
+            if (!SessionReply.TryDecode(data, out var id, out var result, out state) ||
+                !result.HasValue || id != Pending) return false;
+        }
+        return state.SessionId != current.SessionId || state.Version > current.Version;
     }
 
     protected void Tick()
     {
         // Expire before dispatch, so queued packets from before a stall cannot revive a shop.
-        if (!IsHost && Current.HasValue && clock() >= validUntil)
+        if (!IsHost && (missedChange || (Current.HasValue && clock() >= validUntil)))
         {
             Rejoin();
             return;
         }
-        if (Refreshing && clock() >= readExpires) Refresh();
         // A late receipt may already be in the queue when the game resumes after a long frame.
         if (!IsHost && pending is SessionCommand command && clock() >= deadline)
         {
@@ -169,7 +184,8 @@ internal abstract class SessionChannel
             if (Host != null) Dispatch(item.Sender, item.Data);
             else if (item.Sender == master) ApplyReply(item.Sender, item.Data);
         }
-        if (Refreshing && clock() >= nextRead) Refresh();
+        if (Refreshing) FinishRead();
+        if (inbox.Count == 0 && !missedChange) revoked = false;
         if (IsHost && clock() >= nextBroadcast) Publish();
     }
 
@@ -190,7 +206,7 @@ internal abstract class SessionChannel
         if (!SessionCodec.TryDecodeCommand(data, out var command)) return;
         var result = Host!.Apply(sender, command);
         var snapshot = Host.Snapshot();
-        if (result == CommandResult.Applied) Publish();
+        if (result == CommandResult.Applied || Current?.PaymentBlocked != snapshot.PaymentBlocked) Publish();
         if (sender == local) Complete(local, command.CommandId, result, snapshot);
         else Send(sender, SessionReply.Encode(command.CommandId, result, snapshot));
     }
@@ -207,7 +223,7 @@ internal abstract class SessionChannel
             {
                 // The host may pause during the initial read or retry a missed pause.
                 // Invalidate the old read without resetting empty staff and UI again.
-                read = null;
+                read.Clear();
                 Refresh();
             }
             return;
@@ -216,6 +232,7 @@ internal abstract class SessionChannel
         {
             // A missed pause or delayed broadcast can indicate another shop.
             // Only a fresh response from the same master may replace the session.
+            read.Broadcast(update);
             if (Current is not { } active) return;
             if (active.SessionId == update.SessionId) Accept(sender, update);
             else Rejoin(); // Drop the old replica, pending command and any pre-switch read.
@@ -227,25 +244,44 @@ internal abstract class SessionChannel
             Complete(sender, id, result.Value, state);
             return;
         }
-        if (read != id) return;
-        if (Current is SessionSnapshot current)
+        if (Current is { } known && known.SessionId == state.SessionId &&
+            (state.Version < known.Version || (state.Version == known.Version && !state.Equals(known)))) return;
+        read.Receive(id, state, clock());
+    }
+
+    // Compare all the answers delivered in this frame before publishing any of them.
+    private void FinishRead()
+    {
+        if (read.Conflicting)
         {
-            if (current.SessionId != state.SessionId)
-            {
-                replica = new SessionReplica();
-                Reset?.Invoke();
-            }
-            else if (state.Version < current.Version ||
-                (state.Version == current.Version && !state.Equals(current))) return;
+            read.Clear(afterConflict: true);
+            Refresh();
+            return;
         }
-        read = null;
-        Accept(sender, state);
+        if (read.Answer is not { } state)
+        {
+            Refresh();
+            return;
+        }
+        if (Current is { } current && current.SessionId != state.SessionId)
+        {
+            replica = new SessionReplica();
+            Reset?.Invoke();
+        }
+        read.Clear();
+        Accept(master, state);
     }
 
     private void Complete(int sender, Guid id, CommandResult result, SessionSnapshot state)
     {
-        if (pending is not SessionCommand command || command.CommandId != id ||
-            state.SessionId != command.SessionId || state.Version < command.ExpectedVersion ||
+        if (pending is not SessionCommand command || command.CommandId != id) return;
+        if (state.SessionId != command.SessionId)
+        {
+            // The same master has already moved on. Do not retry the mutation.
+            Rejoin();
+            return;
+        }
+        if (state.Version < command.ExpectedVersion ||
             (Current is SessionSnapshot current && state.Version == current.Version && !state.Equals(current)) ||
             (result == CommandResult.Applied && !Matches(command, state))) return;
         Accept(sender, state);

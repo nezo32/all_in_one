@@ -16,43 +16,21 @@ internal readonly record struct RackSection(int View, RackSize Size, Vector3 Cen
         section = default;
         if (!rack || !rack.isActiveAndEnabled || rack.IsPlacingMode || !rack.PlacingMode ||
             rack.PlacingMode.IsPlacingMode || !rack.OwnNetworkRack || rack.OwnNetworkRack.ViewId <= 0 ||
-            rack.m_RackSlots is not { Length: > 0 } slots || !slots[0]) return false;
+            rack.m_RackSlots is not { Length: > 0 } slots) return false;
         var placement = rack.PlacingMode;
         var box = placement.m_PlacingModeCollider;
         if (!box) box = placement.m_PlacingCollider?.TryCast<BoxCollider>();
         if (!box && placement.PhysicalColliders is { Length: 1 } physical)
             box = physical[0]?.TryCast<BoxCollider>();
         if (box == null || !box) return false;
-        var body = box.transform;
-        var center = body.TransformPoint(box.center);
         var snap = rack.GetComponentInChildren<FurnitureSnapPointSetup>(true);
-        Vector3 side;
-        bool hasSnap = snap && snap.FrontLeft && snap.FrontRight;
-        if (hasSnap)
-            side = snap.FrontRight.position - snap.FrontLeft.position;
-        else
-        {
-            // Pick the body axis perpendicular to the stocker's approach.
-            var aisle = slots[0].InteractionPosition - center;
-            if (Math.Abs(Vector3.Dot(aisle, body.right)) + Math.Abs(Vector3.Dot(aisle, body.forward)) < .1f)
-                return false;
-            side = Math.Abs(Vector3.Dot(aisle, body.right)) < Math.Abs(Vector3.Dot(aisle, body.forward))
-                ? body.right : body.forward;
-        }
-        side.y = 0;
-        if (side.sqrMagnitude < .01f) return false;
-        float snapWidth = side.magnitude;
-        side = side.normalized;
-        var x = body.TransformVector(Vector3.right * box.size.x);
-        var y = body.TransformVector(Vector3.up * box.size.y);
-        var z = body.TransformVector(Vector3.forward * box.size.z);
-        float Length(Vector3 axis) => Math.Abs(Vector3.Dot(x, axis)) +
-            Math.Abs(Vector3.Dot(y, axis)) + Math.Abs(Vector3.Dot(z, axis));
-        float width = Length(side);
-        if (hasSnap && Math.Abs(snapWidth - width) < .25f) width = snapWidth;
-        var size = new RackSize(rack.ID, slots.Length, width, Length(Vector3.up),
-            Length(Vector3.Cross(side, Vector3.up)));
-        section = new RackSection(rack.OwnNetworkRack.ViewId, size, center, side);
+        var shape = new RackFootprint(rack, box, snap);
+        float width = shape.Width;
+        if (!float.IsFinite(width) || width <= 0) return false;
+        if (shape.SnapWidth > 0 && Math.Abs(shape.SnapWidth - width) < .25f) width = shape.SnapWidth;
+        var size = new RackSize(rack.ID, slots.Length, width, shape.Length(Vector3.up),
+            shape.Length(Vector3.Cross(shape.Side, Vector3.up)));
+        section = new RackSection(rack.OwnNetworkRack.ViewId, size, shape.Center, shape.Side);
         return true;
     }
 

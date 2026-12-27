@@ -5,9 +5,12 @@ using System.Collections.Generic;
 using AllInOne.Core.Employees;
 using AllInOne.Core.Session;
 using AllInOne.Mod.Network;
+using AllInOne.Mod.Staff;
 using Photon.Pun;
 using unity::UnityEngine;
+using Computer = __Project__.Scripts.Computer.Computer;
 using Items = Il2CppSystem.Collections.Generic.List<ItemQuantity>;
+using Supply = AllInOne.Mod.Buying.BoxInventory.Deliveries.Supply;
 
 namespace AllInOne.Mod.Buying;
 
@@ -20,15 +23,26 @@ internal sealed class BuyingController : IDisposable
     private readonly Action<EmployeeRole> stop;
     private readonly Action<string> log;
     private readonly Func<bool>? canAct;
+    private readonly Action<string>? activity;
     private readonly IntPtr? room = PhotonNetwork.CurrentRoom?.Pointer;
     private enum Stage { Idle, Inspect, Order }
     private Stage stage;
-    private Vector3 rack;
-    private long nextAction, timeout;
-    private bool disposed, reported;
+    private readonly List<(int Product, RackSlot Slot)> targets = new();
+    private readonly BoxInventory.Deliveries deliveries;
+    private long observedSupply = StaffFunds.SupplyRevision;
+    private int target;
+    private Computer? linkedComputer;
+    private long nextAction, timeout, nextDiagnostic, nextObservation;
+    private bool disposed, updating;
+    private string status = "";
+    private const string Unconfirmed = "Сверьте оплату и доставку";
+    private const string Delivered = "Заказ оплачен и доставлен";
+    private const string SplitDelivery = "Партия оплачена, далее новый сбор";
+    private const string AwaitDelivery = "Сверьте оплаченную поставку";
 
     public BuyingController(EmployeeRoster roster, Func<EmployeeRole, Vector3, bool> moveTo,
-        Action<EmployeeRole, bool> work, Action<EmployeeRole> stop, Action<string> log, Func<bool>? canAct = null)
+        Action<EmployeeRole, bool> work, Action<EmployeeRole> stop, Action<string> log, Func<bool>? canAct = null,
+        Action<string>? activity = null)
     {
         purchases = new Procurement(roster);
         this.moveTo = moveTo;
@@ -36,131 +50,256 @@ internal sealed class BuyingController : IDisposable
         this.stop = stop;
         this.log = log;
         this.canAct = canAct;
+        this.activity = activity;
+        deliveries = new(observedSupply);
+        ObserveSupply(0);
     }
 
     private bool Host => (canAct?.Invoke() ?? true) && PhotonAuthority.IsLocalMaster &&
         room == PhotonNetwork.CurrentRoom?.Pointer;
 
-    public void Update(SessionSnapshot snapshot)
+    public void Update(SessionSnapshot snapshot) => Tick(snapshot, Environment.TickCount64);
+
+    internal void Tick(SessionSnapshot snapshot, long now)
     {
-        if (disposed) return;
-        long now = Environment.TickCount64;
-        if (!snapshot.Roster.BuyerHired || snapshot.DailyBudget == 0 || purchases.Uncertain || !Host)
-        {
-            Finish(now);
-            return;
-        }
-        if (now < nextAction || Time.timeScale <= 0) return;
+        if (disposed || updating) return;
+        updating = true;
+        string failure = "Ошибка проверки рынка";
         try
         {
-            if (!MarketOpen(out var cart) || (stage != Stage.Idle && now >= timeout))
+            ObserveSupply(now);
+            if (!snapshot.Roster.BuyerHired || !Host)
             {
-                Finish(now);
+                Finish(now, "");
                 return;
             }
-
+            long revision = StaffFunds.SupplyRevision;
+            if (revision != observedSupply)
+            {
+                observedSupply = revision;
+                log("Buyer: external supply payment signal since previous tick.");
+            }
+            if (purchases.Uncertain) { Finish(now, Unconfirmed); return; }
+            if (snapshot.DailyBudget == 0) { Finish(now, "Задайте дневной бюджет"); return; }
+            if (now < nextAction || Time.timeScale <= 0) return;
+            if (MarketBlocked(out var cart, out var pc) is string reason)
+            {
+                Finish(now, reason);
+                return;
+            }
             if (stage == Stage.Idle)
             {
-                nextAction = now + 4000;
-                Scan(snapshot, cart, preview: true);
-                if (stage == Stage.Inspect)
-                {
-                    nextAction = now;
-                    timeout = now + 60000;
-                }
+                failure = "Ошибка проверки запасов";
+                var result = Scan(snapshot, cart, now, preview: true);
+                if (stage != Stage.Inspect) { Finish(now, result); return; }
+                timeout = now + 60000;
+                Show(result);
             }
-            else if (stage == Stage.Inspect)
+            if (stage == Stage.Inspect)
             {
-                if (!moveTo(Role, rack)) return;
+                failure = "Ошибка пути к стеллажу";
+                var (product, slot) = targets[target];
+                bool available = now < timeout && slot && slot.HasLabel && slot.Data.ProductID == product;
+                if (!available || !moveTo(Role, slot.InteractionPosition))
+                {
+                    // A false MoveTo also means the agent is walking normally.
+                    if (available && !StaffController.IsBlocked(Role)) return;
+                    if (++target >= targets.Count) Finish(now, "Нет пути к стеллажу");
+                    else
+                    {
+                        timeout = now + 60000;
+                        Show("Ищет другой стеллаж");
+                    }
+                    return;
+                }
                 work(Role, false);
+                Show("Проверяет запасы");
                 stage = Stage.Order;
                 nextAction = now + 900;
+                timeout = nextAction + 60000;
             }
-            else if (moveTo(Role, cart.m_computerRef.m_PlayerPosition.position))
+            else
             {
+                failure = "Ошибка пути к компьютеру";
+                if (now >= timeout) { Finish(now, "Нет пути к компьютеру"); return; }
+                Show("Идёт к компьютеру");
+                if (!moveTo(Role, pc.m_PlayerPosition.position)) return;
                 work(Role, false);
                 // Do not spend a stale quote after walking through the shop.
-                Scan(snapshot, cart, preview: false);
-                Finish(now);
+                failure = "Ошибка проверки закупки";
+                Finish(now, Scan(snapshot, cart, now, preview: false));
             }
-            reported = false;
         }
         catch (Exception error)
         {
-            Finish(now);
-            if (!reported) log($"Buyer scan interrupted ({error.GetType().Name}).");
-            reported = true;
+            Finish(now, purchases.Uncertain ? Unconfirmed : failure, error);
         }
-        finally
-        {
-            if (purchases.Uncertain)
-                log("Buyer stopped. Check the delivery and shop balance before restarting.");
-        }
+        finally { updating = false; }
     }
 
-    private static bool MarketOpen(out MarketShoppingCart cart)
+    private string? MarketBlocked(out MarketShoppingCart cart, out Computer pc)
     {
         cart = null!;
+        pc = null!;
         // During load the managers can precede the local player and the restored inventory.
-        if (!PlayerManager.HasInstance || !PlayerManager.Instance.LocalPlayer ||
-            !CartManager.HasInstance || !DayCycleManager.HasInstance || DayCycleManager.Instance.EndOfDay)
-            return false;
+        if (!PlayerManager.HasInstance || !PlayerManager.Instance.LocalPlayer) return "Ждёт загрузки игрока";
+        if (!DayCycleManager.HasInstance) return "Ждёт загрузки дня";
+        if (DayCycleManager.Instance.EndOfDay) return "Рабочий день завершён";
+        if (!CartManager.HasInstance) return "Ждёт загрузки рынка";
         cart = CartManager.Instance.MarketShoppingCart;
-        if (!cart || cart.TooLateToOrderGoods || cart.CloseMarket || !cart.m_canPurchase) return false;
-        var pc = cart.m_computerRef;
-        return pc && pc.m_PlayerPosition && !pc.IsOccupied && !pc.NeedRepair && !pc.IsInPlacingMode;
+        if (!cart) return "Ждёт загрузки рынка";
+        // m_canPurchase belongs to the player's cart. The buyer has its own
+        // CartData, quote, affordability check and delivery confirmation.
+        if (cart.TooLateToOrderGoods) return "Время закупок истекло";
+        if (cart.CloseMarket) return "Рынок закрыт";
+        pc = cart.m_computerRef;
+        if (!pc)
+        {
+            // When the UI is inactive the reverse reference may be the only
+            // one available. Never route to a different shop's computer.
+            if (!linkedComputer || linkedComputer!.MarketShoppingCart != cart)
+            {
+                linkedComputer = null;
+                foreach (var candidate in unity::UnityEngine.Object.FindObjectsOfType<Computer>())
+                    if (candidate && candidate.MarketShoppingCart == cart)
+                    {
+                        linkedComputer = candidate;
+                        break;
+                    }
+            }
+            pc = linkedComputer!;
+        }
+        if (!pc || !pc.m_PlayerPosition) return "Нет точки у компьютера";
+        if (pc.IsOccupied) return "Ждёт свободный компьютер";
+        if (pc.NeedRepair) return "Почините компьютер";
+        if (pc.IsInPlacingMode) return "Завершите установку ПК";
+        return null;
     }
 
-    private void Scan(SessionSnapshot state, MarketShoppingCart cart, bool preview)
+    private static string? StockBlocked()
     {
-        if (!InventoryManager.HasInstance || !StorageStreet.HasInstance || !RackManager.HasInstance ||
-            !DisplayManager.HasInstance || !PriceManager.HasInstance || !IDManager.HasInstance ||
-            !ProductLicenseManager.HasInstance || !MoneyManager.HasInstance || !NetworkLimiter.HasInstance ||
-            !DeliveryManager.HasInstance || !NetworkObjectGenerator.HasInstance) return;
+        if (!InventoryManager.HasInstance) return "Ждёт данных о запасах";
+        if (!EmployeeManager.HasInstance) return "Ждёт данных о грузчиках";
+        if (!StorageStreet.HasInstance) return "Ждёт данных о выгрузке";
+        if (!RackManager.HasInstance) return "Ждёт данных о стеллажах";
+        return null;
+    }
+
+    // A player can pay before the first quote and use the goods while the
+    // buyer is paused. Watch only startup and outstanding manual payments.
+    private void ObserveSupply(long now)
+    {
+        if (now < nextObservation) return;
+        long revision = StaffFunds.SupplyRevision;
+        if (!deliveries.NeedsObservation(revision)) return;
+        try
+        {
+            if (!Host || !PlayerManager.HasInstance || !PlayerManager.Instance.LocalPlayer || StockBlocked() != null)
+                return;
+            if (deliveries.Scan(ReadBoxes(null, out _, out _), revision, now, passive: true) == Supply.Ready) return;
+        }
+        catch (Exception error)
+        {
+            // Leave conflicting or incomplete data to the normal guarded scan.
+            log($"Buyer: supply observation unavailable ({error.GetType().Name}).");
+        }
+        nextObservation = now + 4000;
+    }
+
+    private string Scan(SessionSnapshot state, MarketShoppingCart cart, long now, bool preview)
+    {
+        if (StockBlocked() is string reason) return reason;
+        if (!DisplayManager.HasInstance) return "Ждёт данных о полках";
+        if (!PriceManager.HasInstance) return "Ждёт цен";
+        if (!IDManager.HasInstance) return "Ждёт каталога товаров";
+        if (!ProductLicenseManager.HasInstance) return "Ждёт данных о лицензиях";
+        if (!MoneyManager.HasInstance) return "Ждёт данных о балансе";
+        if (!NetworkLimiter.HasInstance) return "Ждёт сетевых лимитов";
+        if (!DeliveryManager.HasInstance) return "Ждёт службу доставки";
+        if (!NetworkObjectGenerator.HasInstance) return "Ждёт сетевую поставку";
         var money = MoneyManager.Instance;
-        if (!PhotonAuthority.IsOfflineRoom && !money.NetworkMoneyManager) return;
+        if (!PhotonAuthority.IsOfflineRoom && !money.NetworkMoneyManager) return "Ждёт сетевой баланс";
         int day = DayCycleManager.Instance.CurrentDay;
         bool SameShop() => !disposed && Host && DayCycleManager.HasInstance && DayCycleManager.Instance.CurrentDay == day &&
             MoneyManager.HasInstance && money == MoneyManager.Instance;
         float balance = money.Money;
-        if (Procurement.Cents(balance) <= state.MinimumBalance) return;
+        if (Procurement.Cents(balance) <= state.MinimumBalance) return "Достигнут резерв магазина";
         var fees = new List<ShippingRate>();
         var rates = cart.m_ShippingCosts;
+        if (rates == null || rates.Count == 0) return "Нет тарифов доставки";
         for (int i = 0; i < rates.Count; ++i)
         {
             var rate = rates[i];
             var range = rate.ItemCount;
-            if (range.x < 0 || range.y < range.x || rate.ShippingPrice < 0) return;
+            if (range.x < 0 || range.y < range.x || rate.ShippingPrice < 0) return "Ошибка тарифа доставки";
             fees.Add(new ShippingRate(range.x, range.y, Procurement.Cents(rate.ShippingPrice)));
         }
 
-        var slots = new Dictionary<int, (int Count, Vector3 Position)>();
-        var boxes = ReadBoxes(slots, out int street);
+        long revision = StaffFunds.SupplyRevision;
+        var slots = new Dictionary<int, (int Count, List<RackSlot> Points)>();
+        var boxes = ReadBoxes(slots, out int street, out bool invalidCapacity);
+        switch (deliveries.Scan(boxes, revision, now))
+        {
+            case Supply.AwaitingReceipt: return AwaitDelivery;
+            case Supply.Receiving: return "Ждёт остальные ящики поставки";
+        }
+        if (slots.Count == 0 && !invalidCapacity) return "Назначьте товар на стеллаже";
         var products = new List<ProductStock>();
         var licenses = ProductLicenseManager.Instance;
+        string result = invalidCapacity ? "Нет вместимости на стеллаже" : "Запаса достаточно";
         foreach (var entry in slots)
         {
             int id = entry.Key;
             var product = IDManager.Instance.ProductSO(id);
-            if (!product || product.IsHiddenInMarketApp || !licenses.IsProductLicenseUnlocked(id) ||
-                !licenses.IsProductLicenseActive(id) || !licenses.ActiveProducts.Contains(id)) continue;
+            if (!product || product.IsHiddenInMarketApp) { result = "Товар недоступен на рынке"; continue; }
+            if (!licenses.IsProductLicenseUnlocked(id) || !licenses.IsProductLicenseActive(id) ||
+                !licenses.ActiveProducts.Contains(id)) { result = "Проверьте лицензии и товары"; continue; }
             int pack = product.ProductAmountOnPurchase;
             long price = Procurement.Cents(PriceManager.Instance.TotalBoxPrice(id));
-            if (pack <= 0 || price <= 0) continue;
-            products.Add(boxes.Product(id, entry.Value.Count, pack, price,
-                DisplayManager.Instance.GetDisplayedProductCount(id)));
+            if (pack <= 0 || price <= 0) { result = "Проверьте цену и упаковку"; continue; }
+            var stock = boxes.Product(id, entry.Value.Count, pack, price,
+                DisplayManager.Instance.GetDisplayedProductCount(id));
+            if (stock.Total >= stock.Target) continue;
+            if (deliveries.Missing(id)) { result = "Сверьте ящики в пути"; continue; }
+            products.Add(stock);
         }
+        if (products.Count == 0) return result;
+        result = "Заказ не подтверждён";
+        bool split = false;
+        var trace = new List<string>();
+        BoxInventory? received = null;
 
         bool Submit(PurchaseOrder order)
         {
-            if (preview)
+            if (!SameShop()) { result = "Магазин или день изменился"; return false; }
+            if (!money.HasMoney((float)(order.Cost / 100d))) { result = "Недостаточно денег"; return false; }
+            if (!StaffFunds.CanDebit(order.Cost, state.MinimumBalance, balance))
             {
-                rack = slots[order.Lines[0].ProductId].Position;
-                stage = Stage.Inspect;
+                result = "Нельзя точно списать сумму заказа";
                 return false;
             }
-            if (!SameShop() || !money.HasMoney((float)(order.Cost / 100d)) ||
-                !NetworkLimiter.Instance.IsEnoughSpaceToAddBox_ProductBoxBox(order.Boxes)) return false;
+            if (!NetworkLimiter.Instance.IsEnoughSpaceToAddBox_ProductBoxBox(order.Boxes))
+            {
+                result = "Игра отклонила число ящиков";
+                return false;
+            }
+            if (preview)
+            {
+                var positions = new HashSet<Vector3>();
+                void Include(int id)
+                {
+                    foreach (var slot in slots[id].Points)
+                        if (positions.Add(slot.InteractionPosition)) targets.Add((id, slot));
+                }
+                foreach (var line in order.Lines) Include(line.ProductId);
+                // Even a one-box budget can require inspecting a different
+                // labelled rack when all points of the first line are blocked.
+                foreach (var item in products) Include(item.ProductId);
+                if (targets.Count == 0) { result = "Нет пути к стеллажу"; return false; }
+                stage = Stage.Inspect;
+                result = "Идёт к стеллажу";
+                return false;
+            }
 
             // Purchase/Request/Broadcast operate on the player's shared cart.
             // Supply the delivery manager with a separate, product-only order.
@@ -173,70 +312,131 @@ internal sealed class BuyingController : IDisposable
             {
                 var item = new ItemQuantity(line.ProductId, (float)(line.Cost / line.Boxes / 100d))
                     { FirstItemCount = line.Boxes };
-                if (item.FirstItemID != line.ProductId || item.FirstItemCount != line.Boxes) return false;
+                if (item.FirstItemID != line.ProductId || item.FirstItemCount != line.Boxes)
+                {
+                    result = "Ошибка состава заказа";
+                    return false;
+                }
                 data.ProductInCarts.Add(item);
             }
-            return purchases.Settle(order, state.MinimumBalance, balance, () => SameShop() ? money.Money : float.NaN,
+            if (StaffFunds.SupplyRevision != revision) { result = AwaitDelivery; return false; }
+            if (order.Boxes == fees[0].Last && fees[0].Fee > 0)
+            {
+                long needed = 0;
+                foreach (var product in products)
+                    needed += 1 + (product.Target - product.Total - 1) / product.UnitsPerBox;
+                split = needed > order.Boxes;
+            }
+            result = "Сверьте баланс и цену заказа";
+            return purchases.Settle(order, state.MinimumBalance, balance,
+                () => SameShop() && revision == StaffFunds.SupplyRevision ? money.Money : float.NaN,
                 () =>
                 {
+                    trace.Add("Delivery begin");
                     DeliveryManager.Instance.Delivery(data);
-                    return SameShop() && ReadBoxes(null, out _).Received(boxes, order);
+                    trace.Add("Delivery returned");
+                    if (!SameShop()) return false;
+                    received = ReadBoxes(null, out _, out _);
+                    if (!received.Received(boxes, order)) return false;
+                    trace.Add("boxes verified");
+                    return true;
                 },
-                amount => money.MoneyTransition(-amount, MoneyManager.TransitionType.SUPPLY_COSTS, true));
+                amount => money.MoneyTransition(-amount, MoneyManager.TransitionType.SUPPLY_COSTS, true), trace.Add);
         }
 
-        if (purchases.TryOrder(state, day, Procurement.Cents(balance),
-                street, products, fees, Submit))
-            log("Buyer confirmed delivery and payment.");
+        try
+        {
+            if (!purchases.TryOrder(state, day, Procurement.Cents(balance),
+                    street, products, fees, Submit, reason => result = reason))
+                return purchases.Uncertain ? Unconfirmed : result;
+            deliveries.Confirm(received!);
+            return split ? SplitDelivery : Delivered;
+        }
+        finally
+        {
+            // Never invoke a logger between a native payment and ledger commit.
+            if (trace.Count > 0) log("Buyer: " + string.Join(" -> ", trace));
+        }
     }
 
-    private static BoxInventory ReadBoxes(Dictionary<int, (int Count, Vector3 Position)>? capacities,
-        out int street)
+    private static BoxInventory ReadBoxes(Dictionary<int, (int Count, List<RackSlot> Points)>? capacities,
+        out int street, out bool invalidCapacity)
     {
+        invalidCapacity = false;
         var result = new BoxInventory();
-        void Observe(BoxData box, StockArea area) =>
-            result.Observe(box.UID, box.ProductID, box.ProductCount, area);
-
         var inventory = InventoryManager.Instance;
         var racks = RackManager.Instance.m_Racks;
+        // A rack or a slot can appear in more than one list entry. Different
+        // slots can share an approach, so count native instances per scan.
+        var seenSlots = new HashSet<int>();
         for (int r = 0; r < racks.Count; ++r)
         {
             var slots = racks[r].RackSlots;
             for (int s = 0; s < slots.Count; ++s)
             {
                 var slot = slots[s];
+                if (!slot) throw new InvalidOperationException("Missing rack slot.");
+                if (!seenSlots.Add(slot.GetInstanceID())) continue;
                 var data = slot.Data;
                 var stored = data.RackedBoxDatas;
-                for (int b = 0; b < stored.Count; ++b) Observe(stored[b], StockArea.Warehouse);
+                for (int b = 0; b < stored.Count; ++b) result.Observe(stored[b], StockArea.Warehouse);
                 if (capacities == null || !slot.HasLabel || data.ProductID < 0) continue;
                 int id = data.ProductID;
                 int capacity = inventory.GetSlotBoxCapacity(slot, id);
-                if (capacity <= 0) continue;
-                capacities.TryGetValue(id, out var prior);
-                capacities[id] = (checked(prior.Count + capacity), slot.InteractionPosition);
+                if (capacity <= 0) { invalidCapacity = true; continue; }
+                if (!capacities.TryGetValue(id, out var prior)) prior = (0, new List<RackSlot>());
+                prior.Points.Add(slot);
+                capacities[id] = (checked(prior.Count + capacity), prior.Points);
             }
         }
         var unloading = StorageStreet.Instance.GetAllBoxesFromStreet();
         street = unloading.Count;
-        for (int i = 0; i < street; ++i) Observe(unloading[i].Data, StockArea.Unloading);
+        for (int i = 0; i < street; ++i) result.Observe(unloading[i].Data, StockArea.Unloading);
         // Loose boxes, including those being carried away by staff, still
         // belong to the store even after leaving the unloading zone.
         var loose = inventory.Boxes;
-        for (int i = 0; i < loose.Count; ++i) Observe(loose[i], StockArea.Transit);
+        for (int i = 0; i < loose.Count; ++i) result.Observe(loose[i], StockArea.Transit);
+        var carriers = EmployeeManager.Instance.m_ActiveRestockers;
+        if (carriers == null) return result;
+        for (int i = 0; i < carriers.Count; ++i)
+        {
+            var clerk = carriers[i];
+            if (!clerk || !clerk.CarryingBox) continue;
+            var box = clerk.CurrentBox;
+            if (!box) throw new InvalidOperationException("Missing carried box.");
+            result.Observe(box.Data, StockArea.Transit);
+        }
         return result;
     }
 
-    private void Finish(long now)
+    private void Show(string message)
     {
-        if (stage != Stage.Idle) stop(Role);
+        if (status == message) return;
+        status = message;
+        activity?.Invoke(message);
+    }
+
+    private void Finish(long now, string message, Exception? error = null)
+    {
+        bool moving = stage != Stage.Idle;
         stage = Stage.Idle;
+        targets.Clear();
+        target = 0;
         nextAction = now + 4000;
+        if (moving) stop(Role);
+        if (message == Delivered || message == SplitDelivery) log("Buyer confirmed delivery and payment.");
+        else if (status != message && message.Length != 0 && (now >= nextDiagnostic || message == Unconfirmed))
+        {
+            nextDiagnostic = now + 30000;
+            log(error == null ? $"Buyer: {message}" : $"Buyer: {message} ({error.GetType().Name}).");
+        }
+        Show(message);
     }
 
     public void Dispose()
     {
         if (disposed) return;
         disposed = true;
-        Finish(0);
+        Finish(0, "");
     }
 }

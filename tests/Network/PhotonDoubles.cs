@@ -31,7 +31,7 @@ namespace Il2CppInterop.Runtime.InteropTypes.Arrays
 namespace ExitGames.Client.Photon
 {
     internal sealed record EventData(byte Code, int Sender, Il2CppSystem.Object? CustomData);
-    internal enum SendOptions { SendReliable }
+    internal enum SendOptions { SendReliable, SendUnreliable }
 }
 
 namespace Photon.Realtime

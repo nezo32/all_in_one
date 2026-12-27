@@ -1,0 +1,170 @@
+extern alias unity;
+
+using System;
+using System.Collections.Generic;
+using AllInOne.Core.Employees;
+using AllInOne.Core.Persistence;
+using AllInOne.Core.Session;
+using AllInOne.Mod.Network;
+using AllInOne.Mod.Staff;
+using AllInOne.Mod.UI;
+using Photon.Pun;
+using Photon.Realtime;
+using unity::UnityEngine.AI;
+
+internal static class HiringTests
+{
+    private sealed class Node(int actor, Func<SessionHost> create) : SessionChannel(create, () => default, () => 0)
+    {
+        private readonly Queue<byte[]> sent = new();
+        protected override bool IsMember(int id) => id is 1 or 2;
+        protected override bool Send(int target, byte[] packet) { sent.Enqueue(packet); return true; }
+        public void Join() => Enter(actor, 1);
+        public void Deliver(Node target)
+        {
+            while (sent.TryDequeue(out var packet)) target.Receive(actor, packet);
+            target.Tick();
+        }
+        public SessionSnapshot State => Current!.Value;
+    }
+
+    private static void Check(bool pass, [System.Runtime.CompilerServices.CallerArgumentExpression(nameof(pass))] string? why = null)
+    {
+        if (!pass) throw new Exception(why);
+    }
+
+    public static void Run()
+    {
+        PhotonNetwork.InRoom = PhotonNetwork.IsMasterClient = true;
+        PhotonNetwork.OfflineMode = false;
+        PhotonNetwork.LocalPlayer = PhotonNetwork.MasterClient = new Player(1);
+        PhotonNetwork.NetworkingClient = new LoadBalancingClient(1);
+        PhotonNetwork.CurrentRoom = new Room(1);
+        using var staff = new StaffController(_ => { });
+        var host = new Node(1, staff.CreateHost);
+        var peer = new Node(2, () => throw new Exception());
+        host.Changed += staff.Apply;
+        host.Join();
+        peer.Join();
+        void Deliver() { peer.Deliver(host); host.Deliver(peer); }
+        Deliver();
+        static Quote? Catalog(EmployeeRole role) =>
+            StaffController.TryQuote(role, out long cost, out long wage) ? new Quote(cost, wage) : null;
+        var clientPrice = new Quote(10000, 2500);
+        using var owner = new ShopEditor(host, Catalog);
+        using var client = new ShopEditor(peer, _ => clientPrice);
+        const EmployeeRole buyer = EmployeeRole.Buyer, picker = EmployeeRole.Picker;
+        var template = IDManager.Instance.m_Restockers[0];
+        var money = MoneyManager.Instance;
+        void Submit(ShopEditor editor, EmployeeRole role)
+        {
+            editor.Confirm(role);
+            Check(editor.Submit(host.State.Version));
+        }
+        void Unchanged()
+        {
+            Check(money.Transitions == 0 && StaffAvatar.Live == 0 && !host.State.Roster.BuyerHired &&
+                host.State.Equals(peer.State) && !host.State.PaymentBlocked && host.State.Version == 0);
+        }
+
+        Submit(owner, buyer);
+        template.HiringCost = 300;
+        template.DailyWage = 90;
+        Deliver();
+        EmployeeManager.Instance.ChargeDailyWages();
+        Check(owner.HiringStatus.Contains("ставка") && money.Money == 1000);
+        Unchanged();
+        template.HiringCost = 100;
+        Submit(client, buyer);
+        Deliver();
+        Check(client.HiringStatus.Contains("ставка"));
+        Unchanged();
+        template.DailyWage = 25;
+        template.HiringCost = 300;
+        Submit(client, buyer);
+        Deliver();
+        Check(client.HiringStatus.Contains("Цена"));
+        Unchanged();
+        template.HiringCost = 100;
+        StaffAvatar.OnSpawn = () => template.DailyWage = 90;
+        Submit(client, buyer);
+        Deliver();
+        StaffAvatar.OnSpawn = null;
+        Check(client.HiringStatus.Contains("ставка"));
+        Unchanged();
+        template.DailyWage = 25;
+        NavMesh.Available = false;
+        Submit(client, buyer);
+        Deliver();
+        NavMesh.Available = true;
+        Check(client.HiringStatus.Contains("разместить"));
+        Unchanged();
+        money.Money = 99.99f;
+        Submit(client, buyer);
+        Deliver();
+        Check(client.HiringStatus.Contains("недостаточно"));
+        Unchanged();
+        Console.WriteLine("PASS owner and peer price/wage mismatch, change during spawn, placement and funds reasons");
+
+        money.Money = 1000;
+        Submit(client, picker);
+        Deliver();
+        Check(money.Money == 900 && money.Transitions == 1 && StaffAvatar.Live == 1);
+        money.Deferred = true;
+        Submit(client, buyer);
+        Deliver();
+        Check(host.State.Equals(peer.State) && peer.State.PaymentBlocked && peer.State.Version == 2 &&
+            !peer.State.Roster.BuyerHired && peer.State.Roster.PickerHired && StaffAvatar.Live == 1);
+        Check(money.Money == 900 && money.Pending == -100 && money.Transitions == 2 &&
+            money.NetworkMoneyManager.Requests == 1);
+        money.Finish();
+        foreach (var editor in new[] { owner, client })
+        {
+            editor.Cancel();
+            editor.Confirm(buyer);
+            Check(editor.Confirming == null && !editor.Submit(2) && editor.HiringStatus.Contains("не подтверждён") &&
+                editor.HiringStatus.Contains("штат") && editor.HiringStatus.Contains("баланс"));
+            Check(!HiringRow.For(buyer, peer.State, editor.Price(buyer), editor.Busy).Enabled);
+            Check(HiringRow.For(picker, peer.State, editor.Price(picker), editor.Busy).Enabled);
+        }
+        client.Refresh();
+        Deliver();
+        Check(client.HiringStatus.Contains("не подтверждён"));
+        Submit(client, picker);
+        Deliver();
+        Check(!peer.State.Roster.PickerHired && StaffAvatar.Live == 0 && client.HiringStatus.Contains("не подтверждён"));
+        var saved = new ShopState();
+        staff.Capture(saved);
+        var restored = staff.CreateHost(saved);
+        var state = restored.Snapshot();
+        Check(saved.Uncertain && state.PaymentBlocked);
+        var retry = new SessionCommand(state.SessionId, state.Version, Guid.NewGuid(), SessionAction.Hire,
+            (long)buyer, 10000, 2500);
+        Check(restored.Apply(2, retry) == CommandResult.PaymentBlocked);
+        Check(restored.Apply(2, retry) == CommandResult.Duplicate);
+        Check(money.Money == 800 && money.Transitions == 2 && money.NetworkMoneyManager.Requests == 1);
+        Console.WriteLine("PASS deferred debit, shared hiring warning, no retry after refresh or reload, dismissal available");
+
+        // A payroll hook has no command receipt. Both players still need the block before the next hire.
+        var wages = new Node(1, () => staff.CreateHost(new ShopState { Roster = new(true, false, null, null) }));
+        var worker = new Node(2, () => throw new Exception());
+        wages.Changed += staff.Apply;
+        wages.Join();
+        worker.Join();
+        worker.Deliver(wages);
+        wages.Deliver(worker);
+        using var coworker = new ShopEditor(worker, _ => clientPrice);
+        coworker.Confirm(picker);
+        Check(coworker.Confirming == picker);
+        EmployeeManager.Instance.ChargeDailyWages();
+        staff.Update(wages.Host, wages.Publish);
+        wages.Deliver(worker);
+        Check(wages.State.Equals(worker.State) && worker.State.PaymentBlocked && worker.State.Version == 1 &&
+            worker.State.Roster.BuyerPaidPeriod == null && coworker.Confirming == null &&
+            coworker.HiringStatus.Contains("не подтверждён"));
+        money.Finish();
+        EmployeeManager.Instance.ChargeDailyWages();
+        Check(money.Money == 775 && money.Transitions == 3 && money.NetworkMoneyManager.Requests == 2);
+        Console.WriteLine("PASS deferred payroll publishes a block, cancels peer hire and cannot charge twice");
+    }
+}

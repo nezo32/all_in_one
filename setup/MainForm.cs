@@ -64,7 +64,7 @@ namespace AllInOne.Setup
                 b.BackColor = Color.White;
             }
 
-            Place(new Label { Text = "All In One 1.0.0-rc.2", Font = Typeface(17, FontStyle.Bold) },
+            Place(new Label { Text = "All In One 1.0.0-rc.3", Font = Typeface(17, FontStyle.Bold) },
                 21, 19, 575, 34, Across);
             Place(new Label { Text = "Supermarket Simulator · Steam", ForeColor = Color.FromArgb(74, 91, 99) },
                 22, 55, 456, 26, Across);

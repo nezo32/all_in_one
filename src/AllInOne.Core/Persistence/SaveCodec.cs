@@ -79,6 +79,10 @@ internal static class SaveCodec
         return stream.ToArray();
     }
 
+    // Probe before applying the v1 size limits. Newer schemas may be larger.
+    internal static bool UnknownVersion(BinaryReader reader) =>
+        reader.ReadInt32() == Magic && reader.ReadInt32() != Version;
+
     internal static SaveRead Decode(SaveKey key, byte[] data, out ShopState? result)
     {
         result = null;

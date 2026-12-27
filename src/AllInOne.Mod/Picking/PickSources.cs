@@ -14,6 +14,25 @@ internal sealed class PickSources
 {
     private readonly Dictionary<int, DisplaySlot> shelves = new();
     private readonly Dictionary<int, RackSlot> racks = new();
+    private readonly HashSet<Vector3> failedRoutes;
+    private readonly Func<bool> canAct;
+    public HashSet<int> Blocked { get; } = new();
+    public HashSet<int> Unreachable { get; } = new();
+
+    public PickSources(HashSet<Vector3> failedRoutes, Func<bool> canAct)
+    {
+        this.failedRoutes = failedRoutes;
+        this.canAct = canAct;
+    }
+
+    // A timed-out point cannot contribute to the planner's available stock.
+    // Keep other shelves first, then allow the warehouse to cover the rest.
+    private bool Reachable(int id, Vector3 point)
+    {
+        if (!failedRoutes.Contains(point)) return true;
+        Unreachable.Add(id);
+        return false;
+    }
 
     public (long Shelf, long Warehouse) Observe(int id)
     {
@@ -23,9 +42,13 @@ internal sealed class PickSources
         for (int i = 0; i < displays.Count; ++i)
         {
             var slot = displays[i];
-            if (!slot || !slot.HasProduct || slot.ProductID != id || slot.m_OccupiedRestocker ||
-                slot.OccupiedBaker || !slot.Display || slot.Display.IsPlacingMode || slot.Display.m_IsOccupied ||
-                !slot.Display.OwnNetworkDisplay || slot.Display.OwnNetworkDisplay.IsNetworkOccupied) continue;
+            if (!slot || !slot.HasProduct || slot.ProductID != id || slot.ProductCount <= 0) continue;
+            if (!Available(slot))
+            {
+                Blocked.Add(id);
+                continue;
+            }
+            if (failedRoutes.Count != 0 && !Reachable(id, slot.InteractionPosition)) continue;
             shelf += slot.ProductCount;
             shelves.TryAdd(id, slot);
         }
@@ -36,12 +59,21 @@ internal sealed class PickSources
         {
             var slot = slots[i];
             int count = Available(slot, id);
-            if (count <= 0) continue;
+            if (count <= 0)
+            {
+                if (slot && slot.HasProduct && slot.Data.ProductID == id) Blocked.Add(id);
+                continue;
+            }
+            if (failedRoutes.Count != 0 && !Reachable(id, slot.InteractionPosition)) continue;
             warehouse += count;
             racks.TryAdd(id, slot);
         }
         return (shelf, warehouse);
     }
+
+    private static bool Available(DisplaySlot slot) => !slot.m_OccupiedRestocker &&
+        !slot.OccupiedBaker && slot.Display && !slot.Display.IsPlacingMode && !slot.Display.m_IsOccupied &&
+        slot.Display.OwnNetworkDisplay && !slot.Display.OwnNetworkDisplay.IsNetworkOccupied;
 
     private static int Available(RackSlot slot, int id)
     {
@@ -78,18 +110,23 @@ internal sealed class PickSources
     public Vector3 Position(int id, PickerAction action) => action == PickerAction.TakeFromShelf
         ? shelves[id].InteractionPosition : racks[id].InteractionPosition;
 
-    public bool Take(int id, PickerAction action, OrderPaperBag bag, OnlineOrderInteraction interaction)
+    public bool Take(int id, PickerAction action, Vector3 point, OrderPaperBag bag, PickTools tools,
+        Func<bool> ownsBag)
     {
         int initial = bag.ProductCount;
-        if (initial >= interaction.m_MaxBagItemCount) return false;
+        if (initial >= tools.Capacity || !tools.CanBroadcast) return false;
         if (action == PickerAction.TakeFromShelf)
         {
             var slot = shelves[id];
             int before = slot.ProductCount;
-            var network = interaction.m_NetworkOrderInteraction;
-            if (!network || before <= 0 || slot.ProductID != id) return false;
-            var status = OnlineOrderService.TryTakeProductIntoBag(slot, bag, interaction.m_MaxBagItemCount,
-                slot.transform.position, new Action<int, int>(network.TakeProductFromDisplay_Broadcast));
+            if (before <= 0 || slot.ProductID != id || !Available(slot) ||
+                !slot.InteractionPosition.Equals(point)) return false;
+            var status = OnlineOrderService.TryTakeProductIntoBag(slot, bag, tools.Capacity,
+                slot.transform.position, new Action<int, int>((display, index) =>
+                {
+                    if (!canAct()) throw new InvalidOperationException("Lost authority during withdrawal");
+                    tools.BroadcastTake(display, index);
+                }));
             if (status != OnlineOrderService.TakeProductStatus.Success &&
                 slot.ProductCount == before && bag.ProductCount == initial) return false;
             if (slot.ProductCount != before - 1) throw new InvalidOperationException("Shelf delta");
@@ -98,10 +135,10 @@ internal sealed class PickSources
         {
             var slot = racks[id];
             int before = Available(slot, id);
-            if (before <= 0) return false;
+            if (before <= 0 || !slot.InteractionPosition.Equals(point)) return false;
             int previous = initial == 0 ? 0 : CountProduct(bag, id);
             bool taken = RackTransfer.TakeOne(before, () => CountUnits(slot), () => bag.AddProduct(id),
-                () => bag.ProductCount == initial + 1 && CountProduct(bag, id) == previous + 1,
+                () => ownsBag() && bag.ProductCount == initial + 1 && CountProduct(bag, id) == previous + 1,
                 () =>
                 {
                     bag.RemoveProductById(id);
@@ -110,11 +147,12 @@ internal sealed class PickSources
                 },
                 () =>
                 {
-                    if (PhotonAuthority.IsLocalMaster && Available(slot, id) == before)
+                    if (ownsBag() && slot.InteractionPosition.Equals(point) && Available(slot, id) == before)
                         slot.WholesaleOrderRemoveProductFromBox(1);
                 },
                 () =>
                 {
+                    if (!canAct()) throw new InvalidOperationException("Lost authority during withdrawal");
                     slot.UpdateRackedBoxDatas();
                     if (CountUnits(slot) != slot.Data.TotalProductCount)
                         throw new InvalidOperationException("Rack state");

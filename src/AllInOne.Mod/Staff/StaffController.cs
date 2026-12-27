@@ -11,7 +11,6 @@ using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using Photon.Pun;
 using Photon.Realtime;
 using unity::UnityEngine;
-using unity::UnityEngine.AI;
 
 namespace AllInOne.Mod.Staff;
 
@@ -23,6 +22,7 @@ internal sealed class StaffController : IDisposable
     private readonly Action<string> log;
     private readonly Func<bool>? canAct;
     private readonly StaffAvatar?[] avatars = new StaffAvatar?[2];
+    private readonly StaffStatus[] statuses = { new(), new() };
     private readonly Harmony payroll = new("sms.allinone.staff");
     private StaffFunds funds = new(new ShopLedger());
     private IntPtr? hostRoom;
@@ -30,7 +30,8 @@ internal sealed class StaffController : IDisposable
     private SessionSnapshot? state;
     private LoadBalancingClient? client;
     private Il2CppSystem.Action<EventData>? handler;
-    private long sequence, nextPose, nextSpawn;
+    private long sequence, nextPose, nextNetworkWarning;
+    private readonly long[] nextSpawn = new long[2];
     private bool publishPayroll;
 
     public EmployeeRoster? Roster { get; private set; }
@@ -79,7 +80,7 @@ internal sealed class StaffController : IDisposable
         // identifies this shop, including any interrupted payments.
         SessionHost? host = null;
         host = SessionHost.Restore(saved,
-            (role, hire) => authority == host && ChangeEmployee(role, hire));
+            command => authority == host ? ChangeEmployee(command) : CommandResult.Rejected);
         Roster = host.Roster;
         funds = new StaffFunds(Roster.Ledger);
         hostRoom = PhotonNetwork.CurrentRoom?.Pointer;
@@ -120,38 +121,54 @@ internal sealed class StaffController : IDisposable
     {
         int index = (int)role;
         if (avatars[index] is { Alive: true }) return true;
-        Remove(role);
-        if (!EmployeeManager.HasInstance) return false;
+        DropAvatar(index);
         var item = Template(role);
-        var spawn = EmployeeManager.Instance.m_RestockerSpawnPositions;
-        if (!item || !item!.RestockerPrefab || spawn == null || spawn.Length <= index || !spawn[index])
-            return false;
-        var start = spawn[index].position;
+        if (!item || !item!.RestockerPrefab) return false;
+        Vector3 start;
         if (authority != null)
         {
-            if (!NavMesh.SamplePosition(start, out var hit, 3, -1)) return false;
-            start = hit.position;
+            if (!StaffNavigation.TryHome(role, item.RestockerPrefab, avatars[1 - index], out start)) return false;
         }
-        avatars[index] = new StaffAvatar(role, item.RestockerPrefab, start, authority != null);
+        else if (statuses[index].Latest is { Visible: true } pose) start = new Vector3(pose.X, pose.Y, pose.Z);
+        else return false;
+        avatars[index] = new StaffAvatar(role, item.RestockerPrefab, start, authority != null, log);
+        statuses[index].Failed = false;
+        nextSpawn[index] = 0;
         return true;
+    }
+
+    private void DropAvatar(int index)
+    {
+        var actor = avatars[index];
+        avatars[index] = null;
+        actor?.Dispose();
     }
 
     private void Remove(EmployeeRole role)
     {
-        avatars[(int)role]?.Dispose();
-        avatars[(int)role] = null;
+        int index = (int)role;
+        DropAvatar(index);
+        statuses[index] = new StaffStatus();
+        nextSpawn[index] = 0;
     }
 
     // Payroll hooks may run between a load request and the next controller update.
     private bool IsAuthority() => authority != null && (canAct?.Invoke() ?? true) && PhotonAuthority.IsLocalMaster &&
         hostRoom == PhotonNetwork.CurrentRoom?.Pointer;
 
-    private bool Debit(long cents)
+    private bool Debit(long cents) => Debit(cents, out _);
+
+    private bool Debit(long cents, out bool insufficient)
     {
+        insufficient = false;
         if (!IsAuthority() || !MoneyManager.HasInstance || funds.Uncertain) return false;
         var money = MoneyManager.Instance;
-        if (!money || (!PhotonAuthority.IsOfflineRoom && !money.NetworkMoneyManager) ||
-            !money.HasMoney((float)(cents / 100d))) return false;
+        if (!money || (!PhotonAuthority.IsOfflineRoom && !money.NetworkMoneyManager)) return false;
+        if (!money.HasMoney((float)(cents / 100d)))
+        {
+            insufficient = true;
+            return false;
+        }
         var host = authority;
         try
         {
@@ -165,23 +182,37 @@ internal sealed class StaffController : IDisposable
         }
     }
 
-    private bool ChangeEmployee(EmployeeRole role, bool hire)
+    private CommandResult ChangeEmployee(SessionCommand command)
     {
-        if (!IsAuthority()) return false;
-        if (!hire)
+        if (!IsAuthority()) return CommandResult.Rejected;
+        var role = (EmployeeRole)command.Value;
+        if (command.Action == SessionAction.Fire)
         {
             Remove(role);
-            return true;
+            return CommandResult.Applied;
+        }
+        bool SameTerms() => TryQuote(role, out long fee, out long wage) &&
+            fee == command.HiringCost && wage == command.DailyWage;
+        var failure = CommandResult.StaffUnavailable;
+        bool Charge()
+        {
+            // Creating a model can run native callbacks. Check again at the
+            // payment boundary and debit only the amount the player confirmed.
+            if (!SameTerms()) { failure = CommandResult.TermsChanged; return false; }
+            if (Debit(command.HiringCost, out bool insufficient)) return true;
+            failure = insufficient ? CommandResult.InsufficientFunds : CommandResult.Rejected;
+            return false;
         }
         try
         {
-            return TryQuote(role, out long fee, out _) &&
-                funds.TryHire(() => EnsureAvatar(role), () => Debit(fee), () => Remove(role));
+            if (!SameTerms()) return CommandResult.TermsChanged;
+            return funds.TryHire(() => EnsureAvatar(role), Charge, () => Remove(role))
+                ? CommandResult.Applied : failure;
         }
         catch (Exception error)
         {
             log($"Staff hire failed ({error.GetType().Name}).");
-            return false;
+            return CommandResult.Rejected;
         }
     }
 
@@ -212,29 +243,41 @@ internal sealed class StaffController : IDisposable
         Roster?.IsHired(role) == true && avatars[(int)role] is { Alive: true } actor ? actor : null;
 
     public bool MoveTo(EmployeeRole role, Vector3 position) => Actor(role)?.MoveTo(position) == true;
+    public static Vector3? PickerHands => active?.Actor(EmployeeRole.Picker)?.CarryPoint;
+    public static bool IsBlocked(EmployeeRole role) => active?.Actor(role)?.IsBlocked == true;
     public void Work(EmployeeRole role, bool carrying) => Actor(role)?.Work(carrying);
     public void Stop(EmployeeRole role) => Actor(role)?.Stop();
 
+    public void SetActivity(EmployeeRole role, string status)
+    {
+        if (Roster?.IsHired(role) == true) statuses[(int)role].Set(status);
+    }
+
+    public static string? Activity(EmployeeRole role) =>
+        active?.statuses[(int)role].Description(active.avatars[(int)role]?.Obstacle);
+
     public void Apply(SessionSnapshot snapshot)
     {
+        if (state is { } previous && previous.SessionId != snapshot.SessionId)
+            foreach (var role in Roles) Remove(role);
         state = snapshot;
         if (!snapshot.Roster.BuyerHired) Remove(EmployeeRole.Buyer);
         if (!snapshot.Roster.PickerHired) Remove(EmployeeRole.Picker);
-        nextSpawn = 0;
     }
 
     public void Update(SessionHost? host, Action publish)
     {
         if (state == null || host != authority) return;
-        if (publishPayroll)
+        if (publishPayroll || (host != null && state.Value.PaymentBlocked != host.Roster.Ledger.PaymentBlocked))
         {
             publish();
             publishPayroll = false;
         }
         if (state is not SessionSnapshot snapshot) return;
-        if (host == null && client == null && !PhotonAuthority.IsOfflineRoom)
+        if (host == null && client == null && !PhotonAuthority.IsOfflineRoom &&
+            PhotonNetwork.NetworkingClient is { } network)
         {
-            client = PhotonNetwork.NetworkingClient;
+            client = network;
             handler = new Action<EventData>(OnPose);
             client.add_EventReceived(handler);
         }
@@ -243,30 +286,61 @@ internal sealed class StaffController : IDisposable
         foreach (var role in Roles)
         {
             if (!(role == EmployeeRole.Buyer ? snapshot.Roster.BuyerHired : snapshot.Roster.PickerHired)) continue;
-            var actor = avatars[(int)role];
-            if (actor is not { Alive: true })
+            int index = (int)role;
+            var status = statuses[index];
+            if (host == null && status.Latest is not { Visible: true })
             {
-                if (now < nextSpawn) continue;
-                try
+                DropAvatar(index);
+                continue;
+            }
+            try
+            {
+                if (now >= nextSpawn[index])
                 {
-                    if (!EnsureAvatar(role)) continue;
-                    actor = avatars[(int)role]!;
-                }
-                catch (Exception error)
-                {
-                    log($"Staff model unavailable ({error.GetType().Name}).");
-                    continue;
+                    if (!EnsureAvatar(role)) Unavailable(role, now, "model or spawn point");
+                    else avatars[index]!.Update(status.Latest, Activity(role));
                 }
             }
-            actor.Update();
+            catch (Exception error)
+            {
+                Unavailable(role, now, error.GetType().Name);
+            }
             if (!send) continue;
-            var pose = actor.Read(++sequence);
-            var data = new Il2CppStructArray<byte>(pose.Encode(snapshot.SessionId, snapshot.Version));
-            PhotonNetwork.RaiseEvent(PoseEvent, data.Cast<Il2CppSystem.Object>(),
-                new RaiseEventOptions { Receivers = ReceiverGroup.Others }, SendOptions.SendUnreliable);
+            try
+            {
+                long serial = ++sequence;
+                var pose = avatars[index]?.Read(serial, Activity(role)) ??
+                    new StaffPose(role, serial, 0, 0, 0, 0, 0, false, 0, null, false);
+                var data = new Il2CppStructArray<byte>(pose.Encode(snapshot.SessionId, snapshot.Version));
+                if (!PhotonNetwork.RaiseEvent(PoseEvent, data.Cast<Il2CppSystem.Object>(),
+                    new RaiseEventOptions { Receivers = ReceiverGroup.Others }, SendOptions.SendUnreliable))
+                    PoseWarning(now, "not queued");
+            }
+            catch (Exception error)
+            {
+                PoseWarning(now, error.GetType().Name);
+            }
         }
-        if (now >= nextSpawn) nextSpawn = now + 2000;
         if (send) nextPose = now + 100;
+    }
+
+    private void Unavailable(EmployeeRole role, long now, string detail)
+    {
+        int index = (int)role;
+        var status = statuses[index];
+        if (!status.Failed) log($"Staff {role} unavailable ({detail}). Retrying.");
+        status.Failed = true;
+        nextSpawn[index] = now + 2000;
+        DropAvatar(index);
+    }
+
+    private void PoseWarning(long now, string detail)
+    {
+        if (now >= nextNetworkWarning)
+        {
+            nextNetworkWarning = now + 30000;
+            log($"Staff pose unavailable ({detail}).");
+        }
     }
 
     private void OnPose(EventData message)
@@ -278,8 +352,9 @@ internal sealed class StaffController : IDisposable
                 PhotonNetwork.CurrentRoom?.GetPlayer(message.Sender, false) is not { IsInactive: false }) return;
             var data = message.CustomData?.TryCast<Il2CppStructArray<byte>>();
             if (data is { Length: StaffPose.Size } &&
-                StaffPose.TryRead(data.AsSpan().ToArray(), snapshot.SessionId, snapshot.Version, out var pose))
-                avatars[(int)pose.Role]?.Receive(pose);
+                StaffPose.TryRead(data.AsSpan().ToArray(), snapshot.SessionId, snapshot.Version, out var pose) &&
+                (pose.Role == EmployeeRole.Buyer ? snapshot.Roster.BuyerHired : snapshot.Roster.PickerHired))
+                statuses[(int)pose.Role].Receive(pose);
         }
         catch (Exception error)
         {
@@ -295,7 +370,7 @@ internal sealed class StaffController : IDisposable
         Roster = null;
         funds = new StaffFunds(new ShopLedger());
         publishPayroll = false;
-        sequence = nextPose = nextSpawn = 0;
+        sequence = nextPose = nextNetworkWarning = 0;
         if (client != null && handler != null) client.remove_EventReceived(handler);
         client = null;
         handler = null;
