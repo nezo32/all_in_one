@@ -86,13 +86,21 @@ internal sealed partial class PanelView : IDisposable
     internal static RectTransform Node(RectTransform owner, string name, float x, float y, float w, float h)
     {
         var go = new GameObject(name, Il2CppType.Of<RectTransform>());
-        go.layer = owner.gameObject.layer;
-        var rt = go.GetComponent<RectTransform>();
-        rt.SetParent(owner, false);
-        rt.anchorMin = rt.anchorMax = rt.pivot = new Vector2(0, 1);
-        rt.sizeDelta = new Vector2(w, h);
-        rt.anchoredPosition = new Vector2(x, -y);
-        return rt;
+        try
+        {
+            go.layer = owner.gameObject.layer;
+            var rt = go.GetComponent<RectTransform>();
+            rt.SetParent(owner, false);
+            rt.anchorMin = rt.anchorMax = rt.pivot = new Vector2(0, 1);
+            rt.sizeDelta = new Vector2(w, h);
+            rt.anchoredPosition = new Vector2(x, -y);
+            return rt;
+        }
+        catch
+        {
+            Object.Destroy(go);
+            throw;
+        }
     }
 
     public Image Box(float x, float y, float w, float h, Color color)

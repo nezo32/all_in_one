@@ -181,7 +181,7 @@ try {
     Assert-True ((Get-GameFiles) -eq $initial) 'automatic rollback on second file failure'
 
     $update = & $script @params -WarningVariable notices
-    Assert-True ("$notices" -match 'AllInOne.*separately.*RC9 writes AIOS v2.*AIOS v3 for an expanded delivery area.*Versions before RC8 cannot read v3.*All players need RC9.*protocol 3') 'warn about separate save backup, expanded delivery area and protocol before playing'
+    Assert-True ("$notices" -match 'AllInOne.*separately.*RC10 writes AIOS v2.*AIOS v3 for an expanded delivery area.*Versions before RC8 cannot read v3.*All players need RC10.*protocol 3') 'warn about separate save backup, expanded delivery area and protocol before playing'
     $read = @{ GamePath = $game; ManifestHash = $update.ManifestHash }
     $backup = $update.Backup
     $entries = @(Get-ChildItem -LiteralPath $backup -Force -Recurse -Name)
@@ -242,7 +242,7 @@ try {
     Assert-Rejected { & $script @read -Verify $backup } 'SHA-256 mismatch'
     [IO.File]::WriteAllText($ini, $disabled)
     $null = & $script @read -Rollback $backup -WarningVariable notices
-    Assert-True ("$notices" -match 'separate backup.*AllInOne.*pre-RC9') 'warn that rollback needs a separate pre-RC9 save backup'
+    Assert-True ("$notices" -match 'separate backup.*AllInOne.*pre-RC10') 'warn that rollback needs a separate pre-RC10 save backup'
     Assert-True ([IO.File]::ReadAllText($ini) -ceq $disabled) 'rollback preserves disabled loader'
     [IO.File]::WriteAllText($ini, $enabled)
     $null = & $script @read -Rollback $backup

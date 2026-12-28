@@ -133,13 +133,13 @@ namespace AllInOne.Setup
                 var path = controls.OfType<ComboBox>().Single();
                 var status = controls.OfType<TextBox>().Single();
                 var bar = controls.OfType<ProgressBar>().Single();
-                Require(controls.OfType<Label>().Any(c => c.Text == "All In One 1.0.0-rc.9"), "Candidate version");
+                Require(controls.OfType<Label>().Any(c => c.Text == "All In One 1.0.0-rc.10"), "Candidate version");
 
                 void CheckBackupWarning(bool beforeUpdate)
                 {
                     Require(status.Text.Contains(beforeUpdate ? "До обновления" : "Откат меняет только файлы мода") &&
                         status.Text.Contains("магазина и папки AllInOne из сохранений") &&
-                        status.Text.Contains(beforeUpdate ? "Всем игрокам нужна RC9" : "до RC9") &&
+                        status.Text.Contains(beforeUpdate ? "Всем игрокам нужна RC10" : "до RC10") &&
                         (!beforeUpdate || status.Text.Contains("Версии до RC8 не читают снимок с расширенной зоной выгрузки")) &&
                         status.ScrollBars == ScrollBars.None, "Visible backup warning");
                 }
@@ -167,6 +167,14 @@ namespace AllInOne.Setup
                     using (var image = new Bitmap(form.Width, form.Height))
                     {
                         form.DrawToBitmap(image, form.ClientRectangle);
+                        // Font.Height can underestimate the native edit control's line spacing at 150%.
+                        if (name == "confirm" || name == "recovery-confirm" || name == "error")
+                        {
+                            for (int y = status.Bottom - 2; y < status.Bottom; y++)
+                                for (int x = status.Left; x < status.Right; x++)
+                                    Require(image.GetPixel(x, y).ToArgb() == status.BackColor.ToArgb(),
+                                        "Clipped status text: " + name);
+                        }
                         image.Save(Path.Combine(output, name + ".png"), ImageFormat.Png);
                     }
                     Console.WriteLine("{0} {1} {2}", scale, name, primary.Text);
@@ -313,7 +321,7 @@ namespace AllInOne.Setup
                 primary.PerformClick();
                 await Ready();
                 Require(Installer.Operation == "update" && status.Text.Contains("Проверьте права"), "Failure");
-                Require(status.Text.Contains("До обновления") && status.Text.Contains("Всем игрокам нужна RC9") &&
+                Require(status.Text.Contains("До обновления") && status.Text.Contains("Всем игрокам нужна RC10") &&
                     status.Text.Contains("Версии до RC8 не читают снимок с расширенной зоной") && status.ScrollBars == ScrollBars.None,
                     "Failed update retains backup warning");
                 Save("error");

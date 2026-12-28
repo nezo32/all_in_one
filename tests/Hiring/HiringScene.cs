@@ -27,6 +27,9 @@ internal sealed class HiringScene : IDisposable
     private readonly ShopPanel panel;
     private readonly GameObject screen = new("Desktop");
     private readonly List<string> errors = new();
+    public const string Attached = "Shop panel: Hiring tabs attached (8 native + 2).";
+    public string? ExpectedDiagnostic;
+    public readonly List<string> Diagnostics = new();
 
     public HiringScene(bool client = false, ShopState? saved = null, float viewportHeight = 424,
         float headerHeight = 110, bool noHeaderSpace = false, PhotonBridge? connection = null,
@@ -95,7 +98,9 @@ internal sealed class HiringScene : IDisposable
 
     private void Log(string line)
     {
-        if (!line.StartsWith("Shop panel: F8 local PC,") && !line.StartsWith("Shop panel: Not enough room"))
+        Diagnostics.Add(line);
+        if (line != Attached && line != ExpectedDiagnostic &&
+            !line.StartsWith("Shop panel: F8 local PC,") && !line.StartsWith("Shop panel: Not enough room"))
             errors.Add(line);
     }
 

@@ -1,6 +1,6 @@
 <Project>
   <PropertyGroup>
-    <Version>1.0.0-rc.9</Version>
+    <Version>1.0.0-rc.10</Version>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <!-- A release must also build from an archive, without a Git HEAD or index. -->
     <EnableSourceLink Condition="'$(Configuration)' == 'Release'">false</EnableSourceLink>

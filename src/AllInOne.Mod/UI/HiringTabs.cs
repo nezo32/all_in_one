@@ -20,9 +20,13 @@ internal sealed partial class HiringTabs : IDisposable
     private readonly int nativeIndex;
     private readonly Action<EmployeeRole?> select;
     private readonly Func<bool>? canInteract;
+    private readonly Action<string>? report;
+    private string stage = "HiringTab.m_TabButtons";
     private readonly UnityAction returnToRoster;
     private readonly List<(Button Button, RectTransform Rect, Vector2 Size, Vector2 Position)> buttons = new();
     private readonly List<(TMP_Text Text, bool Auto, TextWrappingModes Wrap, float Size, float Min, float Max)> labels = new();
+    private readonly HashSet<int> preserveStyle = new();
+    private Graphic? nativeBackground, nativeCaption;
     private readonly List<(RectTransform Rect, TMP_Text Text, Image Background, UnityAction Click)> added = new();
     private LayoutGroup? group;
     private RectTransform strip = null!, area = null!, viewport = null!, roster = null!;
@@ -33,14 +37,15 @@ internal sealed partial class HiringTabs : IDisposable
     private bool arranged, disposed;
     public EmployeeRole? Role { get; private set; }
     public RectTransform? Cards { get; private set; }
-    public TMP_FontAsset Font => added[0].Text.font;
+    public TMP_FontAsset? Font { get; private set; }
     public ScrollRect Scroll => scroll;
 
-    private HiringTabs(HiringTab tab, Action<EmployeeRole?> select, Func<bool>? canInteract)
+    private HiringTabs(HiringTab tab, Action<EmployeeRole?> select, Func<bool>? canInteract, Action<string>? report)
     {
         this.tab = tab;
         this.select = select;
         this.canInteract = canInteract;
+        this.report = report;
         nativeIndex = tab.m_CurrentIndex;
         returnToRoster = new Action(() => Select(null));
     }
@@ -48,20 +53,29 @@ internal sealed partial class HiringTabs : IDisposable
     public static HiringTabs? Attach(HiringTab tab, Action<EmployeeRole?> select) => Attach(tab, select, out _);
 
     public static HiringTabs? Attach(HiringTab tab, Action<EmployeeRole?> select, out bool tooSmall,
-        Func<bool>? canInteract = null)
+        Func<bool>? canInteract = null, Action<string>? report = null)
     {
         tooSmall = false;
-        var tabs = new HiringTabs(tab, select, canInteract);
+        HiringTabs? tabs = null;
         try
         {
-            if (tabs.Arrange(out tooSmall)) return tabs;
+            tabs = new HiringTabs(tab, select, canInteract, report);
+            if (tabs.Arrange(out tooSmall))
+            {
+                report?.Invoke($"Hiring tabs attached ({tabs.buttons.Count} native + {tabs.added.Count}).");
+                return tabs;
+            }
         }
-        catch
+        catch (Exception error)
         {
-            tabs.Dispose();
-            throw;
+            tabs?.Dispose();
+            if (report == null) throw;
+            report($"Hiring tabs unavailable at {tabs?.stage ?? "HiringTabs.ctor"} ({error.GetType().Name}).");
+            return null;
         }
         tabs.Dispose();
+        report?.Invoke(tooSmall ? "Not enough room for the hiring strip." :
+            "Waiting for the native hiring strip and scroll view.");
         return null;
     }
 
@@ -89,6 +103,7 @@ internal sealed partial class HiringTabs : IDisposable
         tooSmall = false;
         var entries = tab.m_TabButtons;
         if (entries == null || nativeIndex < 0 || nativeIndex >= entries.Count || tab.m_Opening) return false;
+        stage = "HiringTab.scroll";
         var lists = tab.m_Lists;
         var list = lists != null && nativeIndex < lists.Length ? lists[nativeIndex] : null;
         var content = list ? list!.m_Content : null;
@@ -102,6 +117,7 @@ internal sealed partial class HiringTabs : IDisposable
         if (!viewport || viewport.rect.width <= 0 || viewport.rect.height <= 0 ||
             !roster.gameObject.activeInHierarchy || !roster.IsChildOf(viewport)) return false;
 
+        stage = "HiringTab.buttons";
         Image? source = null;
         Button? template = null;
         for (int i = 0; i < entries.Count; i++)
@@ -114,11 +130,22 @@ internal sealed partial class HiringTabs : IDisposable
             if (!strip || rect.parent != strip || rect.IsChildOf(area)) return false;
             if (!source)
             {
-                source = Background(i, button, rect);
+                Optional("HiringTab.background", () => source = Background(i, button, rect));
                 if (source) template = button;
             }
             var caption = rect.GetComponentInChildren<TMP_Text>(true);
             if (!caption) return false;
+            if (i == nativeIndex)
+            {
+                nativeCaption = caption;
+                // Several stock buttons can share the first button's targetGraphic.
+                // Only change an image belonging to the selected button.
+                Optional("HiringTab.background", () =>
+                {
+                    nativeBackground = Background(i, button, rect);
+                    if (!nativeBackground) nativeBackground = button.GetComponent<Image>();
+                });
+            }
             captions.Add(caption);
             buttons.Add((button, rect, rect.sizeDelta, rect.anchoredPosition));
         }
@@ -127,13 +154,19 @@ internal sealed partial class HiringTabs : IDisposable
         var first = buttons[0].Rect;
         var last = buttons[^1].Rect;
         var sample = captions[0];
-        fontSize = sample.fontSize;
-        if (fontSize <= 0) return false;
+        stage = "HiringTabs.Measure";
         float left = first.localPosition.x + first.rect.xMin;
         float top = first.localPosition.y + first.rect.yMax;
         float width = last.localPosition.x + last.rect.xMax - left;
         if (width <= first.rect.width) return false;
         height = first.rect.height;
+        Optional("TMP.font", () => Font = sample.font);
+        Optional("TMP.fontSize", () => fontSize = sample.fontSize);
+        if (!float.IsFinite(fontSize) || fontSize <= 0 || fontSize > height)
+        {
+            report?.Invoke("Hiring tabs fallback at TMP.fontSize (invalid metrics).");
+            fontSize = height * .52f;
+        }
         gap = Math.Clamp((width - buttons.Count * first.rect.width) / (buttons.Count - 1), 0, height * .2f);
         leftInset = left - strip.rect.xMin;
         rightInset = strip.rect.xMax - (left + width);
@@ -141,6 +174,7 @@ internal sealed partial class HiringTabs : IDisposable
         group = strip.GetComponent<LayoutGroup>();
         if (group && !group.enabled) group = null;
         if (!Measure(out var layout, out _)) { tooSmall = true; return false; }
+        stage = "HiringTab.listeners";
         arranged = true;
         if (group) group!.enabled = false;
         for (int i = 0; i < buttons.Count; i++)
@@ -150,44 +184,58 @@ internal sealed partial class HiringTabs : IDisposable
             var label = text.GetComponent<RectTransform>();
             if (label && label != buttons[i].Rect)
                 labelRects.Add((label, label.sizeDelta, label.anchoredPosition));
-            labels.Add((text, text.enableAutoSizing, text.textWrappingMode, text.fontSize,
-                text.fontSizeMin, text.fontSizeMax));
-            text.textWrappingMode = TextWrappingModes.NoWrap;
+            if (!Optional("TMP.style", () => labels.Add((text, text.enableAutoSizing,
+                text.textWrappingMode, text.fontSize, text.fontSizeMin, text.fontSizeMax))))
+            {
+                // Do not overwrite any native style that could not be saved.
+                preserveStyle.Add(i);
+                continue;
+            }
+            Optional("TMP.textWrappingMode", () => text.textWrappingMode = TextWrappingModes.NoWrap);
         }
         foreach (var role in new[] { EmployeeRole.Buyer, EmployeeRole.Picker })
         {
-            var rect = PanelView.Node(strip, HiringRow.TabName(role), 0, 0, layout.CellWidth, height);
+            stage = "HiringTabs.Node";
             UnityAction click = new Action(() => Select(role));
+            var rect = PanelView.Node(strip, HiringRow.TabName(role), 0, 0, layout.CellWidth, height);
             added.Add((rect, null!, null!, click));
+            stage = "Image.AddComponent";
             var background = rect.gameObject.AddComponent<Image>();
             // Unknown skins still get a rectangular, colorable hit surface.
-            if (source) CopyBackground(source!, background);
+            bool styled = source && CopyBackground(source!, background);
             background.raycastTarget = true;
-            background.alphaHitTestMinimumThreshold = 0;
+            // A new Image already uses rectangular hit testing. Even writing zero
+            // can throw for a native sprite whose texture isn't CPU-readable.
+            stage = "Button.AddComponent";
             var control = rect.gameObject.AddComponent<Button>();
             control.targetGraphic = background;
-            control.colors = template.colors;
-            if (source)
+            Optional("Button.colors", () => control.colors = template.colors);
+            if (styled)
             {
-                control.spriteState = template.spriteState;
-                control.transition = template.transition;
+                Optional("Button.spriteState", () => control.spriteState = template.spriteState);
+                Optional("Button.transition", () => control.transition = template.transition);
             }
+            stage = "Button.onClick";
             control.onClick.AddListener(click);
+            stage = "TMP.AddComponent";
             var label = PanelView.Node(rect, "Label", 0, 0, layout.CellWidth, height)
                 .gameObject.AddComponent<TextMeshProUGUI>();
-            label.font = sample.font;
-            label.fontSharedMaterial = sample.fontSharedMaterial;
-            label.fontStyle = sample.fontStyle;
-            label.characterSpacing = sample.characterSpacing;
-            label.alignment = TextAlignmentOptions.Center;
-            label.textWrappingMode = TextWrappingModes.NoWrap;
+            if (Font && !Optional("TMP.font", () => label.font = Font!)) Font = null;
+            if (Font) Optional("TMP.fontSharedMaterial", () => label.fontSharedMaterial = sample.fontSharedMaterial);
+            Optional("TMP.fontStyle", () => label.fontStyle = sample.fontStyle);
+            Optional("TMP.characterSpacing", () => label.characterSpacing = sample.characterSpacing);
+            stage = "TMP.label";
+            Optional("TMP.alignment", () => label.alignment = TextAlignmentOptions.Center);
+            Optional("TMP.textWrappingMode", () => label.textWrappingMode = TextWrappingModes.NoWrap);
             label.raycastTarget = false;
             label.text = HiringRow.TabName(role);
             added[^1] = (rect, label, background, click);
             captions.Add(label);
         }
+        stage = "HiringTabs.Reflow";
         if (!Reflow()) { tooSmall = true; return false; }
-        Paint();
+        stage = "HiringTabs.Paint";
+        Restore("HiringTabs.Paint", Paint);
         return true;
     }
 
@@ -209,20 +257,41 @@ internal sealed partial class HiringTabs : IDisposable
         return Owned(image) ? image : null;
     }
 
-    private static void CopyBackground(Image source, Image background)
+    private bool Optional(string property, Action copy)
     {
-        background.sprite = source.sprite;
-        if (source.overrideSprite != source.sprite) background.overrideSprite = source.overrideSprite;
-        background.material = source.material;
-        background.type = source.type;
-        background.pixelsPerUnitMultiplier = source.pixelsPerUnitMultiplier;
-        background.fillCenter = source.fillCenter;
-        background.preserveAspect = source.preserveAspect;
-        background.useSpriteMesh = source.useSpriteMesh;
-        background.fillMethod = source.fillMethod;
-        background.fillOrigin = source.fillOrigin;
-        background.fillClockwise = source.fillClockwise;
-        background.fillAmount = source.fillAmount;
+        try { copy(); return true; }
+        catch (Exception error)
+        {
+            report?.Invoke($"Hiring tabs fallback at {property} ({error.GetType().Name}).");
+            return false;
+        }
+    }
+
+    // Only for idempotent assignments and teardown. A transient interop failure
+    // must neither strand the roster nor interrupt cleanup of the other buttons.
+    private void Restore(string operation, Action restore)
+    {
+        if (!Optional(operation, restore)) Optional(operation, restore);
+    }
+
+    private bool CopyBackground(Image source, Image background)
+    {
+        if (!Optional("Image.type", () => background.type = source.type) ||
+            !Optional("Image.sprite", () => background.sprite = source.sprite)) return false;
+        Optional("Image.overrideSprite", () =>
+        {
+            if (source.overrideSprite != source.sprite) background.overrideSprite = source.overrideSprite;
+        });
+        Optional("Image.material", () => background.material = source.material);
+        Optional("Image.pixelsPerUnitMultiplier", () => background.pixelsPerUnitMultiplier = source.pixelsPerUnitMultiplier);
+        Optional("Image.fillCenter", () => background.fillCenter = source.fillCenter);
+        Optional("Image.preserveAspect", () => background.preserveAspect = source.preserveAspect);
+        Optional("Image.useSpriteMesh", () => background.useSpriteMesh = source.useSpriteMesh);
+        Optional("Image.fillMethod", () => background.fillMethod = source.fillMethod);
+        Optional("Image.fillOrigin", () => background.fillOrigin = source.fillOrigin);
+        Optional("Image.fillClockwise", () => background.fillClockwise = source.fillClockwise);
+        Optional("Image.fillAmount", () => background.fillAmount = source.fillAmount);
+        return true;
     }
 
     private void ClearNativeSelection()
@@ -232,16 +301,16 @@ internal sealed partial class HiringTabs : IDisposable
         if (state && state!.m_IsSelected)
         {
             state.m_IsSelected = false;
-            state.Apply(true);
+            Optional("HiringTab.Apply", () => state.Apply(true));
         }
         var backgrounds = tab.m_TabBackgrounds;
         var labels = tab.m_TabLabels;
-        if (backgrounds != null && nativeIndex < backgrounds.Length && backgrounds[nativeIndex] &&
-            backgrounds[nativeIndex].color == tab.m_SelectedTabColor)
-            backgrounds[nativeIndex].color = tab.m_NormalTabColor;
-        if (labels != null && nativeIndex < labels.Length && labels[nativeIndex] &&
-            labels[nativeIndex].color == tab.m_SelectedTabTextColor)
-            labels[nativeIndex].color = tab.m_NormalTabTextColor;
+        var background = backgrounds != null && nativeIndex < backgrounds.Length && backgrounds[nativeIndex]
+            ? backgrounds[nativeIndex] : nativeBackground;
+        var caption = labels != null && nativeIndex < labels.Length && labels[nativeIndex]
+            ? labels[nativeIndex] : nativeCaption;
+        if (background && background!.color == tab.m_SelectedTabColor) background.color = tab.m_NormalTabColor;
+        if (caption && caption!.color == tab.m_SelectedTabTextColor) caption.color = tab.m_NormalTabTextColor;
     }
 
     private void Paint()
@@ -257,7 +326,23 @@ internal sealed partial class HiringTabs : IDisposable
 
     private void Select(EmployeeRole? role)
     {
-        if (disposed || Role == role || canInteract?.Invoke() == false || (role.HasValue && !RefreshLayout())) return;
+        if (disposed || Role == role) return;
+        try { ChangeSelection(role); }
+        catch (Exception error)
+        {
+            // A UnityEvent runs outside ShopPanel.Update. Cards may already
+            // exist and the roster may be hidden before Role has been assigned.
+            report?.Invoke($"Hiring tabs unavailable at HiringTabs.Select ({error.GetType().Name}).");
+            if (Role.HasValue || Cards) RestoreRoster();
+            Role = null;
+            Restore("HiringTabs.Paint", Paint);
+            select(null);
+        }
+    }
+
+    private void ChangeSelection(EmployeeRole? role)
+    {
+        if (canInteract?.Invoke() == false || (role.HasValue && !RefreshLayout())) return;
         if (role.HasValue)
         {
             if (!Role.HasValue)
@@ -286,7 +371,7 @@ internal sealed partial class HiringTabs : IDisposable
         }
         else RestoreRoster();
         Role = role;
-        Paint();
+        Restore("HiringTabs.Paint", Paint);
         select(role);
     }
 
@@ -298,28 +383,28 @@ internal sealed partial class HiringTabs : IDisposable
             // before our listener runs. Give back the movement mode either way.
             if (scroll.content == Cards)
             {
-                scroll.StopMovement();
-                scroll.content = roster;
+                Optional("ScrollRect.StopMovement", scroll.StopMovement);
+                Restore("ScrollRect.content", () => scroll.content = roster);
             }
-            scroll.movementType = movement;
+            Restore("ScrollRect.movementType", () => scroll.movementType = movement);
         }
         if (roster && scroll && scroll.content == roster)
         {
             if (!tab || tab.m_CurrentIndex == nativeIndex || !scroll.isActiveAndEnabled)
             {
-                roster.gameObject.SetActive(true);
-                roster.anchoredPosition = rosterPosition;
+                Restore("HiringTab.roster.SetActive", () => roster.gameObject.SetActive(true));
+                Restore("HiringTab.roster.position", () => roster.anchoredPosition = rosterPosition);
             }
         }
         if (Cards)
         {
-            Cards!.gameObject.SetActive(false);
-            Object.Destroy(Cards.gameObject);
+            Optional("HiringTab.cards.SetActive", () => Cards!.gameObject.SetActive(false));
+            Object.Destroy(Cards!.gameObject);
         }
         Cards = null;
         if (reenabled && tab && tab.m_CurrentIndex == nativeIndex) reenabled!.interactable = false;
         reenabled = null;
-        if (tab && tab.isActiveAndEnabled) tab.PaintTabStrip();
+        if (tab && tab.isActiveAndEnabled) Restore("HiringTab.PaintTabStrip", tab.PaintTabStrip);
     }
 
     public void Dispose()
@@ -327,14 +412,14 @@ internal sealed partial class HiringTabs : IDisposable
         if (disposed) return;
         disposed = true;
         if (!arranged) return;
-        if (Role.HasValue || Cards) RestoreRoster();
+        if (Role.HasValue || Cards) Restore("HiringTabs.RestoreRoster", RestoreRoster);
         foreach (var item in added)
         {
             if (!item.Rect) continue;
             var button = item.Rect.GetComponent<Button>();
-            if (button) button.onClick.RemoveListener(item.Click);
-            item.Rect.gameObject.SetActive(false);
-            Object.Destroy(item.Rect.gameObject);
+            if (button) Restore("Button.RemoveListener", () => button.onClick.RemoveListener(item.Click));
+            Optional("Button.SetActive", () => item.Rect.gameObject.SetActive(false));
+            Restore("Button.Destroy", () => Object.Destroy(item.Rect.gameObject));
         }
         foreach (var item in labelRects)
         {
@@ -345,15 +430,15 @@ internal sealed partial class HiringTabs : IDisposable
         foreach (var item in labels)
         {
             if (!item.Text) continue;
-            item.Text.enableAutoSizing = item.Auto;
-            item.Text.textWrappingMode = item.Wrap;
-            item.Text.fontSizeMin = item.Min;
-            item.Text.fontSizeMax = item.Max;
-            item.Text.fontSize = item.Size;
+            Restore("TMP.enableAutoSizing", () => item.Text.enableAutoSizing = item.Auto);
+            Restore("TMP.textWrappingMode", () => item.Text.textWrappingMode = item.Wrap);
+            Restore("TMP.fontSizeMin", () => item.Text.fontSizeMin = item.Min);
+            Restore("TMP.fontSizeMax", () => item.Text.fontSizeMax = item.Max);
+            Restore("TMP.fontSize", () => item.Text.fontSize = item.Size);
         }
         foreach (var item in buttons)
         {
-            if (item.Button) item.Button.onClick.RemoveListener(returnToRoster);
+            if (item.Button) Restore("Button.RemoveListener", () => item.Button.onClick.RemoveListener(returnToRoster));
             if (!item.Rect) continue;
             item.Rect.sizeDelta = item.Size;
             item.Rect.anchoredPosition = item.Position;

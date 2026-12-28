@@ -112,6 +112,24 @@ internal static class HiringTests
         }
         Check(new HiringLayout(995, 44, 5, 8).Fit([1000, 150, 70, 85, 50, 40, 55, 60, 60, 90]) == 0,
             "An unreadable strip falls back instead of clipping an oversized caption");
+        foreach (var layout in new[] { new HiringLayout(636.16f, 30, 5, 8), new HiringLayout(686.16f, 30, 5, 8),
+            new HiringLayout(1362, 58, 10.5f, 8), new HiringLayout(1364, 60, 10.25f, 8) })
+        {
+            float[] widths = new float[10];
+            Check(layout.Fallback(widths) == HiringLayout.MinimumScale && widths[3] > widths[1] &&
+                widths[1] > widths[0] && widths[0] > widths[8] && widths[8] > widths[9] && widths[9] > widths[7],
+                "Fallback lost Cyrillic proportions on a stock strip");
+            float edge = 9 * layout.Gap;
+            foreach (float width in widths)
+            {
+                Check(width >= layout.Height, "Fallback lost a full rectangular target");
+                edge += width;
+            }
+            Check(Math.Abs(edge - layout.Width) < .01f, "Fallback changed the stock strip edges");
+        }
+        Check(new HiringLayout(764, 60, 10.25f, 8).Fallback(new float[10]) == 0,
+            "A severely clipped mask cannot host legible fallback captions");
+        Console.WriteLine("PASS proportional fallback at stock and screenshot sizes, clipped mask rejected");
         Check(HiringLayout.Extent(975, 424) == 424 && HiringLayout.Extent(975, 190) > 340,
             "The reference card has no empty scroll tail, short viewports can scroll");
         Check(PanelLayout.Scroll(0, 40, 420, 327, 50, null) == 315, "Very short masks stay valid");

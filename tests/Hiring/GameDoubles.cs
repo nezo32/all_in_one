@@ -43,8 +43,10 @@ namespace __Project__.Scripts.Computer.Management.Hiring_Tab
             {
                 bool selected = i == m_CurrentIndex;
                 if (i < m_TabColorStates.Length) m_TabColorStates[i].m_IsSelected = selected;
-                m_TabBackgrounds[i].color = selected ? m_SelectedTabColor : m_NormalTabColor;
-                m_TabLabels[i].color = selected ? m_SelectedTabTextColor : m_NormalTabTextColor;
+                var background = i < m_TabBackgrounds.Length ? m_TabBackgrounds[i] : m_TabButtons[i].OwnGraphic;
+                var label = i < m_TabLabels.Length ? m_TabLabels[i] : m_TabButtons[i].GetComponentInChildren<TMP_Text>();
+                background.color = selected ? m_SelectedTabColor : m_NormalTabColor;
+                label.color = selected ? m_SelectedTabTextColor : m_NormalTabTextColor;
             }
         }
     }

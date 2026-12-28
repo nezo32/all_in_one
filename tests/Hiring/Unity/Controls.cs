@@ -5,6 +5,7 @@ using System.Linq;
 namespace Il2CppInterop.Runtime
 {
     public static class Il2CppType { public static Type Of<T>() => typeof(T); }
+    public sealed class Il2CppException(string member) : Exception(member);
 }
 
 namespace UnityEngine
@@ -52,6 +53,7 @@ namespace UnityEngine
         private readonly List<Component> components = new();
         public readonly RectTransform transform;
         public string name;
+        public string? RejectChildButton;
         public int layer;
         public bool activeSelf = true;
         public bool activeInHierarchy => this && activeSelf && (!transform.parent || transform.parent.gameObject.activeInHierarchy);
@@ -65,6 +67,8 @@ namespace UnityEngine
         public void SetActive(bool value) => activeSelf = value;
         public T AddComponent<T>() where T : Component, new()
         {
+            if (typeof(T) == typeof(UI.Button) && transform.parent?.gameObject.RejectChildButton == name)
+                throw new Il2CppInterop.Runtime.Il2CppException(nameof(AddComponent));
             T item = new() { gameObject = this };
             components.Add(item);
             return item;
@@ -97,7 +101,7 @@ namespace UnityEngine
         }
     }
 
-    // Axis-aligned nodes with fixed anchors or a top-left pivot filling the parent.
+    // Axis-aligned nodes with fixed top-left anchors or a stretched child.
     public sealed class RectTransform : Component
     {
         public enum Axis { Horizontal, Vertical }
@@ -120,10 +124,25 @@ namespace UnityEngine
                 return new(-size.x * pivot.x, -size.y * pivot.y, size.x, size.y);
             }
         }
+        private Vector2 AnchorReference
+        {
+            get
+            {
+                if (!parent || anchorMin == anchorMax) return default;
+                var bounds = parent.rect;
+                var span = anchorMax - anchorMin;
+                return new(bounds.xMin + bounds.width * (anchorMin.x + span.x * pivot.x),
+                    bounds.yMin + bounds.height * (anchorMin.y + span.y * pivot.y));
+            }
+        }
         public Vector3 localPosition
         {
-            get => new(anchoredPosition.x, anchoredPosition.y, 0);
-            set => anchoredPosition = new(value.x, value.y);
+            get
+            {
+                var origin = AnchorReference;
+                return new(anchoredPosition.x + origin.x, anchoredPosition.y + origin.y, 0);
+            }
+            set => anchoredPosition = new Vector2(value.x, value.y) - AnchorReference;
         }
         public void SetParent(RectTransform owner, bool worldPositionStays)
         {
@@ -131,8 +150,14 @@ namespace UnityEngine
             parent.Children.Add(this);
         }
         public bool IsChildOf(RectTransform other) => this == other || parent && parent.IsChildOf(other);
-        public void SetSizeWithCurrentAnchors(Axis axis, float size) => sizeDelta = axis == Axis.Horizontal
-            ? new(size, sizeDelta.y) : new(sizeDelta.x, size);
+        public void SetSizeWithCurrentAnchors(Axis axis, float size)
+        {
+            var span = anchorMax - anchorMin;
+            var parentSize = parent ? parent.rect : default;
+            sizeDelta = axis == Axis.Horizontal
+                ? new(size - parentSize.width * span.x, sizeDelta.y)
+                : new(sizeDelta.x, size - parentSize.height * span.y);
+        }
         public Vector3 TransformPoint(Vector3 point)
         {
             var p = new Vector3(point.x * localScale.x + localPosition.x, point.y * localScale.y + localPosition.y, point.z);
@@ -145,7 +170,11 @@ namespace UnityEngine
         }
     }
 
-    public sealed class Sprite : Object { }
+    public sealed class Sprite : Object
+    {
+        // Fault injection for skins whose texture does not allow pixel reads.
+        public bool RejectAlphaThreshold, RejectCopy;
+    }
     public sealed class Material : Object { }
     public enum RenderMode { ScreenSpaceOverlay }
     public sealed class Canvas : Component
@@ -207,6 +236,8 @@ namespace UnityEngine.UI
     {
         public readonly ButtonEvent onClick = new();
         public int colors;
+        // Some native targets point to a sibling. Its graphic does not define this button's hit area.
+        public Graphic OwnGraphic => targetGraphic.transform.IsChildOf(transform) ? targetGraphic : GetComponent<Image>();
     }
     public sealed class ButtonEvent
     {
@@ -227,11 +258,40 @@ namespace UnityEngine.UI
     {
         public enum Type { Simple, Sliced, Tiled, Filled }
         public enum FillMethod { Horizontal, Vertical, Radial90, Radial180, Radial360 }
-        public Sprite? sprite;
+        private Sprite? original;
+        public bool RejectSpriteRead;
+        public Sprite? sprite
+        {
+            get => RejectSpriteRead ? throw new Il2CppInterop.Runtime.Il2CppException(nameof(sprite)) : original;
+            set
+            {
+                if (value?.RejectCopy == true) throw new Il2CppInterop.Runtime.Il2CppException(nameof(sprite));
+                original = value;
+            }
+        }
         private Sprite? replacement;
-        public Sprite? overrideSprite { get => replacement ?? sprite; set => replacement = value; }
+        public Sprite? overrideSprite { get => replacement ?? original; set => replacement = value; }
         public Type type;
-        public float pixelsPerUnitMultiplier = 1, alphaHitTestMinimumThreshold, fillAmount = 1;
+        private float multiplier = 1, threshold;
+        public bool RejectMultiplierRead;
+        public float pixelsPerUnitMultiplier
+        {
+            get => RejectMultiplierRead
+                ? throw new Il2CppInterop.Runtime.Il2CppException(nameof(pixelsPerUnitMultiplier))
+                : multiplier;
+            set => multiplier = value;
+        }
+        public float alphaHitTestMinimumThreshold
+        {
+            get => threshold;
+            set
+            {
+                if (overrideSprite?.RejectAlphaThreshold == true)
+                    throw new Il2CppInterop.Runtime.Il2CppException(nameof(alphaHitTestMinimumThreshold));
+                threshold = value;
+            }
+        }
+        public float fillAmount = 1;
         public bool fillCenter = true, preserveAspect, useSpriteMesh, fillClockwise = true;
         public int fillOrigin;
         public FillMethod fillMethod;
@@ -244,18 +304,31 @@ namespace TMPro
     public enum TextAlignmentOptions { Left, Center, Right }
     public enum TextWrappingModes { Normal, NoWrap }
     public enum FontStyles { Normal, Bold }
-    public sealed class TMP_FontAsset : UnityEngine.Object { public bool HasCharacter(char c) => true; }
+    public sealed class TMP_FontAsset : UnityEngine.Object
+    {
+        public bool HasCharacter(char c) => true;
+        public Func<TMP_Text, float>? Measure;
+    }
     public class TMP_Text : UnityEngine.UI.Graphic
     {
         [System.Diagnostics.CodeAnalysis.AllowNull] public TMP_FontAsset font = new();
         public FontStyles fontStyle;
-        public Material? fontSharedMaterial;
+        private Material? sharedMaterial;
+        public bool RejectMaterialRead;
+        public Material? fontSharedMaterial
+        {
+            get => RejectMaterialRead
+                ? throw new Il2CppInterop.Runtime.Il2CppException(nameof(fontSharedMaterial))
+                : sharedMaterial;
+            set => sharedMaterial = value;
+        }
         public float fontSize = 24, fontSizeMin, fontSizeMax, characterSpacing;
+        public Vector4 margin;
         public bool enableAutoSizing, richText;
         public TextAlignmentOptions alignment;
         public TextWrappingModes textWrappingMode;
         public string text = "";
-        public float preferredWidth => text.Length * fontSize * .55f;
+        public float preferredWidth => font?.Measure?.Invoke(this) ?? text.Length * fontSize * .55f;
     }
     public sealed class TextMeshProUGUI : TMP_Text { }
     public sealed class TMP_InputField : UnityEngine.UI.Selectable

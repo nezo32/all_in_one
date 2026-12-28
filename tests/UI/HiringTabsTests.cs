@@ -92,6 +92,7 @@ internal static class HiringTabsTests
                 Check(bg.type == Image.Type.Sliced && bg.sprite == 7 && bg.overrideSprite == 9 &&
                     bg.pixelsPerUnitMultiplier == 5.25f && bg.material == 21 && !bg.fillCenter &&
                     bg.preserveAspect && bg.useSpriteMesh && bg.raycastTarget && bg.alphaHitTestMinimumThreshold == 0 &&
+                    bg.ThresholdWrites == 0 &&
                     button.targetGraphic == bg && button.transition == 3 && button.spriteState == 8 &&
                     !cell.GetComponentInChildren<TMP_Text>().raycastTarget && button.onClick.Count == 1,
                     "Use the native sliced background, not its Simple icon or its click listeners");
@@ -122,6 +123,32 @@ internal static class HiringTabsTests
         tab.m_TabButtons[1].targetGraphic = null!;
         tab.PaintTabStrip();
         Console.WriteLine("PASS indexed/state/target sliced backgrounds, decorative icon rejected and safe fallback");
+
+        // The scene can ship empty colour arrays and a shared target on the
+        // first button. The selected native button still owns its own Image.
+        var savedLabels = tab.m_TabLabels;
+        tab.m_TabButtons[6].targetGraphic = icon;
+        tab.m_TabBackgrounds = [];
+        tab.m_TabLabels = [];
+        using (var sparse = HiringTabs.Attach(tab, Select)!)
+        {
+            var cells = Visible();
+            cells[8].GetComponent<Button>().onClick.Click();
+            Check(sparse.Role == EmployeeRole.Buyer &&
+                savedBackgrounds[6].color == tab.m_NormalTabColor && savedLabels[6].color == tab.m_NormalTabTextColor &&
+                cells[8].GetComponent<Image>().color == tab.m_SelectedTabColor,
+                "Shared target must not leave the previously selected native button highlighted");
+            savedBackgrounds[6].color = tab.m_SelectedTabColor;
+            savedLabels[6].color = tab.m_SelectedTabTextColor;
+            Check(sparse.RefreshLayout() && savedBackgrounds[6].color == tab.m_NormalTabColor &&
+                savedLabels[6].color == tab.m_NormalTabTextColor, "Native refresh left two highlighted professions");
+            tab.m_TabBackgrounds = savedBackgrounds;
+            tab.m_TabLabels = savedLabels;
+        }
+        tab.m_TabButtons[6].targetGraphic = null!;
+        Check(Visible().Length == 8 && original.gameObject.activeSelf && scroll.content == original &&
+            savedBackgrounds[6].color == tab.m_SelectedTabColor, "Native paint and list must return on exit");
+        Console.WriteLine("PASS untouched hit threshold, empty native colour arrays and a shared button target");
 
         tab.m_Opening = true;
         Check(HiringTabs.Attach(tab, Select) == null && layout.enabled && area.offsetMax == Vector2.zero,

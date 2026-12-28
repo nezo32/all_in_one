@@ -7,11 +7,13 @@ using UnityEngine.UI;
 using __Project__.Scripts.Computer.Management.Hiring_Tab;
 using static HiringScene;
 
-internal sealed class HiringPointerTests
+internal sealed partial class HiringPointerTests
 {
     // RC8 screenshot, 1425 x 951. Keep the stock input region independent of any
     // changes the mod makes to the strip, the header mask or the ScrollRect.
-    private static readonly Rect Band = new(30, -222, 1362, 58);
+    private Rect Band { get; init; } = new(30, -222, 1362, 58);
+    private bool LocalUnits => Band.height == 30;
+    private float Gap => LocalUnits ? 5 : Band == Rc9Band ? 10.25f : 10;
     private static readonly string[] Titles = ["Кладовщик", "Консультант", "Кассир", "Мороженщик", "Уборщик",
         "Пекарь", "Охранник", "Курьер", "Закупщик", "Сборщик"];
     private HiringScene ui = null!;
@@ -23,7 +25,7 @@ internal sealed class HiringPointerTests
     {
         ui = scene;
         tab = hiring;
-        tab.transform.sizeDelta = new(1425, 951);
+        tab.transform.sizeDelta = LocalUnits ? new(719, 483) : Band == Rc9Band ? new(1438, 966) : new(1425, 951);
         ui.Header.anchoredPosition = new(Band.xMin, Band.yMax);
         ui.Header.sizeDelta = new(Band.width, 144);
         ui.Strip.sizeDelta = new(Band.width, Band.height);
@@ -41,12 +43,12 @@ internal sealed class HiringPointerTests
         roster.raycastTarget = false;
         roster.text = "Список " + Titles[tab.m_CurrentIndex];
         if (type == Image.Type.Simple) tab.m_TabColorStates = new ColorState[8];
-        float width = (Band.width - 7 * 10) / 8;
+        float width = (Band.width - 7 * Gap) / 8;
         for (int i = 0; i < 8; i++)
         {
             var control = tab.m_TabButtons[i];
             control.transform.sizeDelta = new(width, Band.height);
-            control.transform.anchoredPosition = new(i * (width + 10), 0);
+            control.transform.anchoredPosition = new(i * (width + Gap), 0);
             control.GetComponent<Image>().sprite = new Sprite(); // Decoy, not m_TabBackgrounds[i].
             var background = (Image)tab.m_TabBackgrounds[i];
             background.sprite = stock;
@@ -104,11 +106,11 @@ internal sealed class HiringPointerTests
 
     private enum Spot { Center, Left, Right, Top, Bottom }
 
-    private static Vector3 Point(Button button, Spot spot)
+    private static Vector3 Point(Button button, Spot spot, float margin = 1)
     {
-        var image = button.targetGraphic.rectTransform;
+        var image = button.OwnGraphic.rectTransform;
         var r = image.rect;
-        float x = spot == Spot.Left ? r.xMin + 1 : spot == Spot.Right ? r.xMax - 1 : (r.xMin + r.xMax) / 2;
+        float x = spot == Spot.Left ? r.xMin + margin : spot == Spot.Right ? r.xMax - margin : (r.xMin + r.xMax) / 2;
         float y = spot == Spot.Bottom ? r.yMin + 1 : spot == Spot.Top ? r.yMax - 1 : (r.yMin + r.yMax) / 2;
         return image.TransformPoint(new(x, y, 0));
     }
@@ -127,7 +129,8 @@ internal sealed class HiringPointerTests
         listSurface.rectTransform.anchoredPosition = new(Band.xMin, Band.yMax);
         Check(Missed(false).Length == Titles.Length, "Pointer passed through a foreground panel");
         listSurface.rectTransform.anchoredPosition = rest;
-        var stock = (Image)tab.m_TabBackgrounds[0];
+        var stock = (Image)(tab.m_TabBackgrounds.Length > 0
+            ? tab.m_TabBackgrounds[0] : tab.m_TabButtons[0].targetGraphic);
         bool Matches(Button button) => button.targetGraphic is Image image &&
             image.sprite == stock.sprite && image.overrideSprite == stock.overrideSprite &&
             image.type == stock.type && image.pixelsPerUnitMultiplier == stock.pixelsPerUnitMultiplier &&
@@ -142,10 +145,10 @@ internal sealed class HiringPointerTests
             "Inaccessible tabs or wrong source graphic, slicing, material or listeners");
     }
 
-    private void Press(int index, Spot spot = Spot.Center)
+    private void Press(int index, Spot spot = Spot.Center, float margin = 1)
     {
         var expected = ui.Find(Titles[index]);
-        var point = Point(expected, spot);
+        var point = Point(expected, spot, margin);
         var hit = Hit(point);
         Check(hit == expected, $"Wrong topmost target at {point} for {Titles[index]} ({spot})");
         int before = nativeClicks;
@@ -159,60 +162,72 @@ internal sealed class HiringPointerTests
         {
             var button = ui.Find(Titles[i]);
             var text = button.GetComponentInChildren<TMP_Text>();
-            Check(button.targetGraphic.color == (i == index ? tab.m_SelectedTabColor : tab.m_NormalTabColor) &&
+            Check(button.OwnGraphic.color == (i == index ? tab.m_SelectedTabColor : tab.m_NormalTabColor) &&
                 text.color == (i == index ? tab.m_SelectedTabTextColor : tab.m_NormalTabTextColor) &&
                 (i >= tab.m_TabColorStates.Length || tab.m_TabColorStates[i].m_IsSelected == (i == index)),
                 $"Wrong selection paint on {Titles[i]} after {Titles[index]}");
         }
     }
 
-    private void Sweep(int width, int height)
+    private void Sweep(int width, int height, Fault fault = Fault.None)
     {
-        float scale = Math.Min(width / 1425f, height / 951f);
+        float scale = Math.Min(width / tab.transform.sizeDelta.x, height / tab.transform.sizeDelta.y);
         tab.transform.localScale = new(scale, scale, 1);
         ui.Header.sizeDelta = new(Band.width, height == 720 ? 70 : 144);
         // Also change the usable width in canvas units, so reflow must run.
         int inset = width == 1280 ? 32 : width == 1377 ? 18 : 0;
         ui.Header.GetComponent<RectMask2D>().padding = new(inset, 0, inset, 0);
         ui.Frame();
-        Audit();
-        Check(ui.Strip.rect.height == Band.height && ui.Scroll.transform.offsetMax == Vector2.zero,
+        if (fault is Fault.ReadSprite or Fault.WriteSprite or Fault.Multiplier) CheckRecoveredStyle(fault);
+        else Audit();
+        Check(ui.Strip.rect.height == (LocalUnits ? 33.11f : Band.height) && ui.Scroll.transform.offsetMax == Vector2.zero,
             "Changed the native strip or scroll area");
         float right = inset;
-        float fontSize = tab.m_TabLabels[0].fontSize;
+        float fontSize = tab.m_TabButtons[0].GetComponentInChildren<TMP_Text>().fontSize;
         var edges = new System.Collections.Generic.List<string>();
         foreach (var title in Titles)
         {
             var button = ui.Find(title);
             var rect = button.transform;
             var label = button.GetComponentInChildren<TMP_Text>();
-            Check(label.fontSize == fontSize && fontSize >= 24 && label.textWrappingMode == TextWrappingModes.NoWrap &&
+            if (Band == Rc9Band || LocalUnits) CheckRussianCaption(label, fontSize, fault);
+            else Check(label.fontSize == fontSize && fontSize >= 24 && label.textWrappingMode == TextWrappingModes.NoWrap &&
                 label.preferredWidth <= label.rectTransform.rect.width + .01f, "Clipped or inconsistent caption " + title);
             float left = rect.localPosition.x + rect.rect.xMin;
             Check(left >= right && rect.rect.height == Band.height && rect.rect.width >= Band.height &&
-                rect.rect == button.targetGraphic.rectTransform.rect &&
+                rect.rect == button.OwnGraphic.rectTransform.rect &&
                 Math.Abs(rect.localPosition.y + rect.rect.yMax) < .01f, "Overlapping or displaced tab " + title);
             if (right > inset)
+            {
+                Check(Math.Abs(left - right - Gap) < .01f, "Changed native gap");
                 Check(Hit(ui.Strip.TransformPoint(new((left + right) / 2, -Band.height / 2, 0))) == null,
                     "A gap activates a tab");
+            }
             right = left + rect.rect.width;
             edges.Add($"{Band.xMin + left:F1}–{Band.xMin + right:F1}");
         }
         Check(Math.Abs(right - (Band.width - inset)) < .01f, "Stock strip no longer filled");
         foreach (var spot in Enum.GetValues<Spot>())
             foreach (int index in new[] { 0, 1, 2, 3, 4, 8, 5, 9, 6, 7 }) Press(index, spot);
+        if (Band == Rc9Band)
+            for (int index = 0; index < Titles.Length; index++)
+            {
+                Press(index, Spot.Left, 3);
+                Press(index, Spot.Right, 3);
+            }
         Press(8);
         Press(9);
         Press(9);
         Press(6);
         Check(ui.Original.anchoredPosition.y == 600 && ui.StaffActions.Count == 0 && !ui.Local.Pending.HasValue,
             "Switching professions sent a command or lost native scrolling");
-        Console.WriteLine($"PASS {width}x{height} at {scale:F3}: 10 centers, 40 edge clicks, gaps and roster round trip. " +
+        Console.WriteLine($"PASS {width}x{height} at {scale:F3}: 10 centers, {(Band == Rc9Band ? 60 : 40)} edge clicks, gaps and roster round trip. " +
             $"Canvas font {fontSize:F2}, x [{string.Join(" | ", edges)}]");
     }
 
     public static void Run()
     {
+        CheckCompatibility();
         foreach (bool client in new[] { false, true })
         {
             var test = new HiringPointerTests();

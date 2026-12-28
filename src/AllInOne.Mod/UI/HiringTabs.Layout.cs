@@ -29,7 +29,7 @@ internal sealed partial class HiringTabs
             if (roster.gameObject.activeSelf) roster.gameObject.SetActive(false);
             if (reenabled && !reenabled!.interactable && tab.Available(nativeIndex))
                 reenabled.interactable = true;
-            ClearNativeSelection();
+            Restore("HiringTabs.ClearNativeSelection", ClearNativeSelection);
         }
         return true;
     }
@@ -71,22 +71,52 @@ internal sealed partial class HiringTabs
         return layout.CellWidth >= height;
     }
 
+    private float FitCaptions(HiringLayout layout, float[] widths, out float minimum)
+    {
+        minimum = HiringLayout.FallbackScale;
+        try
+        {
+            for (int i = 0; i < captions.Count; i++)
+            {
+                float width = captions[i].preferredWidth;
+                if (!float.IsFinite(width) || width < fontSize || width > layout.Width) break;
+                widths[i] = width;
+            }
+        }
+        catch (Exception error)
+        {
+            report?.Invoke($"Hiring tabs fallback at TMP.preferredWidth ({error.GetType().Name}).");
+            return layout.Fallback(widths);
+        }
+        bool complete = widths[^1] > 0;
+        float scale = complete ? layout.Fit(widths) : 0;
+        if (scale > 0)
+        {
+            minimum = HiringLayout.MinimumScale;
+            return scale;
+        }
+        report?.Invoke("Hiring tabs fallback at TMP.preferredWidth (invalid metrics).");
+        // Wider fonts may need a smaller common size. Unavailable or implausible
+        // metrics must never send an otherwise usable strip back to eight tabs.
+        if (complete && (scale = layout.Fit(widths, minimum)) > 0) return scale;
+        return layout.Fallback(widths);
+    }
+
     private bool Reflow()
     {
         if (!Measure(out var layout, out float left)) return false;
         if (Matches(layout, left)) return true;
 
         // Never base the next measurement on a previous auto-sized result.
-        var widths = new float[captions.Count];
         for (int i = 0; i < captions.Count; i++)
         {
+            if (preserveStyle.Contains(i)) continue;
             var text = captions[i];
-            text.enableAutoSizing = false;
-            text.fontSize = fontSize;
-            float preferred = text.preferredWidth;
-            widths[i] = preferred > 0 && float.IsFinite(preferred) ? preferred : height;
+            Optional("TMP.enableAutoSizing", () => text.enableAutoSizing = false);
+            Optional("TMP.fontSize", () => text.fontSize = fontSize);
         }
-        float fitted = fontSize * layout.Fit(widths);
+        var widths = new float[captions.Count];
+        float fitted = fontSize * FitCaptions(layout, widths, out float minimum);
         if (fitted <= 0) return false;
         stripBounds = strip.rect;
         float x = left, top = stripBounds.yMax - topInset;
@@ -99,13 +129,22 @@ internal sealed partial class HiringTabs
             rect.localPosition = new Vector3(x - rect.rect.xMin, top - rect.rect.yMax, rect.localPosition.z);
             x += width + gap;
             var text = captions[i];
-            text.fontSize = text.fontSizeMax = fitted;
-            text.fontSizeMin = fontSize * HiringLayout.MinimumScale;
-            text.enableAutoSizing = true;
+            if (!preserveStyle.Contains(i))
+            {
+                Optional("TMP.fontSizeMax", () => text.fontSizeMax = fitted);
+                Optional("TMP.fontSize", () => text.fontSize = fitted);
+                Optional("TMP.fontSizeMin", () => text.fontSizeMin = fontSize * minimum);
+                Optional("TMP.enableAutoSizing", () => text.enableAutoSizing = true);
+            }
             var label = text.GetComponent<RectTransform>();
             if (!label || label == rect || label.parent != rect) continue;
-            label.SetSizeWithCurrentAnchors(RectTransform.Axis.Horizontal, width - 4);
-            label.localPosition = new Vector3(rect.rect.xMin + 2 - label.rect.xMin,
+            // Stock stretched captions already have 2-unit TMP side margins.
+            // Count that inset once, without altering the original material or margins.
+            Vector4 margin = default;
+            Optional("TMP.margin", () => margin = text.margin);
+            float inset = Math.Max(0, 2 - margin.x);
+            label.SetSizeWithCurrentAnchors(RectTransform.Axis.Horizontal, width - inset - Math.Max(0, 2 - margin.z));
+            label.localPosition = new Vector3(rect.rect.xMin + inset - label.rect.xMin,
                 label.localPosition.y, label.localPosition.z);
         }
         placed = layout;

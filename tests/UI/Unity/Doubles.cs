@@ -159,7 +159,14 @@ namespace UnityEngine.UI
         public Type type;
         public int sprite, overrideSprite, fillMethod, fillOrigin;
         public bool fillCenter = true, preserveAspect, useSpriteMesh, fillClockwise = true;
-        public float pixelsPerUnitMultiplier = 1, alphaHitTestMinimumThreshold, fillAmount = 1;
+        public float pixelsPerUnitMultiplier = 1, fillAmount = 1;
+        private float threshold;
+        public int ThresholdWrites { get; private set; }
+        public float alphaHitTestMinimumThreshold
+        {
+            get => threshold;
+            set { ThresholdWrites++; threshold = value; }
+        }
     }
 }
 
@@ -171,6 +178,7 @@ namespace TMPro
     public class TMP_Text : UnityEngine.UI.Graphic
     {
         public TMP_FontAsset font = new();
+        public UnityEngine.Vector4 margin;
         public int fontStyle, fontSharedMaterial;
         public float fontSize = 24, fontSizeMin, fontSizeMax, characterSpacing;
         public bool enableAutoSizing;

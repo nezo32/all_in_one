@@ -64,7 +64,7 @@ namespace AllInOne.Setup
                 b.BackColor = Color.White;
             }
 
-            Place(new Label { Text = "All In One 1.0.0-rc.9", Font = Typeface(17, FontStyle.Bold) },
+            Place(new Label { Text = "All In One 1.0.0-rc.10", Font = Typeface(17, FontStyle.Bold) },
                 21, 19, 575, 34, Across);
             Place(new Label { Text = "Supermarket Simulator · Steam", ForeColor = Color.FromArgb(74, 91, 99) },
                 22, 55, 456, 26, Across);
@@ -87,7 +87,7 @@ namespace AllInOne.Setup
             status.BorderStyle = BorderStyle.None;
             status.BackColor = Color.White;
             status.TabStop = false;
-            Place(status, 24, 182, 572, 92, Across | AnchorStyles.Bottom);
+            Place(status, 24, 178, 572, 96, Across | AnchorStyles.Bottom);
             progress.Style = ProgressBarStyle.Marquee;
             progress.MarqueeAnimationSpeed = 30;
             Place(progress, 24, 276, 572, 6, AnchorStyles.Left | AnchorStyles.Bottom | AnchorStyles.Right);
@@ -237,8 +237,8 @@ namespace AllInOne.Setup
                     break;
                 case "update":
                     message = backup + (failed
-                        ? "\r\nВерсии до RC8 не читают снимок с расширенной зоной. Всем игрокам нужна RC9."
-                        : "\r\nВерсии до RC8 не читают снимок с расширенной зоной выгрузки.\r\nВсем игрокам нужна RC9.");
+                        ? "\r\nВерсии до RC8 не читают снимок с расширенной зоной. Всем игрокам нужна RC10."
+                        : "\r\nВерсии до RC8 не читают снимок с расширенной зоной выгрузки.\r\nВсем игрокам нужна RC10.");
                     button = "Обновить";
                     break;
                 case "installed":
@@ -309,7 +309,7 @@ namespace AllInOne.Setup
             ShowStatus((recovery ? "Восстановить файлы мода из резервной копии?\r\n"
                 : "Отменить последнее изменение мода в этой папке?\r\n")
                 + "Откат меняет только файлы мода. Для старой версии нужна копия магазина "
-                + "и папки AllInOne из сохранений до RC9.\r\n" + folder.Text.Trim());
+                + "и папки AllInOne из сохранений до RC10.\r\n" + folder.Text.Trim());
             SetPrimary(recovery ? "Восстановить" : "Откатить", true);
             CancelButton = rollback;
             rollback.Focus();

@@ -1,6 +1,7 @@
 extern alias unity;
 
 using System;
+using System.Collections.Generic;
 using AllInOne.Core.Employees;
 using AllInOne.Mod.Network;
 using AllInOne.Mod.Staff;
@@ -22,6 +23,7 @@ internal sealed partial class ShopPanel : IDisposable
     private readonly PanelInput input = new();
     private readonly CartNotice cart = new();
     private readonly Action<string> log;
+    private readonly HashSet<string> hiringDiagnostics = new();
     private readonly Func<string?> notice;
     private readonly Func<int?> reviewOrder;
     private ComputerInteraction? interaction;
@@ -147,6 +149,13 @@ internal sealed partial class ShopPanel : IDisposable
         log("Shop panel: " + reason);
     }
 
+    // Attachment can be retried while Unity opens the panel. Do not let a
+    // preceding wait hide either the first failing property or a later success.
+    private void HiringDiagnostic(string reason)
+    {
+        if (hiringDiagnostics.Add(reason)) log("Shop panel: " + reason);
+    }
+
     public void Update()
     {
         if (active != this || dayFinished == Time.frameCount || Environment.TickCount64 < retryAt) return;
@@ -199,7 +208,12 @@ internal sealed partial class ShopPanel : IDisposable
             host = target;
             hiring = activeHiring;
             var sample = host.GetComponentInChildren<TMP_Text>(true);
-            font = sample ? sample!.font : null;
+            try { font = sample ? sample!.font : null; }
+            catch (Exception error) when (hiring)
+            {
+                font = null;
+                HiringDiagnostic($"Hiring tabs fallback at TMP.font ({error.GetType().Name}).");
+            }
             dirty = true;
             if (surface.IsFallback) Diagnostic("No native PC canvas, using overlay.");
         }
@@ -213,14 +227,12 @@ internal sealed partial class ShopPanel : IDisposable
             if (professions == null && Environment.TickCount64 >= retryHiring)
             {
                 retryHiring = Environment.TickCount64 + 400;
-                professions = HiringTabs.Attach(hiring!, SelectProfession, out bool tooSmall, CanInteract);
+                professions = HiringTabs.Attach(hiring!, SelectProfession, out bool tooSmall, CanInteract, HiringDiagnostic);
                 if (hiringTooSmall != tooSmall)
                 {
                     hiringTooSmall = tooSmall;
                     dirty = true;
                 }
-                if (professions == null) Diagnostic(tooSmall ? "Not enough room for the hiring strip." :
-                    "Waiting for the native hiring strip and scroll view.");
             }
         }
         if (f8)
