@@ -18,10 +18,11 @@ internal static class DeliverySurvey
     public static Landing[]? Plan(int count, int sideMm, int columns, int rows,
         Func<int, int, Landing?> inspect, out int probes, out int best,
         Func<Landing[], bool>? accessible = null, (int X, int Z) prior = default,
-        (int X, int Z)[]? retryShifts = null)
+        (int X, int Z)[]? retryShifts = null, int budget = MaxCells)
     {
         probes = best = 0;
-        if (count <= 0 || sideMm <= 0 || sideMm > int.MaxValue / MaxCells - AisleMm ||
+        budget = Math.Min(MaxCells, budget);
+        if (count <= 0 || count > budget || sideMm <= 0 || sideMm > int.MaxValue / MaxCells - AisleMm ||
             columns <= 0 || rows <= 0 ||
             count > MaxCells || (long)columns * rows < count) return null;
 
@@ -48,7 +49,7 @@ internal static class DeliverySurvey
                 int found = 0;
                 foreach (var (x, z) in Outwards(columns, rows))
                 {
-                    if (probes == MaxCells) return null;
+                    if (probes == budget) return null;
                     ++probes;
                     var point = inspect(Offset(x) * sideMm + dx + shift.X, Offset(z) * stride + dz + shift.Z);
                     if (point == null) continue;
@@ -93,6 +94,10 @@ internal sealed class DeliveryManifest
     public int Placed { get; private set; }
 
     public void Existing(int uid) => known.Add(uid);
+
+    public bool Expects(int product, int pack, int size) =>
+        products.TryGetValue(product, out var line) && line.Remaining > 0 &&
+        line.Pack == pack && line.Size == size;
 
     public bool Add(int product, int count, int pack, int size)
     {

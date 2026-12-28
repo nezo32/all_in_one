@@ -64,7 +64,7 @@ namespace AllInOne.Setup
                 b.BackColor = Color.White;
             }
 
-            Place(new Label { Text = "All In One 1.0.0-rc.7", Font = Typeface(17, FontStyle.Bold) },
+            Place(new Label { Text = "All In One 1.0.0-rc.8", Font = Typeface(17, FontStyle.Bold) },
                 21, 19, 575, 34, Across);
             Place(new Label { Text = "Supermarket Simulator · Steam", ForeColor = Color.FromArgb(74, 91, 99) },
                 22, 55, 456, 26, Across);
@@ -194,19 +194,25 @@ namespace AllInOne.Setup
             debounce.Start();
         }
 
-        private async Task InspectAsync(string result = null, bool failed = false)
+        private static bool LoaderIssue(string state)
+        {
+            return state == "loaderDisabled" || state == "loaderEmpty" || state == "loaderUnknown";
+        }
+
+        private async Task InspectAsync(string result = null, bool failed = false, bool rolledBack = false)
         {
             debounce.Stop();
             int current = ++revision;
             string game = folder.Text.Trim();
-            WaitForCheck(result ?? "Проверяем папку игры…");
+            WaitForCheck("Проверяем папку игры…");
             string next;
             bool canRollback;
             try
             {
                 next = await Task.Run(() => Installer.Inspect(game));
                 if (IsDisposed || current != revision) return;
-                canRollback = (next == "installed" || next == "update" || next == "install" || next == "conflict")
+                canRollback = (next == "installed" || next == "update" || next == "install" ||
+                    next == "conflict" || LoaderIssue(next))
                     && await Task.Run(() => Installer.CanRollback(game));
             }
             catch (Exception)
@@ -222,6 +228,7 @@ namespace AllInOne.Setup
             string message;
             string button = "Проверить";
             bool error = false;
+            const string backup = "До обновления сделайте копию магазина и папки AllInOne из сохранений.";
             switch (next)
             {
                 case "install":
@@ -229,8 +236,9 @@ namespace AllInOne.Setup
                     button = "Установить";
                     break;
                 case "update":
-                    message = "До обновления сделайте копию магазина и папки AllInOne из сохранений.\r\n"
-                        + "Всем игрокам нужна RC7.";
+                    message = backup + (failed
+                        ? "\r\nСтарые версии не читают снимок с расширенной зоной. Всем игрокам нужна RC8."
+                        : "\r\nСтарые версии не прочитают снимок с расширенной зоной выгрузки.\r\nВсем игрокам нужна RC8.");
                     button = "Обновить";
                     break;
                 case "installed":
@@ -239,6 +247,18 @@ namespace AllInOne.Setup
                     break;
                 case "invalid":
                     message = "В этой папке игра не найдена. Выберите другую папку.";
+                    error = true;
+                    break;
+                case "loaderDisabled":
+                case "loaderUnknown":
+                    message = (next == "loaderDisabled" ? "Загрузчик BepInEx отключён." : "Не удалось проверить загрузчик BepInEx.")
+                        + "\r\nПроверьте enabled=true в разделе [General] файла doorstop_config.ini."
+                        + "\r\nНажмите «Проверить».";
+                    error = true;
+                    break;
+                case "loaderEmpty":
+                    message = "Файл doorstop_config.ini пуст.\r\n"
+                        + "Восстановите его из копии BepInEx be.794 и нажмите «Проверить».";
                     error = true;
                     break;
                 case "conflict":
@@ -256,13 +276,15 @@ namespace AllInOne.Setup
                     break;
             }
             SetPrimary(button, true);
-            if (result != null && (error || next == "running"))
-                result += Environment.NewLine + message;
-            if (failed && next == "update")
+            if (LoaderIssue(next))
             {
-                ShowStatus(result + Environment.NewLine + message, true);
-                if (status.ScrollBars == ScrollBars.None) return;
+                // A successful file operation must not mask the loader's current state.
+                if (result != null && (failed || rolledBack)) message += Environment.NewLine + result;
+                ShowStatus(message, true);
+                return;
             }
+            if (result != null && (error || next == "running" || (failed && next == "update")))
+                result += Environment.NewLine + message;
             ShowStatus(result ?? message, failed || error);
         }
 
@@ -287,7 +309,7 @@ namespace AllInOne.Setup
             ShowStatus((recovery ? "Восстановить файлы мода из резервной копии?\r\n"
                 : "Отменить последнее изменение мода в этой папке?\r\n")
                 + "Откат меняет только файлы мода. Для старой версии нужна копия магазина "
-                + "и папки AllInOne из сохранений до RC7.\r\n" + folder.Text.Trim());
+                + "и папки AllInOne из сохранений до RC8.\r\n" + folder.Text.Trim());
             SetPrimary(recovery ? "Восстановить" : "Откатить", true);
             CancelButton = rollback;
             rollback.Focus();
@@ -332,7 +354,7 @@ namespace AllInOne.Setup
             if (IsDisposed) return;
             running = false;
             LockFolder(false);
-            await InspectAsync(result, failed);
+            await InspectAsync(result, failed, operation == "rollback");
         }
     }
 }

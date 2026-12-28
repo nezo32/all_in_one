@@ -67,7 +67,7 @@ internal static class SaveRaces
             if (remote)
             {
                 var bytes = new Il2CppStructArray<byte>(SessionCodec.Encode(command));
-                for (int n = 0; n < 2; ++n) NetworkingClient!.Handlers.Single().Invoke(new(175, 2, bytes));
+                for (int n = 0; n < 2; ++n) NetworkingClient!.Dispatch(new(175, 2, bytes));
             }
             else Check(bridge.Submit(command), "submit " + action);
             runtime.Update();

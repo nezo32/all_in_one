@@ -283,7 +283,7 @@ internal static class Readiness
             "new shop resets roster in the same slot");
 
         var hire = Command(SessionAction.Hire, (long)EmployeeRole.Buyer);
-        void Deliver() => NetworkingClient!.Handlers.Single().Invoke(new(175, 2,
+        void Deliver() => NetworkingClient!.Dispatch(new(175, 2,
             new Il2CppStructArray<byte>(SessionCodec.Encode(hire))));
         Deliver();
         Pause();

@@ -50,7 +50,7 @@ internal sealed class DayCycleManager
 {
     public static readonly DayCycleManager Instance = new();
     public static bool HasInstance => true;
-    public int CurrentDay => 7;
+    public int CurrentDay = 7;
 }
 
 namespace __Project__.Scripts.Multiplayer

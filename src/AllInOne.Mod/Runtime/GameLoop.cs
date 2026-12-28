@@ -1,6 +1,7 @@
 extern alias unity;
 
 using System;
+using AllInOne.Mod.Racks;
 using BepInEx.Unity.IL2CPP;
 using unity::UnityEngine;
 
@@ -26,7 +27,12 @@ internal static class GameLoop
         {
             var driver = IL2CPPChainloader.AddUnityComponent<AllInOneUpdate>();
             if (!driver) throw new InvalidOperationException("No Unity driver.");
-            driver.Tick = runtime.Update;
+            XlRackRuntime.Install(runtime, log);
+            driver.Tick = () =>
+            {
+                runtime.Update();
+                XlRackRuntime.Update();
+            };
             driver.Shutdown = () =>
             {
                 driver.Shutdown = null;
@@ -36,7 +42,11 @@ internal static class GameLoop
             {
                 bool destroy = driver.Shutdown != null;
                 driver.Tick = driver.Shutdown = null;
-                try { runtime.Dispose(); }
+                try
+                {
+                    XlRackRuntime.Uninstall(runtime);
+                    runtime.Dispose();
+                }
                 finally
                 {
                     if (destroy && driver) unity::UnityEngine.Object.Destroy(driver);
@@ -45,6 +55,7 @@ internal static class GameLoop
         }
         catch
         {
+            XlRackRuntime.Uninstall(runtime);
             runtime.Dispose();
             throw;
         }

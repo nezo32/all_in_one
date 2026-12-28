@@ -10,13 +10,14 @@ namespace AllInOne.Core.Persistence;
 internal static class SaveCodec
 {
     private const int Magic = 0x534f4941; // AIOS
-    private const int Version = 2;
+    private const int AreaVersion = 3;
     private const int ChecksumLength = 32;
     private const int MaxEntries = ShopLedger.MaxEntries, MaxIdBytes = ShopLedger.MaxIdBytes, MaxPairs = 512;
     private const int MaxProgress = 1024 * 1024;
     private const int LegacyMaxSize = 8 * 1024 * 1024;
-    // Even a full v1 checkpoint must fit after adding the supply revision.
-    internal const int MaxSize = LegacyMaxSize + sizeof(long);
+    // Each upgrade must accommodate even a full checkpoint of the previous version.
+    private const int V2MaxSize = LegacyMaxSize + sizeof(long);
+    internal const int MaxSize = V2MaxSize + 4 * sizeof(float);
     private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
 
     private static void Require(bool condition)
@@ -30,6 +31,9 @@ internal static class SaveCodec
             state.DailyBudget >= 0 && state.MinimumBalance >= 0 && state.Spent >= 0 &&
             (state.Day.HasValue ? state.Day >= 0 : state.Spent == 0));
         Require(state.SupplyRevision >= 0 && (!state.SupplyPending || state.SupplyRevision > 0));
+        if (state.UnloadingArea is { } area)
+            Require(Math.Abs(area.X) <= 4096 && Math.Abs(area.Z) <= 4096 &&
+                area.Width is >= 0.1f and <= 128 && area.Height is >= 0.1f and <= 128);
         // Lowering a budget below today's spending must not invalidate the snapshot.
         Require(state.Placed.Count <= MaxEntries && state.Invoices.Count <= MaxEntries &&
             state.Tickets.Count <= MaxEntries && state.Racks.Count <= MaxPairs &&
@@ -47,7 +51,7 @@ internal static class SaveCodec
         using var stream = new MemoryStream();
         using var writer = new BinaryWriter(stream);
         writer.Write(Magic);
-        writer.Write(Version);
+        writer.Write(state.UnloadingArea.HasValue ? AreaVersion : 2);
         writer.Write(Encoding.ASCII.GetBytes(key.Token));
         writer.Write(state.OrderLimit);
         writer.Write(state.UnloadingLimit);
@@ -77,7 +81,14 @@ internal static class SaveCodec
             WriteId(writer, pair.Right);
         }
         writer.Write(state.SupplyRevision);
-        Require(stream.Length + ChecksumLength <= MaxSize);
+        Require(stream.Length + ChecksumLength <= V2MaxSize);
+        if (state.UnloadingArea is { } area)
+        {
+            writer.Write(area.X);
+            writer.Write(area.Z);
+            writer.Write(area.Width);
+            writer.Write(area.Height);
+        }
         using var hash = SHA256.Create();
         writer.Write(hash.ComputeHash(stream.GetBuffer(), 0, (int)stream.Length));
         return stream.ToArray();
@@ -85,7 +96,7 @@ internal static class SaveCodec
 
     // Probe before applying our size limits. Newer schemas may be larger.
     internal static bool UnknownVersion(BinaryReader reader) =>
-        reader.ReadInt32() == Magic && reader.ReadInt32() is not (1 or Version);
+        reader.ReadInt32() == Magic && reader.ReadInt32() is < 1 or > AreaVersion;
 
     internal static SaveRead Decode(SaveKey key, byte[] data, out ShopState? result)
     {
@@ -96,8 +107,9 @@ internal static class SaveCodec
         using var reader = new BinaryReader(stream);
         Require(reader.ReadInt32() == Magic);
         int version = reader.ReadInt32();
-        if (version is not (1 or Version)) return SaveRead.Unsupported;
+        if (version is < 1 or > AreaVersion) return SaveRead.Unsupported;
         if (version == 1) Require(data.Length <= LegacyMaxSize);
+        if (version == 2) Require(data.Length <= V2MaxSize);
         using var hash = SHA256.Create();
         Require(data.AsSpan(length).SequenceEqual(hash.ComputeHash(data, 0, length)));
         Require(reader.ReadBytes(key.Token.Length).AsSpan().SequenceEqual(Encoding.ASCII.GetBytes(key.Token)));
@@ -128,6 +140,8 @@ internal static class SaveCodec
         // Ask for one initial review without stopping wages or the picker.
         state.SupplyPending = version == 1 || (flags & 16) != 0;
         state.SupplyRevision = version == 1 ? 1 : reader.ReadInt64();
+        if (version == AreaVersion)
+            state.UnloadingArea = (reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle());
         Require(stream.Position == length);
         Validate(state);
         result = state;

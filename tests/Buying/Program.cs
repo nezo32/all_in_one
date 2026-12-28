@@ -37,6 +37,7 @@ Run("Empty box reset to -1 with matching UID, unknown nonempty box and bounded s
 Run("Missing rack UID, independent shortages, safe review and street protection", ControllerTests.RackReview);
 Run("Native and Photon save during a rack gap, restore and verify before resuming", ControllerTests.RackCheckpoint);
 Run("Order and zone limits, inventory change before debit and final stock check", ControllerTests.RackLimits);
+Run("Physical street occupancy at preview, PC and final check, delayed registration and recovery", ControllerTests.RecentStreet);
 Run("Native and Photon checkpoint before and after transit gap, repeat load, review and sale", ControllerTests.TransitCheckpoint);
 Run("Restored paid UID, active and idle partial scans, delayed registration, zero budget and save", ControllerTests.BeforeFirstScan);
 Run("Idle observation throttling, empty shop and overlapping rack inventory", ControllerTests.IdleObservation);

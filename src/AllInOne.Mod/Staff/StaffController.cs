@@ -122,6 +122,7 @@ internal sealed class StaffController : IDisposable
     {
         int index = (int)role;
         if (avatars[index] is { Alive: true }) return true;
+        var status = statuses[index];
         PreserveAndDrop(index);
         var previous = placements[index];
         var item = Template(role);
@@ -134,9 +135,18 @@ internal sealed class StaffController : IDisposable
         }
         else if (statuses[index].Latest is { Visible: true } pose) start = new Vector3(pose.X, pose.Y, pose.Z);
         else return false;
-        avatars[index] = new StaffAvatar(role, item.RestockerPrefab, start, authority != null, log, previous);
-        placements[index] = avatars[index]!.Current;
-        statuses[index].Failed = false;
+        var actor = new StaffAvatar(role, item.RestockerPrefab, start, authority != null, log, previous,
+            avatars[1 - index]);
+        // Activation can run native callbacks. Dismissal and session changes
+        // replace this role's status, invalidating the in-flight repair.
+        if (status != statuses[index])
+        {
+            actor.Dispose();
+            return false;
+        }
+        avatars[index] = actor;
+        placements[index] = actor.Current;
+        status.Failed = false;
         nextSpawn[index] = 0;
         return true;
     }
@@ -152,7 +162,10 @@ internal sealed class StaffController : IDisposable
     // host placement until dismissal or a session change. Peers use Latest.
     private void PreserveAndDrop(int index)
     {
-        try { placements[index] = avatars[index]?.Current ?? placements[index]; }
+        try
+        {
+            if (avatars[index] is { } actor) placements[index] = actor.Preserve(placements[index]);
+        }
         finally { DropAvatar(index); }
     }
 
@@ -322,7 +335,9 @@ internal sealed class StaffController : IDisposable
             {
                 if (now >= nextSpawn[index])
                 {
-                    if (!EnsureAvatar(role)) Unavailable(role, now, "model or spawn point");
+                    bool ready = EnsureAvatar(role);
+                    if (status != statuses[index]) return;
+                    if (!ready) Unavailable(role, now, "model or spawn point");
                     else
                     {
                         var actor = avatars[index]!;
@@ -333,6 +348,7 @@ internal sealed class StaffController : IDisposable
             }
             catch (Exception error)
             {
+                if (status != statuses[index]) return;
                 Unavailable(role, now, error.GetType().Name);
             }
             if (!send || !IsAuthority()) continue;

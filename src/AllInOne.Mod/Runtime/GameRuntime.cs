@@ -6,6 +6,7 @@ using AllInOne.Core.Persistence;
 using AllInOne.Core.Session;
 using AllInOne.Mod.Buying;
 using AllInOne.Mod.Delivery;
+using AllInOne.Mod.Logistics;
 using AllInOne.Mod.Network;
 using AllInOne.Mod.Persistence;
 using AllInOne.Mod.Picking;
@@ -26,6 +27,12 @@ internal sealed class GameRuntime : IDisposable
     private readonly Func<bool> prepareHost;
     private readonly Action publish;
     private readonly DeliveryController delivery;
+    private readonly DeliveryAreaChannel areas;
+    private readonly CheckoutRpc? checkout;
+    private readonly Func<long> clock;
+    private DeliveryArea? restoringArea;
+    private Guid guestAreaShop;
+    private long retryAreaAt;
     private readonly RackController racks;
     private readonly ShopPanel panel;
     private EmployeeRoster? roster;
@@ -38,16 +45,18 @@ internal sealed class GameRuntime : IDisposable
     private bool restorePending;
     private bool stopped, readyReported;
 
-    public GameRuntime(Plugin plugin, Action<string> log)
+    public GameRuntime(Plugin plugin, Action<string> log, Func<long>? clock = null)
     {
         this.plugin = plugin;
         this.log = log;
+        this.clock = clock ?? (() => Environment.TickCount64);
         try
         {
             binding = new SaveBinding(log, LoadShop, Capture, SaveShop, plugin.ReportSession);
             staff = new StaffController(log, IsHost);
             bridge = new PhotonBridge(CreateHost, Defaults, log,
                 hostPaused: () => binding.Paused || (binding.Ready && !binding.MatchesCurrentShop()));
+            areas = new DeliveryAreaChannel(bridge, this.clock, log);
             prepareHost = PrepareHost;
             publish = bridge.Publish;
             bridge.Changed += Apply;
@@ -57,6 +66,10 @@ internal sealed class GameRuntime : IDisposable
             racks = new RackController(log, IsHost);
             panel = new ShopPanel(bridge, log, Notice, ReviewOrder);
             plugin.SetPurchaseGuard(CanPurchase);
+            // A paused host retains its replay guards, even if a client misses
+            // the pause. CanPurchase still requires a fresh, playable shop.
+            checkout = CheckoutRpc.Install(() => bridge.IsHost || bridge.HasFreshSnapshot
+                ? bridge.Current?.SessionId ?? Guid.Empty : Guid.Empty, this.clock, log);
         }
         catch
         {
@@ -114,6 +127,8 @@ internal sealed class GameRuntime : IDisposable
         if (lastRead == SaveRead.Missing) host.Roster.RequireSupplyReview();
         if (loaded != null) PickingController.Restore(host.Roster, loaded);
         racks.Restore(loaded ?? new ShopState());
+        if (loaded?.UnloadingArea is { } area)
+            restoringArea = new DeliveryArea(area.X, area.Z, area.Width, area.Height);
         restorePending = false;
         return host;
     }
@@ -140,6 +155,10 @@ internal sealed class GameRuntime : IDisposable
         staff.Capture(state);
         PickingController.Capture(current, state);
         racks.Capture(state);
+        // A save can precede the first frame with a usable street, or follow
+        // a delivery before the next area broadcast.
+        if ((restoringArea ?? delivery.Area) is { } area)
+            state.UnloadingArea = (area.X, area.Z, area.Width, area.Height);
         return IsHost() ? state : null;
     }
 
@@ -159,6 +178,7 @@ internal sealed class GameRuntime : IDisposable
     private string? Notice()
     {
         if (bridge.Suspended) return "Управление остановлено. Заново войдите в магазин с его владельцем.";
+        if (bridge.HasFreshSnapshot && !AreaReady) return "Ждём подтверждения зоны выгрузки. Покупки приостановлены.";
         if (!PhotonAuthority.IsLocalMaster) return null;
         if (binding.LoadFailed) return lastRead switch
         {
@@ -192,7 +212,39 @@ internal sealed class GameRuntime : IDisposable
     private bool CanPurchase() => !stopped && thread == Environment.CurrentManagedThreadId &&
         bridge.HasFreshSnapshot && bridge.Current is { } shop &&
         plugin.MatchesSynchronizedLimits(shop.OrderLimit, shop.UnloadingLimit) &&
-        (bridge.IsHost ? IsHost() : !PhotonAuthority.IsLocalMaster);
+        (bridge.IsHost ? IsHost() : !PhotonAuthority.IsLocalMaster) && AreaReady;
+
+    internal Guid XlSession => bridge.Current?.SessionId ?? Guid.Empty;
+    internal bool XlReady => CanPurchase() && !recoveryRequired && !binding.CheckpointFailed;
+
+    private bool AreaReady => delivery.AreaReady && (bridge.IsHost
+        ? restoringArea == null : areas.HasSnapshot && areas.Area == delivery.Area);
+
+    private void UpdateArea()
+    {
+        if (!bridge.HasFreshSnapshot) return;
+        if (!bridge.IsHost)
+        {
+            areas.Update(null);
+            if (!areas.HasSnapshot) return;
+        }
+        else if (!IsHost()) return;
+
+        var target = bridge.IsHost ? restoringArea ?? delivery.Area : areas.Area;
+        if (!AreaReady)
+        {
+            long now = clock();
+            if (now < retryAreaAt) return;
+            if (!delivery.ApplyArea(target) || delivery.Area != target || !delivery.AreaReady)
+            {
+                retryAreaAt = now + 1000;
+                return;
+            }
+            restoringArea = null;
+            retryAreaAt = 0;
+        }
+        if (bridge.IsHost && IsHost()) areas.Update(delivery.Area);
+    }
 
     private void ReportReady()
     {
@@ -216,6 +268,9 @@ internal sealed class GameRuntime : IDisposable
 
     private void Apply(SessionSnapshot snapshot)
     {
+        if (guestAreaShop != Guid.Empty && (bridge.IsHost || guestAreaShop != snapshot.SessionId))
+            ResetStreet();
+        if (!bridge.IsHost) guestAreaShop = snapshot.SessionId;
         if (!plugin.ApplySynchronizedLimits(snapshot.OrderLimit, snapshot.UnloadingLimit))
             throw new InvalidOperationException("Product box hooks inactive.");
         staff.Apply(snapshot);
@@ -236,14 +291,20 @@ internal sealed class GameRuntime : IDisposable
         {
             if (!PhotonAuthority.IsLocalMaster) binding.Update(false);
             bridge.Update(prepareHost);
-            if (bridge.Suspended) binding.Revoke();
+            checkout?.Update();
+            if (bridge.Suspended)
+            {
+                binding.Revoke();
+                if (guestAreaShop != Guid.Empty) ResetStreet();
+            }
             PublishChanges();
             if (!binding.Paused) staff.Update(bridge.Host, publish);
             delivery.Update();
+            UpdateArea();
             if (bridge.Current.HasValue && (!bridge.IsHost || IsHost())) racks.Update();
             panel.Update();
             if (binding.Paused || bridge.Current is not SessionSnapshot snapshot) return;
-            ReportReady();
+            if (AreaReady) ReportReady();
             if (!IsHost() || staff.Roster == null) return;
             if (roster != staff.Roster)
             {
@@ -255,7 +316,7 @@ internal sealed class GameRuntime : IDisposable
                 picking = new PickingController(roster, staff.MoveTo, staff.Work, staff.Stop, log, IsHost,
                     status => staff.SetActivity(EmployeeRole.Picker, status));
             }
-            buying!.Update(snapshot);
+            if (AreaReady) buying!.Update(snapshot);
             PublishChanges();
             picking!.Update(snapshot);
         }
@@ -281,16 +342,30 @@ internal sealed class GameRuntime : IDisposable
 
     private void LeaveRoom()
     {
+        if (guestAreaShop != Guid.Empty) ResetStreet();
         binding.Revoke();
         restorePending = recoveryRequired = false;
         loaded = null;
         lastRead = null;
     }
 
+    private void ResetStreet()
+    {
+        guestAreaShop = Guid.Empty;
+        delivery.ResetArea();
+    }
+
     private void Reset()
     {
         readyReported = false;
         ReleaseWorkers();
+        areas.Reset();
+        restoringArea = null;
+        retryAreaAt = 0;
+        // Rejoining the channel during a host readiness gap revokes purchases,
+        // but the guest's existing boxes still need the same street. Clear
+        // those bounds on actual room exit, migration or a different snapshot.
+        if (guestAreaShop == Guid.Empty || stopped || bridge.Suspended) ResetStreet();
         racks.Reset();
         try { plugin.RestoreLocalLimits(); }
         finally { staff.Reset(); }
@@ -312,8 +387,10 @@ internal sealed class GameRuntime : IDisposable
         stopped = true;
         plugin.SetPurchaseGuard(static () => false);
         Release(panel);
+        Release(checkout);
         ReleaseWorkers();
         Release(bridge);
+        Release(areas);
         if (bridge != null)
         {
             bridge.Changed -= Apply;

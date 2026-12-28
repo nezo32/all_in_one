@@ -35,8 +35,9 @@ internal sealed partial class ShopPanel : IDisposable
     private HiringTabs? professions;
     private bool Modal => editor.Confirming.HasValue || editor.ReviewingSupply ||
         (editor.Editing.HasValue && !bridge.Pending.HasValue);
-    private bool HandlingCancel => Time.timeScale > 0 && view is { Alive: true } &&
+    private bool HandlingCancel => view is { Alive: true } &&
         view.Selection.CanCancel(open, view.HiringEmbedded && Modal);
+    private int dayFinished = -1;
     private long retryAt, nextDiagnostic, retryHiring;
     private int focusRow;
     private Rect geometry;
@@ -55,8 +56,11 @@ internal sealed partial class ShopPanel : IDisposable
         active = this;
         try
         {
+            // Never intercept OnCancel unless the game's forced exit is distinguishable.
+            var finish = AccessTools.Method(typeof(PlayerInstance), nameof(PlayerInstance.OnDayFinished));
             var original = AccessTools.Method(typeof(ComputerInteraction), nameof(ComputerInteraction.OnCancel));
-            if (original == null || patches.Patch(original,
+            if (finish == null || original == null || patches.Patch(finish,
+                prefix: new HarmonyMethod(typeof(ShopPanel), nameof(FinishDay))) == null || patches.Patch(original,
                 prefix: new HarmonyMethod(typeof(ShopPanel), nameof(AllowCancel))) == null)
                 log("Computer back handling unavailable.");
         }
@@ -66,12 +70,48 @@ internal sealed partial class ShopPanel : IDisposable
     private static Quote? QuoteFor(EmployeeRole role) =>
         StaffController.TryQuote(role, out var cost, out var wage) ? new Quote(cost, wage) : null;
 
+    // PlayerInstance.OnDayFinished calls ComputerInteraction.OnCancel itself. Release
+    // the local PC first, even if the player's Escape was already used in this frame.
+    private static void FinishDay(PlayerInstance __instance)
+    {
+        var panel = active;
+        if (panel == null) return;
+        try
+        {
+            if (!PlayerManager.HasInstance || PlayerManager.Instance.LocalPlayer != __instance) return;
+            panel.dayFinished = Time.frameCount;
+            panel.interaction = null;
+            panel.input.Reset();
+            panel.editor.Cancel();
+            panel.Detach();
+        }
+        catch (Exception ex) { panel.log($"Shop panel day cleanup unavailable ({ex.GetType().Name})."); }
+    }
+
+    private PanelControl Control()
+    {
+        try
+        {
+            bool menu = EscapeMenuManager.HasInstance && EscapeMenuManager.Instance.IsPauseMenuOpened;
+            var escape = Keyboard.current?.escapeKey;
+            return input.Control(Time.frameCount, menu, Time.timeScale <= 0,
+                escape?.wasPressedThisFrame == true, escape?.isPressed == true);
+        }
+        catch (Exception)
+        {
+            // The native menu can be destroyed during a window change. Leave input to the game.
+            return PanelControl.GamePause;
+        }
+    }
+
     // Leave the game's controls untouched outside the local management window.
     private static bool AllowCancel(ComputerInteraction __instance)
     {
         var panel = active;
         if (panel == null || panel.interaction != __instance || !panel.OwnsComputer()) return true;
-        if (panel.input.Cancelled(Time.frameCount)) return false;
+        var control = panel.Control();
+        if (control == PanelControl.GamePause) return true;
+        if (control == PanelControl.ResumeEscape || panel.input.Cancelled(Time.frameCount)) return false;
         if (!panel.HandlingCancel) return true;
         if (panel.input.TryCancel(Time.frameCount)) panel.Back();
         return false;
@@ -93,7 +133,9 @@ internal sealed partial class ShopPanel : IDisposable
         catch (Exception) { return false; } // Do not interrupt the game's own OnCancel during teardown.
     }
 
-    private bool TryActivate() => !dirty && host && OwnsComputer() && Time.timeScale > 0 &&
+    private bool CanInteract() => dayFinished != Time.frameCount && Control() == PanelControl.Available && OwnsComputer();
+
+    private bool TryActivate() => !dirty && host && CanInteract() &&
         (view is not { HiringEmbedded: true } || !HeldSubmit()) &&
         input.TryActivate(bridge.Current, Time.frameCount);
     private PanelNotices ReadNotices() => new(bridge.Current.HasValue, notice(), reviewOrder());
@@ -107,7 +149,7 @@ internal sealed partial class ShopPanel : IDisposable
 
     public void Update()
     {
-        if (active != this || Environment.TickCount64 < retryAt) return;
+        if (active != this || dayFinished == Time.frameCount || Environment.TickCount64 < retryAt) return;
         try { UpdatePanel(); }
         catch (Exception error)
         {
@@ -120,7 +162,8 @@ internal sealed partial class ShopPanel : IDisposable
     private void UpdatePanel()
     {
         var keys = Keyboard.current;
-        bool f8 = keys != null && keys.f8Key.wasPressedThisFrame;
+        bool available = Control() == PanelControl.Available;
+        bool f8 = available && keys != null && keys.f8Key.wasPressedThisFrame;
         var current = ComputerSurface.Local(out interaction);
         surface.HideHint(current);
         if (!current)
@@ -139,6 +182,7 @@ internal sealed partial class ShopPanel : IDisposable
             Detach();
             computer = current;
         }
+        if (!available) return;
         cart.Update(current!, bridge.HasFreshSnapshot ? bridge.Current : null, log);
         if (!dirty && editor.Editing.HasValue && view?.Field is { } field && field && !editor.Busy)
             editor.Text = field.text;
@@ -169,7 +213,7 @@ internal sealed partial class ShopPanel : IDisposable
             if (professions == null && Environment.TickCount64 >= retryHiring)
             {
                 retryHiring = Environment.TickCount64 + 400;
-                professions = HiringTabs.Attach(hiring!, SelectProfession, out bool tooSmall);
+                professions = HiringTabs.Attach(hiring!, SelectProfession, out bool tooSmall, CanInteract);
                 if (hiringTooSmall != tooSmall)
                 {
                     hiringTooSmall = tooSmall;

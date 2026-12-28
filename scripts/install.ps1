@@ -263,7 +263,7 @@ if ($mode -eq 'Install') {
         if ([Console]::OpenStandardInput().ReadByte() -ne 1) { throw 'Setup receipt not confirmed.' }
     }
     else {
-        Write-Warning 'Back up the shop save and its AllInOne folder separately before playing. RC7 writes AIOS v2. All players need RC7 (protocol 3).'
+        Write-Warning 'Back up the shop save and its AllInOne folder separately before playing. RC8 writes AIOS v2, or AIOS v3 for an expanded delivery area. Older versions cannot read v3. All players need RC8 (protocol 3).'
         Write-Host "Backup: $backup"
         Write-Host "Manifest SHA-256: $ManifestHash"
     }
@@ -277,7 +277,7 @@ Assert-Snapshot
 switch ($mode) {
     Verify { Assert-Installed }
     Rollback {
-        Write-Warning 'Rollback removes the mod and loader. Keep a separate backup of the shop save and its AllInOne folder. Older versions need a matching pre-RC7 copy.'
+        Write-Warning 'Rollback removes the mod and loader. Keep a separate backup of the shop save and its AllInOne folder. Older versions need a matching pre-RC8 copy.'
         Undo-Changes @($plan.AddedFiles.Keys) $plan.AddedDirectories
     }
     Install {

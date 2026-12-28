@@ -24,7 +24,7 @@ internal sealed class CartNotice : IDisposable
     private OrderLimits limits;
 
     private static int? ReadStreet() => StorageStreet.HasInstance
-        ? StorageStreet.Instance?.GetAllBoxesFromStreet()?.Count : null;
+        ? StreetOccupancy.Count(StorageStreet.Instance?.GetAllBoxesFromStreet()?.Count) : null;
 
     private void Rejected(object cart, int products, int limit)
     {

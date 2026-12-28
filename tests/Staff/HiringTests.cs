@@ -14,17 +14,25 @@ using unity::UnityEngine.AI;
 
 internal static class HiringTests
 {
-    private sealed class Node(int actor, Func<SessionHost> create) : SessionChannel(create, () => default, () => 0)
+    internal sealed class Node(int actor, Func<SessionHost> create) : SessionChannel(create, () => default, () => 0)
     {
         private readonly Queue<byte[]> sent = new();
         protected override bool IsMember(int id) => id is 1 or 2;
         protected override bool Send(int target, byte[] packet) { sent.Enqueue(packet); return true; }
         public void Join() => Enter(actor, 1);
-        public void Deliver(Node target)
+        public void Exit() => Leave();
+        public byte[][] Drain()
         {
-            while (sent.TryDequeue(out var packet)) target.Receive(actor, packet);
-            target.Tick();
+            var packets = sent.ToArray();
+            sent.Clear();
+            return packets;
         }
+        public void Process(int sender, byte[][] packets)
+        {
+            foreach (var packet in packets) Receive(sender, packet);
+            Tick();
+        }
+        public void Deliver(Node target) => target.Process(actor, Drain());
         public SessionSnapshot State => Current!.Value;
     }
 

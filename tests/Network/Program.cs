@@ -289,6 +289,7 @@ Console.WriteLine("PASS Photon authority, pooled packet, targeted reply, migrati
 Restoration.Run();
 Freshness.Run();
 SupplyTests.Run();
+AreaSync.Run();
 
 sealed class Endpoint : SessionChannel
 {

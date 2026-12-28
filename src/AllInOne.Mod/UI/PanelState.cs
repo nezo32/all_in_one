@@ -3,6 +3,8 @@ using AllInOne.Core.Session;
 
 namespace AllInOne.Mod.UI;
 
+internal enum PanelControl { Available, GamePause, ResumeEscape }
+
 // Unity can dispatch Submit/Cancel before or after the mod's frame callback.
 // Keep the guard across redraws and reject events from an invalidated room.
 internal sealed class PanelInput
@@ -11,6 +13,25 @@ internal sealed class PanelInput
     private long? version;
     private int drawn, used = -1, cancelled = -1;
     private bool valid, deferredSupplyFocus;
+    private bool menuVisible;
+    private int menuEscape = -1;
+
+    // Unity may close the pause menu before either the keyboard poll or OnCancel.
+    // Remember its Escape through this frame and any repeats while held.
+    public PanelControl Control(int frame, bool menuOpen, bool stopped, bool pressed, bool held)
+    {
+        if (menuOpen)
+        {
+            menuVisible = true;
+            menuEscape = pressed || held ? frame : -1;
+            return PanelControl.GamePause;
+        }
+        if (menuVisible && menuEscape == -1 && (pressed || held)) menuEscape = frame;
+        menuVisible = false;
+        if (menuEscape != frame && (!held || pressed)) menuEscape = -1;
+        if (menuEscape != -1) return PanelControl.ResumeEscape;
+        return stopped ? PanelControl.GamePause : PanelControl.Available;
+    }
 
     public void Bind(SessionSnapshot? state, int frame)
     {

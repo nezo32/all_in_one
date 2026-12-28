@@ -23,10 +23,13 @@ try
     var loads = new List<SaveKey?>();
     var saves = new List<SaveKey>();
     int limit = 0;
+    (float X, float Z, float Width, float Height)? area = null;
     void Load(SaveKey? key)
     {
         loads.Add(key);
-        limit = key != null && store.Load(key, out var state) == SaveRead.Loaded ? state!.OrderLimit : 0;
+        var loaded = key != null && store.Load(key, out var state) == SaveRead.Loaded ? state : null;
+        limit = loaded?.OrderLimit ?? 0;
+        area = loaded?.UnloadingArea;
     }
     bool captureEnabled = true;
     Action? duringCapture = null;
@@ -38,6 +41,7 @@ try
         var state = new ShopState();
         supplyHost?.Capture(state);
         state.OrderLimit = limit;
+        state.UnloadingArea = area;
         return state;
     }
     void Save(SaveKey key, ShopState state)
@@ -522,6 +526,31 @@ try
     SaveSupply(null, false);
     Console.WriteLine("PASS manual order start, update, completion and full cycle during native save");
 
+    var firstArea = (-5f, -3f, 11f, 6f);
+    var widerArea = (-7f, -4f, 15f, 9f);
+    limit = 105;
+    SaveSupply(() => { area = firstArea; limit = 106; }, false);
+    Check(store.Load(saves.Last(), out var enlarged) == SaveRead.Loaded &&
+        enlarged!.OrderLimit == 105 && enlarged.UnloadingArea == firstArea,
+        "first expansion during save, request-time settings and no spurious payment guard");
+    complete = saves.Count;
+    BeginSave(107);
+    area = widerArea;
+    limit = 108;
+    roster.RequireSupplyReview();
+    File.WriteAllText(backup, "growth and delivery while saving");
+    current.OnSaveFinished.Invoke();
+    CheckSupply(complete, true);
+    Check(store.Load(saves.Last(), out enlarged) == SaveRead.Loaded &&
+        enlarged!.OrderLimit == 107 && enlarged.UnloadingArea == widerArea,
+        "negative-side growth and supply review survive the same async checkpoint");
+    SaveSupply(() => area = null, true);
+    Check(store.Load(saves.Last(), out enlarged) == SaveRead.Loaded && enlarged!.UnloadingArea == widerArea,
+        "an absent late reading cannot erase an already captured expansion");
+    Check(roster.TryCompleteSupply(roster.SupplyReview), "complete delivery after growth");
+    area = widerArea;
+    Console.WriteLine("PASS first and subsequent expansions during save, temporary gap, settings and supply guard");
+
     var primary = current.GetSlotPath(current.m_SlotInfo.SlotIndex);
     var primaryFile = Path.Combine(dir.FullName, primary);
     File.WriteAllText(primaryFile, "old primary");
@@ -535,7 +564,8 @@ try
     current.OnSaveFinished!.Invoke();
     Check(restarted.Update(true) && !restarted.LoadFailed && !restarted.CheckpointFailed &&
         saves.Count == complete + 1 && loads.Count == restores && store.Load(saves.Last(), out var moved) ==
-        SaveRead.Loaded && moved!.OrderLimit == 167, "backup to primary autosave keeps the live state");
+        SaveRead.Loaded && moved!.OrderLimit == 167 && moved.UnloadingArea == widerArea,
+        "backup to primary autosave keeps the live state");
     File.WriteAllText(backup, "autosave from backup");
     current.CurrentSaveFilePath = backup;
     Check(restarted.Update(true) && loads.Count == restores && limit == 167,
@@ -549,7 +579,8 @@ try
     current.CurrentSaveFilePath = backup;
     current.LoadLast();
     current.OnSaveLoaded!.Invoke();
-    Check(restarted.Update(true), "reload for save recovery");
+    area = null;
+    Check(restarted.Update(true) && area == widerArea, "reload for save recovery with expanded bounds");
     complete = saves.Count;
     current.OnSaveRequested.Invoke();
     current.IsSaveFileLoaded = false;
@@ -597,7 +628,7 @@ try
         "interrupted backup-to-primary save is not a normal first load");
     current.OnSaveFinished.Invoke();
     current.CreateLoadNewSave_MP(current.m_SlotInfo);
-    Check(restarted.Update(true) && !restarted.InterruptedWrite && loads.Last() == null,
+    Check(restarted.Update(true) && !restarted.InterruptedWrite && loads.Last() == null && area == null,
         "a new shop in the same slot has no unresolved checkpoint");
     Console.WriteLine("PASS changed primary after interrupted backup save and fresh shop in an occupied slot");
 

@@ -704,6 +704,9 @@ internal sealed class SaveBinding : IDisposable
             var latest = capture() ?? throw new InvalidOperationException();
             if (request.Revision != revision || !MatchesCurrentShop()) throw new InvalidDataException();
             var state = request.State!;
+            // Growth is monotonic within this shop. The native writer may already
+            // have serialized boxes outside the bounds seen at request time.
+            state.UnloadingArea = latest.UnloadingArea ?? state.UnloadingArea;
             GuardPicker(state, latest);
             // Manual checkout may start and finish during a single native save.
             // Only the detached checkpoint needs review, never block all payments.

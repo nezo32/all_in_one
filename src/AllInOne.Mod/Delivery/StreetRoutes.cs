@@ -34,6 +34,9 @@ internal sealed partial class StreetSurvey
             var min = bounds.min;
             var max = bounds.max;
             boxes[i] = (min, max);
+            // Loose stock elsewhere in the shop can obstruct a segment,
+            // but it must not move the ends of a delivery aisle.
+            if (i >= plan.Length && i - plan.Length >= pickupCount) continue;
             left = Math.Min(left, min.x);
             right = Math.Max(right, max.x);
             back = Math.Min(back, min.z);
@@ -43,6 +46,7 @@ internal sealed partial class StreetSurvey
         for (int i = 0; i < boxes.Length; ++i)
         {
             var (min, max) = boxes[i];
+            if (i >= plan.Length && i - plan.Length >= pickupCount) continue;
             // An airborne or carried box is an obstacle, not a pickup target.
             if (i >= plan.Length && Math.Abs(min.y - .02f - origin.y) > .25f) continue;
             float x = (min.x + max.x) * .5f;

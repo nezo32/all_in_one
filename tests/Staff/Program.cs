@@ -192,3 +192,4 @@ Console.WriteLine("PASS activity, missing model, replica ordering, bounded text 
 NavigationTests.Run();
 HiringTests.Run();
 AvatarTests.Run();
+TwoPlayerStaffTests.Run();

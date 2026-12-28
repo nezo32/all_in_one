@@ -32,6 +32,7 @@ try
     Readiness.Run(manager);
     NativeSolo(manager);
     SaveRaces.Run(manager);
+    AreaLifecycle.Run(manager);
 }
 finally { dir.Delete(true); }
 
@@ -307,9 +308,13 @@ static void Lifecycle(SaveManager manager)
     Check(SessionReply.TryRequest(Sent.Last().Payload, out var nonce), "request");
     Check(!plugin.CanPurchase(), "client local limits cannot authorize early checkout");
     var reply = SessionReply.Encode(nonce, null, snapshot);
-    NetworkingClient.Handlers.Single().Invoke(new(175, 1, new Il2CppStructArray<byte>(reply)));
+    NetworkingClient.Dispatch(new(175, 1, new Il2CppStructArray<byte>(reply)));
     Check(!plugin.CanPurchase(), "queued answer has not applied host limits");
     runtime.Update();
+    Check(!plugin.CanPurchase() && Sent[^1].Code == 172, "wait for area confirmation");
+    Check(DeliveryAreaPacket.TryRead(Sent[^1].Payload, out var read) && read.Shop == snapshot.SessionId &&
+        read.Revision == 0, "client requests current delivery area");
+    NetworkingClient.Dispatch(new(172, 1, new Il2CppStructArray<byte>((read with { Revision = 1 }).Encode())));
     runtime.Update();
     Check(Trace.Events.Count(e => e == "ready:client") == 1 && !Trace.Events.Contains("picker") &&
         !Trace.Events.Contains("buyer created") && bridge.Current.Equals(snapshot), "client cannot act");

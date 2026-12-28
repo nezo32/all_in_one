@@ -31,6 +31,8 @@ internal static partial class RecoveryTests
         ReplacedShop();
         RecoveryRetry();
         LocalTools();
+        ShelfApproach();
+        RepeatedSources();
         WithdrawalRefusals();
         WithdrawalRecovery();
         WithdrawalUncertainty();

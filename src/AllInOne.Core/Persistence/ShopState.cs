@@ -9,6 +9,8 @@ public sealed class ShopState
 {
     public int OrderLimit { get; set; }
     public int UnloadingLimit { get; set; }
+    // Expanded local rectangle only. Null leaves the game's original bounds intact.
+    public (float X, float Z, float Width, float Height)? UnloadingArea { get; set; }
     public long DailyBudget { get; set; }
     public long MinimumBalance { get; set; }
     public RosterSnapshot Roster { get; set; }

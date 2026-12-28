@@ -251,14 +251,22 @@ internal class DisplayManager : Singleton<DisplayManager>
         slots.AddRange(Others.Where(slot => slot.ProductID == product));
     }
 }
-internal class DisplaySlot : Native
+internal abstract class StockSlot : Native
 {
-    public IntPtr Pointer => new(GetHashCode());
+    private static int nextPointer;
+    public IntPtr Pointer { get; } = new(++nextPointer);
+}
+internal class DisplaySlot : StockSlot
+{
+    // Two managed wrappers can reference a single native stock counter.
+    private sealed class Stock { public int Count = 2; }
+    private readonly Stock stock = new();
+    public DisplaySlot Wrap() => (DisplaySlot)MemberwiseClone();
     public int Attempts { get; set; }
     public Func<OrderPaperBag, Action<int, int>, OnlineOrderService.TakeProductStatus>? OnTake { get; set; }
     public int GetIndexFromDisplay() => 1;
     public int ProductID { get; set; } = 7;
-    public int ProductCount { get; set; } = 2;
+    public int ProductCount { get => stock.Count; set => stock.Count = value; }
     public bool HasProduct => ProductCount > 0;
     public bool m_OccupiedRestocker { get; set; }
     public bool OccupiedBaker => false;
@@ -290,9 +298,9 @@ internal class RackManager : Singleton<RackManager>
     public List<RackSlot> Others { get; } = [];
     public List<RackSlot> GetAllRackslots(int id) => id == 7 ? [Slot, .. Others] : [];
 }
-internal class RackSlot : Native
+internal class RackSlot : StockSlot
 {
-    public IntPtr Pointer => new(GetHashCode());
+    public RackSlot Wrap() => (RackSlot)MemberwiseClone();
     public bool Decline { get; set; }
     public int Attempts { get; private set; }
     public Fixture OwnRack { get; } = new();

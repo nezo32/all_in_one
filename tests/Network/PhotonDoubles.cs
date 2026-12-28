@@ -51,6 +51,10 @@ namespace Photon.Realtime
         public readonly List<Il2CppSystem.Action<EventData>> Handlers = new();
         public void add_EventReceived(Il2CppSystem.Action<EventData> handler) => Handlers.Add(handler);
         public void remove_EventReceived(Il2CppSystem.Action<EventData> handler) => Handlers.Remove(handler);
+        public void Dispatch(EventData message)
+        {
+            foreach (var handler in Handlers.ToArray()) handler.Invoke(message);
+        }
     }
 
     internal enum ReceiverGroup { Others, MasterClient }

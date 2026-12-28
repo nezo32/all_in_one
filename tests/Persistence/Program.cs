@@ -55,6 +55,8 @@ static void InvalidKey(string slot, byte[] digest)
 var a = Key("shop-a", "day 7");
 var b = Key("shop-b", "day 7");
 var next = Key("shop-a", "day 8");
+var growth = Key("shop-a", "day 9");
+var area = (X: -9.25f, Z: 2.125f, Width: 14.5f, Height: 6.75f);
 if (args.Length == 2 && args[0] == "restart")
 {
     var reopened = new SaveStore(args[1]);
@@ -73,7 +75,11 @@ if (args.Length == 2 && args[0] == "restart")
     Check(defaults.Day == null && defaults.Roster.BuyerPaidPeriod == null && !defaults.Uncertain &&
         defaults.Racks.Count == 0 && defaults.OrderLimit == 0 && !defaults.SupplyPending &&
         defaults.SupplyRevision == 0, "independent slot");
-    Check(Read(reopened, next).OrderLimit == 11, "independent revision");
+    Check(Read(reopened, next).OrderLimit == 11 && state.UnloadingArea == null && defaults.UnloadingArea == null,
+        "independent revision, v2 has no area");
+    var expanded = Read(reopened, growth);
+    Check(expanded.UnloadingArea == area && expanded.SupplyRevision == state.SupplyRevision &&
+        expanded.SupplyPending && expanded.Racks.SequenceEqual(state.Racks), "expanded bounds survive restart");
     Absent(reopened, Key("shop-a", "new world"), SaveRead.Missing);
     return;
 }
@@ -94,8 +100,13 @@ try
     string primary = Directory.GetFiles(path, "*.aio").Single();
     string backup = primary + ".bak";
     byte[] original = File.ReadAllBytes(primary);
+    Check(Convert.ToHexString(SHA256.HashData(original)) ==
+        "7841C66DA45E5D7AF104FA0CAD037D78EA1F70486026299AB8ADA9BB2A385499", "unchanged RC7 v2 fixture");
     Check(File.ReadAllBytes(backup).SequenceEqual(original), "first save has mirror");
     Check(store.Save(b, new ShopState()) && store.Save(next, new ShopState { OrderLimit = 11 }), "other keys");
+    var expanded = Example();
+    expanded.UnloadingArea = area;
+    Check(store.Save(growth, expanded), "save expanded shop");
 
     using (var process = Process.Start(new ProcessStartInfo("dotnet")
     {
@@ -180,7 +191,8 @@ try
         var restored = SessionHost.Restore(saved, (_, _) => throw new Exception("replayed legacy hire"));
         Check(restored.Snapshot().SupplyReview > 0 && !restored.Snapshot().PaymentBlocked &&
             saved.Roster.BuyerHired && saved.Roster.BuyerPaidPeriod == 0 && saved.DailyBudget == 1000 &&
-            saved.Invoices.SetEquals(Example().Invoices) && saved.Racks.SequenceEqual(Example().Racks),
+            saved.Invoices.SetEquals(Example().Invoices) && saved.Racks.SequenceEqual(Example().Racks) &&
+            saved.UnloadingArea == null,
             "v1 requires an initial supply check without inventing a blocked payment");
     }
     File.WriteAllBytes(undo, legacy);
@@ -209,6 +221,32 @@ try
         File.ReadAllBytes(primary).SequenceEqual(File.ReadAllBytes(backup)), "no repeated initial review on v2");
     Check(store.Save(a, Example()), "restore original fixture");
     Console.WriteLine("PASS v1 primary, mirror, rollback, denied migration, initial review and clean v2 reload");
+
+    if (OperatingSystem.IsWindows())
+    {
+        using (File.Open(backup, FileMode.Open, FileAccess.Read, FileShare.Read))
+            Check(!store.Save(a, expanded), "locked mirror denies v3 migration");
+        Check(File.ReadAllBytes(primary).SequenceEqual(original) && File.ReadAllBytes(backup).SequenceEqual(original)
+            && !File.Exists(undo), "failed migration leaves v2 intact");
+    }
+    Check(store.Save(a, expanded), "upgrade after expansion");
+    var v3 = File.ReadAllBytes(primary);
+    Check(BinaryPrimitives.ReadInt32LittleEndian(v3.AsSpan(4)) == 3 && v3.Length == original.Length + 16 &&
+        v3.AsSpan(8, original.Length - 40).SequenceEqual(original.AsSpan(8, original.Length - 40)) &&
+        File.ReadAllBytes(backup).SequenceEqual(v3), "all v2 fields intact, only four new floats");
+    File.WriteAllBytes(undo, original);
+    Check(Read(store, a, SaveRead.Recovered).UnloadingArea == null, "interrupted v3 upgrade restores v2");
+    File.Delete(undo);
+    File.WriteAllBytes(primary, v3[..^1]);
+    Check(Read(store, a, SaveRead.Recovered).UnloadingArea == area, "v3 mirror after torn write");
+    File.WriteAllBytes(undo, v3);
+    File.WriteAllBytes(backup, original);
+    Check(Read(store, a, SaveRead.Recovered).UnloadingArea == area, "v3 undo precedes older mirror");
+    Check(store.Save(a, expanded) && !File.Exists(undo), "retry from v3 undo");
+    expanded.UnloadingArea = (4096, -4096, 0.1f, 128);
+    Check(store.Save(a, expanded) && Read(store, a).UnloadingArea == expanded.UnloadingArea, "inclusive bounds");
+    Check(store.Save(a, Example()) && File.ReadAllBytes(primary).SequenceEqual(original), "plain checkpoint is v2");
+    Console.WriteLine("PASS v3 expansion, v2 byte compatibility, locked mirror, interruption, rollback and bounds");
 
     foreach (var invalid in new ShopState[]
     {
@@ -249,7 +287,7 @@ try
 
     // Unknown schemas stay read-only even if an older mirror looks valid.
     var newer = original.ToArray();
-    BinaryPrimitives.WriteInt32LittleEndian(newer.AsSpan(4), 3);
+    BinaryPrimitives.WriteInt32LittleEndian(newer.AsSpan(4), 4);
     SHA256.HashData(newer.AsSpan(0, newer.Length - 32), newer.AsSpan(newer.Length - 32));
     foreach (string target in new[] { backup, undo })
     {
@@ -265,6 +303,34 @@ try
     File.WriteAllBytes(backup, original);
     Reject(newer, SaveRead.Unsupported);
     File.Delete(backup);
+    File.WriteAllBytes(primary, original);
+    for (int field = 0; field < 4; field++)
+    {
+        float[] outside = field < 2 ? [-4096.5f, 4096.5f] : [-1, 0, 0.0999f, 128.01f];
+        foreach (var value in outside.Concat(new[] { float.NaN, float.NegativeInfinity, float.PositiveInfinity }))
+        {
+            var invalid = v3.ToArray();
+            BinaryPrimitives.WriteSingleLittleEndian(invalid.AsSpan(invalid.Length - 48 + field * 4), value);
+            Sign(invalid);
+            var bounds = new[] { area.X, area.Z, area.Width, area.Height };
+            bounds[field] = value;
+            expanded.UnloadingArea = (bounds[0], bounds[1], bounds[2], bounds[3]);
+            Check(!store.Save(a, expanded) && File.ReadAllBytes(primary).SequenceEqual(original),
+                "invalid expansion blocked before publication");
+            Reject(invalid, SaveRead.Invalid);
+            File.WriteAllBytes(primary, original);
+        }
+    }
+    foreach (var malformed in new[] { v3[..^1], v3[..^16], v3.Append((byte)0).ToArray() })
+    {
+        Sign(malformed);
+        Reject(malformed, SaveRead.Invalid);
+    }
+    var wrongVersion = v3.ToArray();
+    BinaryPrimitives.WriteInt32LittleEndian(wrongVersion.AsSpan(4), 2);
+    Sign(wrongVersion);
+    Reject(wrongVersion, SaveRead.Invalid);
+    Console.WriteLine("PASS invalid v3 coordinates, dimensions, nonfinite values, short and extra fields");
     Reject(Array.Empty<byte>(), SaveRead.Invalid);
     Reject(original[..^1], SaveRead.Invalid);
     Reject(new byte[8 * 1024 * 1024 + 9], SaveRead.Invalid);
@@ -300,6 +366,6 @@ try
     Absent(store, a, SaveRead.Invalid);
     Check(Read(store, b).OrderLimit == 0 && Read(store, next).OrderLimit == 11, "other slots still valid");
     Console.WriteLine("PASS foreign, damaged, empty, oversized, malformed and future snapshots");
-    PurchaseHistory.Run(new SaveStore(Path.Combine(root.FullName, "history")), a);
+    PurchaseHistory.Run(Path.Combine(root.FullName, "history"), a);
 }
 finally { root.Delete(true); }

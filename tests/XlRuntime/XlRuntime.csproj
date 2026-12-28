@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/AllInOne.Core/AllInOne.Core.csproj" />
+    <Compile Include="../../src/AllInOne.Mod/Runtime/GameLoop.cs" />
+    <Compile Include="../../src/AllInOne.Mod/Racks/XlRackRuntime*.cs" />
+    <Compile Include="../../src/AllInOne.Mod/Network/PhotonAuthority.cs" />
+    <Compile Remove="Unity/**/*.cs" />
+    <ProjectReference Include="Unity/XlRuntimeUnity.csproj" Aliases="unity" />
+  </ItemGroup>
+</Project>

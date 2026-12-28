@@ -40,6 +40,8 @@ namespace HarmonyLib
     }
     static class AccessTools
     {
+        public static MethodInfo Method(Type type, string name, Type[] parameters) =>
+            type.GetMethod(name, parameters) ?? throw new MissingMethodException(name);
         public static MethodInfo Method(Type type, string name) =>
             type.GetMethod(name, BindingFlags.Instance | BindingFlags.Public |
                 BindingFlags.NonPublic | BindingFlags.Static) ?? throw new MissingMethodException(name);
@@ -66,6 +68,13 @@ sealed class NetworkMarketShoppingCart
 sealed class NetworkObjectGenerator : Singleton<NetworkObjectGenerator>
 {
     public void SpawnNetworkBox() => throw new InvalidOperationException("Unexpected extra spawn");
+}
+sealed class BoxGenerator : Singleton<BoxGenerator>
+{
+    public Box SpawnBox(ProductSO product, Vector3 point, Quaternion rotation, Transform parent) =>
+        throw new InvalidOperationException("Unexpected local spawn");
+    public Box SpawnBox(Vector3 point, Quaternion rotation, BoxData existing) =>
+        throw new InvalidOperationException("Unexpected restoration");
 }
 sealed class DeliveryManager : Singleton<DeliveryManager>
 {
@@ -96,20 +105,28 @@ sealed class StorageStreet : Singleton<StorageStreet>
 {
     public List<Box> Stock = [];
     public List<Box> GetAllBoxesFromStreet() => Stock;
-    public (float width, float height) m_RestockableArea = (20, 20);
-    public Vector3 Center;
-    public bool IsWithinRestockableArea(Vector3 p) => MathF.Abs(p.x - Center.x) <= m_RestockableArea.width / 2 &&
-        MathF.Abs(p.z - Center.z) <= m_RestockableArea.height / 2;
+    public Rect m_RestockableArea = (20, 20);
+    public Transform transform = new();
+    public Vector3 Center { get => transform.position; set => transform.position = value; }
+    public Func<Vector3, bool>? Predicate { get; set; }
+    public bool IsWithinRestockableArea(Vector3 p)
+    {
+        if (Predicate != null) return Predicate(p);
+        var local = transform.InverseTransformPoint(p);
+        var r = m_RestockableArea;
+        return local.x >= r.x && local.x < r.x + r.width && local.z >= r.y && local.z < r.y + r.height;
+    }
 }
 sealed class InventoryManager : Singleton<InventoryManager> { public List<BoxData> Boxes = []; }
 sealed class IDManager : Singleton<IDManager>
 {
     public List<BoxSO> Boxes = [new()];
     public List<RestockerSO> m_Restockers = [new()];
-    public ProductSO ProductSO(int id) => new() { GridLayoutInBox = new() { boxSize = (BoxSize)id } };
+    public ProductSO ProductSO(int id) => new() { ID = id, GridLayoutInBox = new() { boxSize = (BoxSize)id } };
 }
 sealed class ProductSO : unity::UnityEngine.Object
 {
+    public int ID;
     public GridLayout GridLayoutInBox = new();
     public int ProductAmountOnPurchase = 12;
 }
@@ -122,6 +139,12 @@ sealed class BoxSO : unity::UnityEngine.Object
 }
 sealed class Box : unity::UnityEngine.Object
 {
+    public bool Racked { get; set; }
+    public bool IsBoxOccupied { get; set; }
+    public Transform? OccupyOwner { get; set; }
+    public Transform? TargetOwner { get; set; }
+    public Box gameObject => this;
+    public bool activeInHierarchy = true;
     public BoxData Data = new();
     public BoxSize Size = BoxSize.Standard;
     public Transform transform = new();

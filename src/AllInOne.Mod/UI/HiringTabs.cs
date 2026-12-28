@@ -19,6 +19,7 @@ internal sealed partial class HiringTabs : IDisposable
     private readonly HiringTab tab;
     private readonly int nativeIndex;
     private readonly Action<EmployeeRole?> select;
+    private readonly Func<bool>? canInteract;
     private readonly UnityAction returnToRoster;
     private readonly List<(Button Button, RectTransform Rect, Vector2 Size, Vector2 Position)> buttons = new();
     private readonly List<(TMP_Text Text, bool Auto, TextWrappingModes Wrap, float Size, float Min, float Max)> labels = new();
@@ -35,20 +36,22 @@ internal sealed partial class HiringTabs : IDisposable
     public TMP_FontAsset Font => added[0].Text.font;
     public ScrollRect Scroll => scroll;
 
-    private HiringTabs(HiringTab tab, Action<EmployeeRole?> select)
+    private HiringTabs(HiringTab tab, Action<EmployeeRole?> select, Func<bool>? canInteract)
     {
         this.tab = tab;
         this.select = select;
+        this.canInteract = canInteract;
         nativeIndex = tab.m_CurrentIndex;
         returnToRoster = new Action(() => Select(null));
     }
 
     public static HiringTabs? Attach(HiringTab tab, Action<EmployeeRole?> select) => Attach(tab, select, out _);
 
-    public static HiringTabs? Attach(HiringTab tab, Action<EmployeeRole?> select, out bool tooSmall)
+    public static HiringTabs? Attach(HiringTab tab, Action<EmployeeRole?> select, out bool tooSmall,
+        Func<bool>? canInteract = null)
     {
         tooSmall = false;
-        var tabs = new HiringTabs(tab, select);
+        var tabs = new HiringTabs(tab, select, canInteract);
         try
         {
             if (tabs.Arrange(out tooSmall)) return tabs;
@@ -211,7 +214,7 @@ internal sealed partial class HiringTabs : IDisposable
 
     private void Select(EmployeeRole? role)
     {
-        if (disposed || Role == role || (role.HasValue && !RefreshLayout())) return;
+        if (disposed || Role == role || canInteract?.Invoke() == false || (role.HasValue && !RefreshLayout())) return;
         if (role.HasValue)
         {
             if (!Role.HasValue)

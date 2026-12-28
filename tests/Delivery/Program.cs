@@ -129,4 +129,5 @@ Check(order.Claim(45, 2, 12, 1, -1, -1) && !order.Claim(45, 2, 12, 1, -1, -1) &&
     !order.Claim(48, 2, 12, 1, -1, -1) && order.Placed == order.Total, "batch accounting");
 Console.WriteLine("PASS current purchase only, repeated lines, UID, view, slot, product, pack and size");
 StreetRouteTests.Run();
+BoundaryTests.Run();
 HostTests.Run();

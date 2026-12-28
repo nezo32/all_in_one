@@ -46,6 +46,17 @@ namespace AllInOne.Mod
     }
 }
 
+namespace AllInOne.Mod.Logistics
+{
+    // The interop and Harmony side is exercised by tests/CheckoutRpc.
+    internal sealed class CheckoutRpc : IDisposable
+    {
+        public static CheckoutRpc Install(Func<Guid> session, Func<long> clock, Action<string> report) => new();
+        public void Update() { }
+        public void Dispose() { }
+    }
+}
+
 namespace AllInOne.Mod.Staff
 {
     internal class StaffController : IDisposable
@@ -94,6 +105,19 @@ namespace AllInOne.Mod.Delivery
 {
     internal class DeliveryController(Func<bool> host, Action<string> log) : IDisposable
     {
+        public static DeliveryArea? Installed;
+        public static bool StreetPresent = true;
+        public static int Attempts;
+        public DeliveryArea? Area => Installed;
+        public bool AreaReady => Area == null || StreetPresent;
+        public bool ApplyArea(DeliveryArea? area)
+        {
+            Attempts++;
+            if (!StreetPresent || area is { IsValid: false }) return false;
+            Installed = area;
+            return true;
+        }
+        public void ResetArea() => Installed = null;
         public Buying.SupplyWatch? Observer { get; set; }
         public void Update() => log($"delivery:{host()}");
         public void Dispose() => log("delivery disposed");

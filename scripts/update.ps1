@@ -28,8 +28,9 @@ $pinned = @{
     'BepInEx/core/BepInEx.Core.dll' = '8C3FF9591881426EB4A271CDD1969EEC5B7E3F29F164EE070FBDDAED18A465AF'
     'BepInEx/core/BepInEx.Unity.IL2CPP.dll' = 'E46B8D51D34F09317897AD0797302055E193C5FDAD7DD2CAC8710C41C28A76B7'
 }
-# Exact Mod -> Core pairs accepted by the EXE, in order RC6 through RC1 and 0.1.0.
+# Exact Mod -> Core pairs accepted by the EXE, in order RC7 through RC1 and 0.1.0.
 $supportedPairs = @{
+    '026B36BEB4D50FC709B99F3FADD5CC0E5D0C220C4FE953E5829E422600AC7A73' = '1074415BE82FD417C73C44DD7AAAD8FA299F57A9C9E6729A819C58C7C059AD87'
     'EA0D86BCDCB80F9256B723F990246C3B09A36542F739E29FE95B0702E665170C' = '1685F4795D6DAFD2B7DAE40DC4826C0FF9BCD67DD56FD74712322B9F4E84EF71'
     '2DB19DF80C055FEBB1DC60829B3ECF84EC411C47A8A6DBCACCF29C092E75D734' = '67714EFC74F87E8070DBAF1CA2C618EFCD217FCC5C6D4B0890644D84C5675C22'
     'CA3C669AF2DAE4EFC771D484C932A887B1724275D384C3ADB04394C5D4872E99' = 'A47BFF87B3879E8461E08F56D1FBCD42FD42074A66B592B11DC577A17045E0CC'
@@ -86,6 +87,30 @@ function Get-GameIdentity {
         Exe = (Get-FileHash -InputStream $gameLock -Algorithm SHA256).Hash
         Unity = Get-Digest "$game/UnityPlayer.dll"
     }
+}
+
+# Match Installer.CheckDoorstop. Do not infer an enabled loader from defaults,
+# commented examples, unrelated sections or ambiguous duplicate settings.
+function Assert-LoaderEnabled([IO.StreamReader] $Reader) {
+    $invalid = 'Check enabled=true under [General] in doorstop_config.ini (BepInEx be.794).'
+    if ($Reader.BaseStream.Length -gt 4MB) { throw $invalid }
+    $general = $seen = $false
+    $enabled = $null
+    while ($null -ne ($raw = $Reader.ReadLine())) {
+        $line = $raw.Trim()
+        if ($line.StartsWith('[')) {
+            $general = [string]::Equals($line, '[General]', 'OrdinalIgnoreCase')
+            if ($general -and $seen) { throw $invalid }
+            if ($general) { $seen = $true }
+            continue
+        }
+        $split = $line.IndexOf('=')
+        if (!$general -or $split -lt 0 -or
+            ![string]::Equals($line.Substring(0, $split).Trim(), 'enabled', 'OrdinalIgnoreCase')) { continue }
+        if ($null -ne $enabled) { throw $invalid }
+        $enabled = $line.Substring($split + 1).Trim()
+    }
+    if (![string]::Equals($enabled, 'true', 'OrdinalIgnoreCase')) { throw $invalid }
 }
 
 function Get-Pair([string] $Folder, [switch] $Installed) {
@@ -215,10 +240,17 @@ $backup = switch ($mode) {
 $manifest = Join-Path $backup 'manifest.json'
 # Serialize operations on this install and block a normal launch during replacement.
 $exe = Get-LocalPath "$game/Supermarket Simulator.exe"
+$loaderConfig = $null
 $gameLock = [IO.File]::Open($exe, 'Open', 'Read', 'None')
 try {
     Assert-GameStopped
     $identity = Get-GameIdentity
+    if ($mode -ne 'Rollback') {
+        # Hold read-only access through both writes. A later user edit must not
+        # prevent recovery of a known pair from its snapshot.
+        $loaderConfig = [IO.File]::OpenText((Get-LocalPath "$game/doorstop_config.ini"))
+        Assert-LoaderEnabled $loaderConfig
+    }
     if ($mode -eq 'Update') {
         $ManifestHash = New-Snapshot
         if ($WaitForReceipt) {
@@ -227,14 +259,14 @@ try {
             if ([Console]::OpenStandardInput().ReadByte() -ne 1) { throw 'Setup receipt not confirmed.' }
         }
         else {
-            Write-Warning 'Back up the shop save and its AllInOne folder separately before playing. RC7 writes AIOS v2. All players need RC7 (protocol 3).'
+            Write-Warning 'Back up the shop save and its AllInOne folder separately before playing. RC8 writes AIOS v2, or AIOS v3 for an expanded delivery area. Older versions cannot read v3. All players need RC8 (protocol 3).'
             Write-Host "Backup: $backup"
             Write-Host "Manifest SHA-256: $ManifestHash"
         }
     }
     $plan = Read-Snapshot
     if ($mode -eq 'Rollback') {
-        Write-Warning 'Rollback restores only the plugin DLLs. Keep a separate backup of the shop save and its AllInOne folder. Older versions need a matching pre-RC7 copy.'
+        Write-Warning 'Rollback restores only the plugin DLLs. Keep a separate backup of the shop save and its AllInOne folder. Older versions need a matching pre-RC8 copy.'
         Restore-Snapshot
     }
     else {
@@ -258,5 +290,8 @@ try {
         }
     }
 }
-finally { $gameLock.Dispose() }
+finally {
+    if ($loaderConfig) { $loaderConfig.Dispose() }
+    $gameLock.Dispose()
+}
 [pscustomobject]@{ Action = $mode; Backup = $backup; ManifestHash = $ManifestHash; Files = $plugins.Count }

@@ -9,7 +9,7 @@ internal sealed class LimitBindings
 {
     public readonly PropertyInfo CartLimit, BoxLimit, ItemCount, Quantity, NetworkCart;
     public readonly MethodInfo Products, Add, Buy, BuyNetwork, Request, Response,
-        Maxed, Passive, Excess, Incoming, Capacity;
+        Maxed, Passive, Excess, Incoming, Capacity, CartId, Clean, Debit, DebitRequest, Delivery;
     public readonly int Product;
     private readonly PropertyInfo hasStreet, street, count;
     private readonly MethodInfo boxes;
@@ -37,6 +37,14 @@ internal sealed class LimitBindings
         NetworkCart = Property(network, "MarketShoppingCart", cart);
         Request = Method(network, "Purchase_Request", typeof(void), typeof(bool));
         Response = Method(network, "Purchase_Response", typeof(void), typeof(bool));
+        CartId = Method(cart, "GetInstanceID", typeof(int));
+        Clean = Method(cart, "CleanCart", typeof(void));
+        var transition = Require("MoneyManager+TransitionType");
+        Debit = Method(Require("MoneyManager"), "MoneyTransition", typeof(void),
+            typeof(float), transition, typeof(bool));
+        DebitRequest = Method(Require("__Project__.Scripts.Multiplayer.NetworkMoneyManager"),
+            "OnMoneyTransition_MasterRequest", typeof(void), typeof(float), transition, typeof(bool));
+        Delivery = Method(Require("DeliveryManager"), "Delivery", typeof(void), Require("CartData"));
         Maxed = Method(cart, "CartMaxed", typeof(bool), typeof(bool));
         Passive = Method(cart, "CartMaxedPassive", typeof(bool), typeof(bool));
         Excess = Method(cart, "get_ExcessItemsCount", typeof(int));
@@ -55,13 +63,15 @@ internal sealed class LimitBindings
         count = Property(list, "Count", typeof(int));
     }
 
-    public int? StreetCount()
+    public int? StreetCount(bool includeUnregistered)
     {
         if (!(bool)hasStreet.GetValue(null)!) return null;
         var instance = street.GetValue(null);
         if (instance == null) return null;
         var current = boxes.Invoke(instance, null);
-        return current == null ? null : (int)count.GetValue(current)!;
+        if (current == null) return null;
+        int registered = (int)count.GetValue(current)!;
+        return includeUnregistered ? StreetOccupancy.Count(registered) : registered;
     }
 
     private static PropertyInfo Property(Type type, string name, Type expected,

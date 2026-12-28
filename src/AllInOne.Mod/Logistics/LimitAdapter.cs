@@ -5,7 +5,7 @@ using HarmonyLib;
 
 namespace AllInOne.Mod.Logistics;
 
-internal sealed class LimitAdapter : IDisposable
+internal sealed partial class LimitAdapter : IDisposable
 {
     private readonly Harmony harmony = new("sms.allinone.productboxes");
     private readonly LimitBindings game;
@@ -36,10 +36,9 @@ internal sealed class LimitAdapter : IDisposable
             adapter.Hook(game.Maxed, nameof(BeforeCartCheck));
             adapter.Hook(game.Passive, nameof(BeforeCartCheck));
             adapter.Hook(game.Excess, nameof(BeforeCartCheck));
-            adapter.Hook(game.Buy, nameof(BeforePurchase));
-            adapter.Hook(game.BuyNetwork, nameof(BeforePurchase));
-            adapter.Hook(game.Request, nameof(BeforeNetworkPurchase));
-            adapter.Hook(game.Response, nameof(BeforeNetworkPurchase));
+            adapter.Hook(game.BuyNetwork, nameof(BeforeReplica));
+            adapter.Hook(game.Request, nameof(BeforeRequest));
+            adapter.HookResponses();
             adapter.Hook(game.Incoming, nameof(BeforeIncoming));
             adapter.Hook(game.Capacity, nameof(BeforeCapacity));
             active = adapter;
@@ -52,11 +51,11 @@ internal sealed class LimitAdapter : IDisposable
         }
     }
 
-    private void Hook(MethodInfo original, string prefix)
+    private void Hook(MethodInfo original, string? prefix, string? finalizer = nameof(Restore), string? postfix = null)
     {
-        var before = new HarmonyMethod(typeof(LimitAdapter), prefix);
-        var after = new HarmonyMethod(typeof(LimitAdapter), nameof(Restore));
-        if (harmony.Patch(original, prefix: before, finalizer: after) == null)
+        static HarmonyMethod? Bind(string? method) =>
+            method == null ? null : new HarmonyMethod(typeof(LimitAdapter), method);
+        if (harmony.Patch(original, prefix: Bind(prefix), postfix: Bind(postfix), finalizer: Bind(finalizer)) == null)
             throw new InvalidOperationException($"Failed to patch {original}.");
     }
 
@@ -73,6 +72,7 @@ internal sealed class LimitAdapter : IDisposable
     public void Dispose()
     {
         if (active == this) active = null;
+        ResetPurchases();
         harmony.UnpatchSelf();
     }
 
@@ -127,6 +127,7 @@ internal sealed class LimitAdapter : IDisposable
         if (adapter == null) return true;
         if (__1 != adapter.game.Product)
         {
+            if (adapter.current == null && adapter.consumed.Count != 0) AfterClean(__instance);
             // Leave nested CartMaxed calls in furniture, paint and floor purchases alone.
             nonProductDepth++;
             __state = () => nonProductDepth--;
@@ -138,28 +139,28 @@ internal sealed class LimitAdapter : IDisposable
     private static void BeforeCartCheck(object __instance, ref Action? __state) =>
         active?.Cart(__instance, null, false, ref __state);
 
-    private static bool BeforePurchase(object __instance, ref Action? __state) =>
+    private static bool BeforeReplica(object __instance, ref Action? __state) =>
         active?.Cart(__instance, null, true, ref __state) ?? true;
 
-    // Validate the sender and the receiver independently. Do not depend on a
-    // prior UI check, or keep the temporary override while the request is in flight.
-    private static bool BeforeNetworkPurchase(object __instance, ref Action? __state)
+    // Sending an RPC is not evidence that the receiver has a new cart.
+    private static bool BeforeRequest(object __instance, ref Action? __state)
     {
         var adapter = active;
         if (adapter == null) return true;
+        if (adapter.gameThread != Environment.CurrentManagedThreadId || adapter.current?.Cancelled == true) return false;
         try
         {
             var cart = adapter.game.NetworkCart.GetValue(__instance);
-            return cart != null && adapter.Cart(cart, null, true, ref __state);
+            return cart != null && adapter.Cart(cart, null, true, ref __state, network: true);
         }
         catch (Exception error)
         {
-            adapter.report($"Network purchase blocked. {error.GetBaseException().GetType().Name}");
+            adapter.NetworkFailure(error);
             return false;
         }
     }
 
-    private bool Cart(object cart, object? addition, bool purchase, ref Action? restore)
+    private bool Cart(object cart, object? addition, bool purchase, ref Action? restore, bool network = false)
     {
         if (!purchase && nonProductDepth != 0) return true;
         try
@@ -167,6 +168,9 @@ internal sealed class LimitAdapter : IDisposable
             int products = (int)game.Products.Invoke(cart, null)!;
             int total = (int)game.ItemCount.GetValue(cart)!;
             if (products < 0 || total < products) return false;
+            if (total == 0 && current == null && consumed.Count != 0) ObserveEmpty(cart);
+            if (network && total == 0) return false;
+            if (purchase && (products > 0 || network) && canPurchase?.Invoke() == false) return false;
             if (addition == null && products == 0) return true;
             if (addition != null)
             {
@@ -180,8 +184,7 @@ internal sealed class LimitAdapter : IDisposable
                 }
                 if (incoming > int.MaxValue - total) return false;
             }
-            if (purchase && (canPurchase?.Invoke() == false || !limits.AllowsOrder(products) ||
-                ZoneAllows(products) == false)) return false;
+            if (purchase && (!limits.AllowsOrder(products) || ZoneAllows(products) == false)) return false;
 
             // CartMaxed compares all entries. Only product boxes consume F1a.
             int cap = limits.OrderLimit == 0 ? int.MaxValue : limits.OrderLimit;
@@ -217,7 +220,7 @@ internal sealed class LimitAdapter : IDisposable
     private bool? ZoneAllows(int incoming)
     {
         int? current;
-        try { current = game.StreetCount(); }
+        try { current = game.StreetCount(limits.ZoneLimit > 0); }
         catch (Exception error)
         {
             if (!missingStreetReported)

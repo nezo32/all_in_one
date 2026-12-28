@@ -5,7 +5,7 @@ using System.Security.Cryptography;
 
 namespace AllInOne.Setup
 {
-    // Change process/game pins and inject failures only in disposable copies of the RC7 scripts.
+    // Change process/game pins and inject failures only in disposable copies of the RC8 scripts.
     internal static class Payload
     {
         internal static string[] Archives;
@@ -103,6 +103,22 @@ namespace AllInOne.Setup
             Check(Installer.Inspect(Game) == "conflict", expected + " modified runtime refused");
             File.WriteAllBytes(runtime, original);
             Check(Installer.Inspect(Game) == expected, "restored exact runtime");
+
+            string ini = Path.Combine(Game, "doorstop_config.ini");
+            byte[] settings = File.ReadAllBytes(ini);
+            const string general = "[General]\nenabled=true";
+            foreach (string text in new[] { "[General]\n# enabled=true", "[Other]\nenabled=true",
+                general + "\nenabled=false", general + "\n[General]", "[General]\nenabled=unknown" })
+            {
+                File.WriteAllText(ini, text);
+                Check(Installer.Inspect(Game) == "loaderUnknown", expected + " ambiguous loader refused");
+            }
+            File.WriteAllText(ini, "[General]\nenabled=false\n[Other]\nenabled=true");
+            Check(Installer.Inspect(Game) == "loaderDisabled", expected + " disabled loader refused");
+            File.WriteAllText(ini, "");
+            Check(Installer.Inspect(Game) == "loaderEmpty", expected + " empty config refused");
+            File.WriteAllBytes(ini, settings);
+            Check(Installer.Inspect(Game) == expected, "restored original loader settings");
         }
 
         public static int Main(string[] args)
@@ -174,12 +190,30 @@ namespace AllInOne.Setup
                 Directory.CreateDirectory(Path.Combine(Game, plugins));
                 foreach (string dll in Directory.GetFiles(Path.Combine(old, plugins), "*.dll"))
                     File.Copy(dll, Path.Combine(Game, plugins, Path.GetFileName(dll)));
-                Check(Installer.Inspect(Game) == "update", "RC6 recognized");
+                Check(Installer.Inspect(Game) == "update", "RC7 recognized");
                 IncompleteLoader("update");
                 string mod = Path.Combine(Game, plugins, "AllInOne.Mod.dll");
                 string core = Path.Combine(Game, plugins, "AllInOne.Core.dll");
                 string oldMod = Path.Combine(old, plugins, "AllInOne.Mod.dll");
                 string oldCore = Path.Combine(old, plugins, "AllInOne.Core.dll");
+                string ini = Path.Combine(Game, "doorstop_config.ini");
+                byte[] settings = File.ReadAllBytes(ini);
+                const string disabled = "[General]\nenabled=false";
+                Reject(session, "update", delegate(string message) {
+                    if (message.StartsWith("Сохраняем прежнюю версию")) File.WriteAllText(ini, disabled);
+                });
+                Check(File.ReadAllText(ini) == disabled && Hash(mod) == Hash(oldMod) && Hash(core) == Hash(oldCore)
+                    && !session.CanRollback(), "loader disabled after Inspect blocks update before snapshot");
+                File.WriteAllBytes(ini, settings);
+                Reject(session, "update", delegate(string message) {
+                    if (message.StartsWith("Проверяем установленные файлы")) File.WriteAllText(ini, "");
+                });
+                Check(Installer.Inspect(Game) == "loaderEmpty" && session.CanRollback() &&
+                    Hash(mod) != Hash(oldMod) && Hash(core) != Hash(oldCore), "empty INI before Verify retains receipt");
+                Console.WriteLine(new Installer.Session(Game, root).Run("rollback", Console.WriteLine));
+                Check(!session.CanRollback() && File.ReadAllText(ini) == "" && Hash(mod) == Hash(oldMod)
+                    && Hash(core) == Hash(oldCore), "rollback restores RC7 pair and preserves empty INI");
+                File.WriteAllBytes(ini, settings);
                 BlockReceipt(session, "update", receipt);
                 failure = "partial";
                 BlockReceipt(session, "update", receipt);
@@ -196,13 +230,13 @@ namespace AllInOne.Setup
                     "pair changed after Inspect refused under lock");
                 File.Copy(oldMod, mod, true);
                 Console.WriteLine(session.Run("update", Console.WriteLine));
-                Check(Installer.Inspect(Game) == "installed", "RC7 after update");
+                Check(Installer.Inspect(Game) == "installed", "RC8 after update");
                 string previous = File.ReadAllText(receipt);
                 File.Copy(oldMod, mod, true);
                 Check(Installer.Inspect(Game) == "conflict" && session.CanRollback(), "interrupted rollback of one DLL");
                 Console.WriteLine(new Installer.Session(Game, root).Run("rollback", Console.WriteLine));
                 Check(Installer.Inspect(Game) == "update" && Hash(mod) == Hash(oldMod) && Hash(core) == Hash(oldCore),
-                    "RC6 after rollback");
+                    "RC7 after rollback");
 
                 // A previous receipt may survive if the original pair was restored outside this setup.
                 File.WriteAllText(receipt, previous);

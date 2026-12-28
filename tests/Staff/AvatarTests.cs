@@ -33,6 +33,7 @@ internal static class AvatarTests
                 PartialModel(role, host);
         Session();
         Recovery();
+        RouteRecoveryTests.Run();
         LabelTests.Run();
     }
 

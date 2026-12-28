@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using AllInOne.Core.Employees;
 using AllInOne.Core.Session;
+using AllInOne.Mod.Logistics;
 using AllInOne.Mod.Network;
 using AllInOne.Mod.Staff;
 using unity::UnityEngine;
@@ -43,6 +44,7 @@ internal sealed class BuyingController : IDisposable
     private const string CheckTransit = "Сверьте ящики в пути";
     private const string AwaitTransfer = "Ждёт передачи ящика";
     private const string Registering = "Ждёт остальные ящики поставки";
+    private const string AwaitStreet = "Ждёт данных о выгрузке";
 
     public BuyingController(EmployeeRoster roster, Func<EmployeeRole, Vector3, bool> moveTo,
         Action<EmployeeRole, bool> work, Action<EmployeeRole> stop, Action<string> log, Func<bool>? canAct = null,
@@ -238,7 +240,7 @@ internal sealed class BuyingController : IDisposable
     {
         if (!InventoryManager.HasInstance) return "Ждёт данных о запасах";
         if (!EmployeeManager.HasInstance) return "Ждёт данных о грузчиках";
-        if (!StorageStreet.HasInstance) return "Ждёт данных о выгрузке";
+        if (!StorageStreet.HasInstance) return AwaitStreet;
         if (!RackManager.HasInstance) return "Ждёт данных о стеллажах";
         return null;
     }
@@ -313,6 +315,10 @@ internal sealed class BuyingController : IDisposable
             return deliveries.WarehouseOnly && !Supply.CheckingTransit ? AwaitTransfer : CheckTransit;
         }
         if (!Fresh()) return AwaitDelivery;
+        // Only the zone limit includes deliveries awaiting street registration.
+        // Product counts still come from the individual box UIDs in ReadBoxes.
+        int? Occupancy(int registered) => state.UnloadingLimit == 0 ? registered : StreetOccupancy.Count(registered);
+        if (Occupancy(street) is not int occupied) return AwaitStreet;
         result = "Заказ не подтверждён";
         bool split = false;
         var trace = new List<string>();
@@ -375,7 +381,8 @@ internal sealed class BuyingController : IDisposable
             slots.Clear();
             boxes = ReadBoxes(slots, out int latestStreet, out _);
             deliveries.Confirm(boxes);
-            if (!new AllInOne.Core.OrderLimits(state.OrderLimit, state.UnloadingLimit).AllowsZone(latestStreet))
+            if (Occupancy(latestStreet) is not int latestOccupied) { result = AwaitStreet; return false; }
+            if (!new AllInOne.Core.OrderLimits(state.OrderLimit, state.UnloadingLimit).AllowsZone(latestOccupied))
             {
                 result = "Освободите зону выгрузки";
                 return false;
@@ -419,7 +426,7 @@ internal sealed class BuyingController : IDisposable
         try
         {
             if (!purchases.TryOrder(state, day, Procurement.Cents(balance),
-                    street, products, fees, Submit, reason => result = reason))
+                    occupied, products, fees, Submit, reason => result = reason))
                 return purchases.Uncertain ? Unconfirmed : result;
             deliveries.Confirm(received!);
             return split ? SplitDelivery : Delivered;

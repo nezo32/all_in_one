@@ -16,6 +16,8 @@ static class HostTests
     delegate void Place(NetworkObjectGenerator generator, ref Vector3 point, Quaternion rotation,
         BoxData box, int view, int slot);
     delegate void Purchase(ref ISupplyObserver? state);
+    delegate void Reserve(BoxGenerator generator, ProductSO product, ref Vector3 point,
+        Quaternion rotation, ref bool state);
     private sealed class Receipt : ISupplyObserver
     {
         public readonly List<string> Events = new();
@@ -37,6 +39,9 @@ static class HostTests
     {
         var begin = Hook<Begin>("Begin");
         var place = Hook<Place>("Place");
+        var returned = Hook<Action<NetworkObjectGenerator, BoxData, int, int, Box?>>("Spawned");
+        var reserve = Hook<Reserve>("ReserveLocal");
+        var localReturned = Hook<Action<bool, Box?>>("ReturnedLocal");
         var finish = Hook<Action<bool, Exception?>>("End");
         void end(bool state) => finish(state, null);
         List<string> log = [];
@@ -62,7 +67,7 @@ static class HostTests
         }
 
         BoxData Spawn(bool expected, int? known = null, int view = -1, int slot = -1,
-            BoxSize size = BoxSize.Standard)
+            BoxSize size = BoxSize.Standard, bool register = true)
         {
             var point = new Vector3(111, 222, 333);
             var box = new BoxData { UID = known ?? uid++, Size = size, ProductID = (int)size };
@@ -74,12 +79,16 @@ static class HostTests
                 Check(box.Transform?.Position.Equals(point) == true && point.x != 111,
                     "missing or inconsistent network position");
                 var shape = catalog.Boxes.Single(entry => entry.BoxSize == size).BoxPrefab;
-                var bounds = new Bounds(point, shape.Component?.size ?? shape.LocalBounds.size);
+                var bounds = new Bounds(point + (shape.Component?.center ?? shape.LocalBounds.center),
+                    shape.Component?.size ?? shape.LocalBounds.size);
                 Check(street.IsWithinRestockableArea(bounds.min) &&
                     street.IsWithinRestockableArea(bounds.max) &&
                     street.Stock.All(old => !bounds.Intersects(old.Bounds)), "outside or overlapping");
                 Check(Math.Abs(bounds.min.y - .02f) < .001f, "box did not land on ground");
-                street.Stock.Add(new Box { Data = box, Bounds = bounds });
+                var live = new Box { Data = box, Bounds = bounds };
+                live.transform.position = point;
+                returned(NetworkObjectGenerator.Instance, box, view, slot, live);
+                if (register) street.Stock.Add(live);
                 InventoryManager.Instance.Boxes.Add(box);
             }
             return box;
@@ -95,6 +104,7 @@ static class HostTests
 
         void EmptyStreet()
         {
+            controller.Update();
             street.Stock.Clear();
             InventoryManager.Instance.Boxes.Clear();
         }
@@ -111,7 +121,6 @@ static class HostTests
 
         var enter = Hook<Purchase>("EnterPurchase");
         var leave = Hook<Action<ISupplyObserver?, Exception?>>("LeavePurchase");
-        var returned = Hook<Action<NetworkObjectGenerator, BoxData, int, int, Box?>>("Spawned");
         var receipt = new Receipt();
         controller.Observer = receipt;
         ISupplyObserver? checkout = null;
@@ -163,7 +172,199 @@ static class HostTests
         }
         Console.WriteLine("PASS 10x6 full rows after 1+51, 2+50, 10+42 and 49+3 with unchanged marker");
 
+        var original = street.m_RestockableArea;
+        Check(controller.Area == null, "expanded an ordinary fit");
+        bool untouched = Open(1);
+        Check(street.m_RestockableArea == original && controller.Area == null, "wrote during planning");
+        Spawn(false, known: street.Stock[0].Data.UID);
+        end(untouched);
+        Physics.Floor = p => Math.Abs(p.x) < 5 && Math.Abs(p.z) < 3 ? 0 : null;
+        Reject("floor=");
+        Physics.Floor = _ => 0;
+        NavMesh.Route = (_, _) => false;
+        Reject("route=");
+        NavMesh.Route = (_, _) => true;
+        Physics.Blocked = _ => true;
+        Reject("blocked=");
+        Physics.Blocked = _ => false;
+        Check(street.Stock.Count == 52 && controller.Area == null && street.m_RestockableArea == original,
+            "failed expansion changed street");
+        foreach (bool error in new[] { false, true })
+        {
+            street.Predicate = p =>
+            {
+                if (error && street.m_RestockableArea != original) throw new InvalidOperationException();
+                return Math.Abs(p.x) < 5 && Math.Abs(p.z) < 3;
+            };
+            bool rollback = Open(1);
+            Spawn(false);
+            end(rollback);
+            Check(street.m_RestockableArea == original && controller.Area == null,
+                "unverified write did not roll back");
+        }
+        street.Predicate = null;
+        Console.WriteLine("PASS 52 occupied, no early writes on replay, void, blocked route, wall or failed native recheck");
+        Physics.Floor = p => Math.Abs(p.x) <= 18 && Math.Abs(p.z) <= 18 ? 0 : null;
+        foreach (int corner in new[] { -101, 101 })
+            InventoryManager.Instance.Boxes.Add(new BoxData
+            {
+                UID = uid++, Transform = new(new Vector3(corner, .22f, corner), Quaternion.identity)
+            });
+        Extend(1);
+        Physics.Floor = _ => 0;
+        var after = controller.Area;
+        var last = street.Stock.Last().Bounds;
+        Check(street.Stock.Count == 53 && after != null && after.Value.Contains(new(-5, -3, 10, 6)) &&
+            (Math.Abs(last.center.x) > 5 || Math.Abs(last.center.z) > 3) && controller.AreaReady,
+            "52+1 outside the original boundary");
+        Extend(97);
+        Check(street.Stock.Count == 150 && controller.Area!.Value.Contains(after!.Value), "53+97");
+        Console.WriteLine("PASS 10x6 52+1+97 = 150 with previous UIDs, quantities, positions and paths intact");
+        EmptyStreet();
+        controller.ResetArea();
+        Check(street.m_RestockableArea == original && controller.Area == null, "reset changed original area");
+        Receive(49);
+        Extend(50);
+        Extend(51);
+        Check(street.Stock.Count == 150, "49+50+51");
+        EmptyStreet();
+        controller.ResetArea();
+        Receive(150);
+        Check(street.Stock.Count == 150 && controller.AreaReady, "one large load");
+        EmptyStreet();
+        controller.ResetArea();
+        Receive(52);
+        bool partial = Open(51);
+        for (int i = 0; i < 25; ++i) Spawn(true);
+        finish(partial, new InvalidOperationException());
+        Check(street.Stock.Count == 77 && controller.Area != null && controller.AreaReady &&
+            log.Single().Contains("25/51"), "lost the expanded street after an interruption");
+        Extend(26);
+        Check(street.Stock.Count == 103, "failed to receive remainder");
+        EmptyStreet();
+        controller.ResetArea();
+        Console.WriteLine("PASS 10x6 49+50+51, 150 in one load, and 52+25/51 followed by the remaining 26");
+
+        PhotonNetwork.IsMasterClient = false;
+        controller.Update();
+        StorageStreet.HasInstance = false;
+        Check(!controller.ApplyArea(after) && controller.Area == null, "guest accepted unloaded street");
+        StorageStreet.HasInstance = true;
+        Check(controller.ApplyArea(after) && controller.ApplyArea(after) && controller.AreaReady &&
+            street.IsWithinRestockableArea(last.center), "late guest missed outer edge");
+        Check(!controller.ApplyArea(null) && !controller.ApplyArea(new(-5, -3, 10, 6)) &&
+            controller.Area == after, "guest shrank a live area");
+        street.m_RestockableArea = original;
+        Check(!controller.AreaReady, "reopened street incorrectly ready");
+        controller.Update();
+        Check(!controller.AreaReady && street.m_RestockableArea == original, "unverified shop inherited an area");
+        Check(controller.ApplyArea(after) && controller.AreaReady && street.IsWithinRestockableArea(last.center),
+            "lost area on confirmed reopening");
+        ++PhotonNetwork.CurrentRoom!.Pointer;
+        controller.Update();
+        Check(street.m_RestockableArea == original && controller.Area == null, "area crossed rooms");
+        PhotonNetwork.IsMasterClient = true;
+        controller.Update();
+        Check(controller.ApplyArea(after) && controller.AreaReady, "host restore");
+        controller.ResetArea();
+        Console.WriteLine("PASS guest reapply, late street, reopening, monotonic boundary, room reset and host restore");
+
+        Receive(49);
+        bool waiting = Open(2);
+        var late = new List<Box>();
+        for (int i = 0; i < 2; ++i)
+        {
+            var box = new BoxData { UID = uid++ };
+            Vector3 point = default;
+            place(NetworkObjectGenerator.Instance, ref point, Quaternion.identity, box, -1, -1);
+            Check(DeliveryController.CorrectStreetCount(49) == 49 + i, "prefix counted an in-transit box");
+            var live = new Box { Data = box, Bounds = new Bounds(point, prefab.LocalBounds.size) };
+            live.transform.position = point;
+            late.Add(live);
+            returned(NetworkObjectGenerator.Instance, box, -1, -1, live);
+        }
+        end(waiting);
+        Check(DeliveryController.CorrectStreetCount(49) == 51, "49+2 before street subscription");
+        late[0].transform.position += new Vector3(.2f, 0, 0);
+        late[1].Data.ProductCount = 4;
+        System.Threading.Thread.Sleep(2050);
+        controller.Update();
+        Check(DeliveryController.CorrectStreetCount(49) == 51, "long frame, sorting or partial removal lost stock");
+        street.Stock.Add(late[0]);
+        Check(DeliveryController.CorrectStreetCount(50) == 51, "partial registration duplicated a UID");
+        late[1].IsBoxOccupied = true;
+        Check(DeliveryController.CorrectStreetCount(50) == 50, "carried box still counted");
+        late[1].IsBoxOccupied = false;
+        Check(DeliveryController.CorrectStreetCount(50) == 50, "picked-up UID reappeared");
+        street.Stock.Add(late[1]);
+        Check(DeliveryController.CorrectStreetCount(51) == 51, "late registration doubled stock");
+        EmptyStreet();
+        Console.WriteLine("PASS 49+2 during network registration, prefix not counted, carried and late UIDs counted once");
+
+        Receive(49);
+        waiting = Open(2, mixed: true);
+        void OriginalSpawn(int id, int view, float x)
+        {
+            var pos = new Vector3(x, .22f, 0);
+            var data = new BoxData { UID = id, Transform = new(pos, Quaternion.identity) };
+            var before = data.Transform;
+            var live = new Box { Data = data, Bounds = new Bounds(pos, prefab.LocalBounds.size) };
+            live.transform.position = pos;
+            place(NetworkObjectGenerator.Instance, ref pos, Quaternion.identity, data, view, -1);
+            Check(data.Transform == before && pos.x == x, "mixed cart was repositioned");
+            returned(NetworkObjectGenerator.Instance, data, view, -1, live);
+        }
+        OriginalSpawn(street.Stock[0].Data.UID, -1, .1f);
+        OriginalSpawn(uid++, 42, .2f);
+        Check(DeliveryController.CorrectStreetCount(49) == 49, "counted a restored or existing mixed item");
+        OriginalSpawn(uid++, -1, .3f);
+        OriginalSpawn(uid++, -1, .4f);
+        end(waiting);
+        Check(DeliveryController.CorrectStreetCount(49) == 51, "missed original placements before subscription");
+        controller.ResetArea();
+        EmptyStreet();
+        Console.WriteLine("PASS mixed cart counts fresh unregistered products without moving boxes or counting restoration");
+
+        waiting = Open(1);
+        var delayedData = new BoxData { UID = uid++ };
+        var delayedPoint = default(Vector3);
+        place(NetworkObjectGenerator.Instance, ref delayedPoint, Quaternion.identity, delayedData, -1, -1);
+        var delayedBox = new Box { Data = delayedData, Bounds = new Bounds(delayedPoint, prefab.LocalBounds.size) };
+        delayedBox.transform.position = delayedPoint;
+        StorageStreet.HasInstance = false;
+        returned(NetworkObjectGenerator.Instance, delayedData, -1, -1, delayedBox);
+        end(waiting);
+        Check(DeliveryController.CorrectStreetCount(0) == null, "count claimed while street unavailable");
+        StorageStreet.HasInstance = true;
+        Check(DeliveryController.CorrectStreetCount(0) == 1, "lost pending box across singleton pause");
+        street.Stock.Add(delayedBox);
+        controller.Update();
+        Check(DeliveryController.CorrectStreetCount(1) == 1, "temporary outage permanently blocked deliveries");
+        Extend(1);
+        EmptyStreet();
+        Console.WriteLine("PASS street temporarily unavailable between native prefix and postfix recovers without overflow");
+
         var marker = DeliveryManager.Instance.m_DeliveryPosition;
+        var previousShape = prefab.LocalBounds;
+        prefab.LocalBounds = new Bounds(new Vector3(.39f, 0, -.1f), previousShape.size);
+        street.transform.QuarterTurn = true;
+        street.transform.lossyScale = new Vector3(1.5f, 1, .75f);
+        street.Center = new Vector3(3, 0, 2);
+        street.m_RestockableArea = new Rect(1, -5, 4, 5);
+        marker.position = street.transform.TransformPoint(new Vector3(3, 0, -2.5f));
+        Receive(53);
+        Check(controller.Area != null && street.Stock.All(b =>
+            street.IsWithinRestockableArea(b.transform.position) &&
+            street.IsWithinRestockableArea(b.Bounds.center)), "turned street missed an offset pivot");
+        EmptyStreet();
+        controller.ResetArea();
+        Check(street.m_RestockableArea == new Rect(1, -5, 4, 5), "changed original local rectangle");
+        street.transform.QuarterTurn = false;
+        street.transform.lossyScale = new Vector3(1, 1, 1);
+        street.Center = marker.position = default;
+        street.m_RestockableArea = original;
+        prefab.LocalBounds = previousShape;
+        Console.WriteLine("PASS translated, scaled and rotated local Rect with an offset collider and pivot");
         foreach (float z in new[] { .4f, .1f, .2f, .25f, .3f, .5f, .6f, .7f, .808f, -.808f, .9f, 1f })
         foreach (int first in new[] { 1, 2, 10, 49, 50 })
         {
@@ -278,7 +479,9 @@ static class HostTests
         NavMesh.Corners = (from, to) => [from, to + new Vector3(.09f, 0, 0)];
         var obstacle = new Bounds(new Vector3(-.42f, 1, .81f), new Vector3(.02f, 2, .05f));
         Physics.Blocked = b => obstacle.Intersects(b);
+        Physics.Floor = p => Math.Abs(p.x) <= .4f && Math.Abs(p.z) <= .9f ? 0 : null;
         Reject("cutOff=");
+        Physics.Floor = _ => 0;
         Physics.Blocked = _ => false;
         Receive(1);
         EmptyStreet();
@@ -328,6 +531,7 @@ static class HostTests
         EmptyStreet();
         Receive(1);
         var pending = street.Stock.Single();
+        controller.Update(); // Registration was already observed for this UID.
         street.Stock.Clear(); // The UID and spawn transform arrive before street registration.
         Receive(1);
         Check(!pending.Bounds.Intersects(street.Stock.Single().Bounds) &&
@@ -340,6 +544,7 @@ static class HostTests
 
         EmptyStreet();
         street.m_RestockableArea = (.9f, 8);
+        Physics.Floor = p => Math.Abs(p.x) <= .45f && Math.Abs(p.z) <= 4 ? 0 : null;
         var sideWall = new Bounds(new Vector3(.55f, 1, 0), new Vector3(.2f, 2, 8));
         var otherWall = new Bounds(new Vector3(-.55f, 1, 0), new Vector3(.2f, 2, 8));
         var endWall = new Bounds(new Vector3(0, 1, -4.1f), new Vector3(1.1f, 2, .2f));
@@ -353,11 +558,18 @@ static class HostTests
         Receive(1);
         Reject("cutOff=");
         EmptyStreet();
+        Physics.Floor = _ => 0;
         void RejectSideRoute(string test)
         {
+            // Preserve open side aisles while ruling out a second landing
+            // strip beyond the narrow lot.
+            var obstruction = Physics.Blocked;
+            Physics.Blocked = b => obstruction(b) || b.size.y < .5f &&
+                (Math.Abs(b.center.x) + b.extents.x > .45f || Math.Abs(b.center.z) + b.extents.z > 4);
             bool rejected = Open(3);
             for (int i = 0; i < 3; ++i) Spawn(false);
             end(rejected);
+            Physics.Blocked = obstruction;
             Check(log.Single().Contains("cutOff=") && !log.Single().Contains("cutOff=0") &&
                 street.Stock.Count == 0, test);
         }
@@ -383,6 +595,7 @@ static class HostTests
         Physics.Blocked = b => b.size.x > 1f;
         RejectSideRoute("side path crossed a physical obstacle");
         Physics.Blocked = _ => false;
+        Physics.Floor = _ => 0;
         Receive(3);
         Console.WriteLine("PASS single-entry batches, prior access, both side legs, corners, endpoints and clearance");
 
@@ -428,6 +641,10 @@ static class HostTests
         street.m_RestockableArea = (.8f, .8f);
         DeliveryManager.Instance.m_DeliveryPosition.position = new Vector3(.36f, 0, 0);
         Receive(1);
+        // The only supporting slab ends at the old boundary. A wider
+        // virtual survey must not turn a previously impossible order into
+        // drops into empty space.
+        Physics.Floor = p => Math.Abs(p.x) <= .4f && Math.Abs(p.z) <= .9f ? 0 : null;
         Reject("blocked=");
         EmptyStreet();
         DeliveryManager.Instance.m_DeliveryPosition.position = default;
@@ -436,6 +653,7 @@ static class HostTests
         Spawn(false);
         end(state);
         Check(log.Single().Contains("best=1/2"), "layout leaked a partial plan");
+        Physics.Floor = _ => 0;
         NavMesh.Areas = agent.areaMask = 0;
         Reject("No walkable areas");
         NavMesh.Areas = agent.areaMask = 7;
@@ -454,7 +672,7 @@ static class HostTests
         NavMesh.Drift = 0;
         Physics.Floor = _ => null;
         Reject("floor=");
-        Physics.Floor = p => p.x > .3f ? .06f : 0;
+        Physics.Floor = p => Math.Abs(p.x) > .4f || Math.Abs(p.z) > .9f ? null : p.x > .3f ? .06f : 0;
         Reject("floor=");
         Physics.Floor = _ => 0;
         Physics.Blocked = _ => true;
@@ -511,6 +729,7 @@ static class HostTests
         PhotonAuthority.NativeGeneration = () => generation;
         controller.Update();
         NetworkObjectGenerator.HasInstance = false;
+        BoxGenerator.HasInstance = false;
         controller.Observer = receipt;
         receipt.Events.Clear();
         checkout = null;
@@ -519,12 +738,72 @@ static class HostTests
         Check(state && checkout == receipt, "native checkout skipped without generator");
         end(state);
         leave(checkout, null);
-        Check(log.Single().Contains("No network box generator") &&
+        Check(log.Single().Contains("No box generator") &&
             receipt.Events.SequenceEqual(["purchase", "cart:1", "received:True", "paid:True"]),
             "native delivery skipped observer or claimed a spawn without a returned UID");
         controller.Observer = null;
+        BoxGenerator.HasInstance = true;
+        Console.WriteLine("PASS native checkout without either generator preserves observer scope and reports no spawn");
+
+        EmptyStreet();
+        NavMesh.Elevation = 0;
+        street.m_RestockableArea = (10, 6);
+        Box LocalSpawn(int id, bool nestedNetwork = false)
+        {
+            bool reserved = false;
+            var point = new Vector3(111, 222, 333);
+            reserve(BoxGenerator.Instance, catalog.ProductSO(0), ref point, Quaternion.identity, ref reserved);
+            Check(reserved && point.x != 111 && street.IsWithinRestockableArea(point), "bad native reservation");
+            var data = new BoxData { UID = id, Transform = new TransformData(point, Quaternion.identity) };
+            var live = new Box { Data = data, Bounds = new Bounds(point, prefab.LocalBounds.size) };
+            live.transform.position = point;
+            if (nestedNetwork)
+            {
+                var delegated = point;
+                place(NetworkObjectGenerator.Instance, ref delegated, Quaternion.identity, data, -1, -1);
+                returned(NetworkObjectGenerator.Instance, data, -1, -1, live);
+                Check(delegated.Equals(point), "nested request repositioned the local reservation");
+            }
+            localReturned(reserved, live);
+            return live;
+        }
+        state = Open(52);
+        for (int i = 0; i < 52; ++i) street.Stock.Add(LocalSpawn(uid++));
+        end(state);
+        Check(controller.Area == null && DeliveryController.CorrectStreetCount(52) == 52, "local registration");
+        controller.Observer = receipt;
+        receipt.Events.Clear();
+        state = Open(1);
+        var solitary = LocalSpawn(uid++, nestedNetwork: true);
+        end(state);
+        Check(controller.Area != null && controller.AreaReady &&
+            DeliveryController.CorrectStreetCount(52) == 53 &&
+            receipt.Events.SequenceEqual(["cart:1", $"box:{solitary.Data.UID}:-1:-1", "received:True"]),
+            "native 52+1 or nested receipt");
+        solitary.Racked = true;
+        Check(DeliveryController.CorrectStreetCount(52) == 52, "racked native UID was retained");
+        receipt.Events.Clear();
+        state = Open(1);
+        LocalSpawn(street.Stock[0].Data.UID);
+        end(state);
+        Check(receipt.Events.Contains("invalid") && DeliveryController.CorrectStreetCount(52) == 52,
+            "replayed native UID");
+        receipt.Events.Clear();
+        state = Open(2);
+        bool reservedLocal = false;
+        var localPoint = default(Vector3);
+        reserve(BoxGenerator.Instance, catalog.ProductSO(0), ref localPoint, Quaternion.identity, ref reservedLocal);
+        Hook<Action<bool, Exception?>>("LocalFailed")(reservedLocal, new Exception());
+        reservedLocal = false;
+        reserve(BoxGenerator.Instance, catalog.ProductSO(0), ref localPoint, Quaternion.identity, ref reservedLocal);
+        end(state);
+        Check(!reservedLocal && receipt.Events.Contains("invalid") && controller.AreaReady,
+            "local exception left a reservation open");
+        Console.WriteLine("PASS native 52+1 without network generator, single nested receipt, racking, replay, exception");
+        controller.Observer = null;
+        controller.ResetArea();
+        EmptyStreet();
         NetworkObjectGenerator.HasInstance = true;
-        Console.WriteLine("PASS native checkout without generator preserves observer scope and reports no spawn");
         Receive(1);
         state = Open(2);
         Spawn(true);

@@ -47,14 +47,14 @@ var guarded = new MarketShoppingCart { Products = 1 };
 var remote = new NetworkMarketShoppingCart(guarded);
 void Blocked(string scope)
 {
-    int calls = guarded.NetworkCalls, requests = remote.Requests, responses = remote.Responses;
+    int calls = guarded.NetworkCalls, requests = remote.Requests, responses = remote.Responses, debits = guarded.Money.Debits;
     guarded.Completed = false;
     guarded.Purchase(false);
     guarded.PurchaseNetwork(true);
     remote.Purchase_Request(false);
     remote.Purchase_Response(true);
     Check(!guarded.Completed && guarded.NetworkCalls == calls && remote.Requests == requests &&
-        remote.Responses == responses && guarded.Products == 1, scope);
+        remote.Responses == responses && guarded.Products == 1 && guarded.Money.Debits == debits, scope);
 }
 Blocked("early purchase waits for confirmed shop");
 confirmed = true;
@@ -70,6 +70,7 @@ guarded.Products = 0;
 guarded.Other = 1;
 guarded.Purchase(false);
 Check(guarded.Completed, "F1 guard excludes furniture-only checkout");
+guarded.CleanCart();
 guarded.Products = 1;
 guarded.Completed = false;
 confirmed = true;
@@ -77,6 +78,38 @@ guarded.Purchase(false);
 Check(guarded.Completed, "new confirmed shop can pay");
 SetGuard(null);
 Console.WriteLine("PASS unconfirmed shop blocks local and network product purchases, recovery and furniture");
+ResponseTests.Run(plugin, SetGuard, Check);
+var occupancy = typeof(Plugin).Assembly.GetType("AllInOne.Mod.Logistics.StreetOccupancy")!
+    .GetProperty("Adjust", BindingFlags.NonPublic | BindingFlags.Static)!;
+Check(occupancy.GetValue(null) == null, "managed host without Unity has no live street observer");
+void Adjust(Func<int, int?>? correction) => occupancy.SetValue(null, correction);
+Check(plugin.ApplySynchronizedLimits(0, 50), "pending street threshold");
+boxes.AddRange(new Box[49]);
+int pending = 0;
+Adjust(registered => registered + pending);
+var late = new MarketShoppingCart { Products = 1 };
+var delayed = new NetworkMarketShoppingCart(late);
+delayed.Purchase_Request(false);
+pending = 2;
+delayed.Purchase_Response(false);
+late.Purchase(false);
+Check(delayed.Requests == 1 && delayed.Responses == 0 && late.Money.Debits == 0 &&
+    !space.IsEnoughSpaceToAddBox_ProductBoxBox(1) && !space.IsEnoughSpaceToAddBox_ProductBoxBox(out int physicalLimit) &&
+    physicalLimit == 50, "49 registered plus 2 physical boxes block delayed and direct checkout");
+Adjust(_ => null);
+delayed.Purchase_Response(false);
+Check(delayed.Responses == 0 && !space.IsEnoughSpaceToAddBox_ProductBoxBox(1), "unknown physical count fails closed");
+Check(plugin.ApplySynchronizedLimits(0, 0) && space.IsEnoughSpaceToAddBox_ProductBoxBox(51),
+    "unknown pending count cannot enable a disabled limit");
+Check(plugin.ApplySynchronizedLimits(0, 50), "restore threshold");
+Adjust(registered => registered - 1);
+Check(!space.IsEnoughSpaceToAddBox_ProductBoxBox(1), "correction cannot undercount registered boxes");
+Adjust(null);
+delayed.Purchase_Response(false);
+Check(late.Money.Debits == 1 && late.Delivery.Boxes == 1, "cleared pending boxes allow retry");
+boxes.Clear();
+plugin.RestoreLocalLimits();
+Console.WriteLine("PASS physical occupancy corrects local and delayed checkout, limiter and out query");
 
 var rejection = adapter.GetType().GetEvent("AdditionRejected", BindingFlags.Static | BindingFlags.NonPublic)!;
 var failures = new List<(object Cart, int Products, int Limit)>();
@@ -147,6 +180,7 @@ Check(!space.IsEnoughSpaceToAddBox_ProductBoxBox(1), "80 blocked");
 Check(plugin.ApplySynchronizedLimits(65, 80) && cart.TryAddProduct(new(1), SalesType.PRODUCT), "65/80");
 Check(!plugin.ApplySynchronizedLimits(10, -1) && !space.IsEnoughSpaceToAddBox_ProductBoxBox(1), "atomic invalid config");
 int beforeRefusal = cart.NetworkCalls;
+int beforeDebits = cart.Money.Debits;
 cart.Completed = false;
 cart.Purchase(false);
 Check(!cart.Completed, "before debit");
@@ -161,7 +195,8 @@ Check(network.Requests == 1, "permitted network request");
 Check(plugin.ApplySynchronizedLimits(60, 0), "reduced limit");
 network.Purchase_Response(true);
 cart.PurchaseNetwork(false);
-Check(network.Responses == 0 && cart.NetworkCalls == beforeRefusal, "recheck delayed checkout after limit change");
+Check(network.Responses == 0 && cart.NetworkCalls == beforeRefusal && cart.Money.Debits == beforeDebits,
+    "recheck delayed checkout after limit change");
 cart.Purchase(false);
 Check(!cart.Completed && cart.ExcessItemsCount == 1, "pre-existing oversized cart");
 cart.Products = 59;
@@ -170,9 +205,12 @@ Check(cart.TryAddProduct(new(1), SalesType.PRODUCT), "mixed cart product count")
 Check(!cart.TryAddProduct(new(1), SalesType.SHELF) && !cart.TryAddProduct(new(1), SalesType.FLOORBOX) &&
     !cart.TryAddProduct(new(1), SalesType.BUCKET), "other sales stay vanilla");
 network.Purchase_Response(false);
-Check(network.Responses == 1 && cart.Completed && cart.NetworkCalls == beforeRefusal + 1, "mixed cart at product limit");
+Check(network.Responses == 1 && cart.Completed && cart.Money.Debits == beforeDebits + 1 &&
+    cart.NetworkCalls == beforeRefusal, "mixed cart at product limit");
+cart.CleanCart();
 cart.Completed = false;
 cart.Products = 1;
+cart.Other = 20;
 Check(plugin.ApplySynchronizedLimits(60, 1), "zone threshold one");
 boxes.Add(new());
 network.Purchase_Response(false);
@@ -180,6 +218,7 @@ Check(network.Responses == 1 && !cart.Completed, "mixed cart still subject to zo
 cart.Products = 0;
 network.Purchase_Response(true);
 Check(network.Responses == 2 && cart.Completed, "non-product order ignores box threshold");
+cart.CleanCart();
 Check(space.IsEnoughSpaceToAddBox_ProductBoxBox(0) &&
     !space.IsEnoughSpaceToAddBox_ProductBoxBox(out _), "zero incoming is not a capacity query");
 cart.Products = 60;
@@ -247,7 +286,9 @@ StorageStreet.HasInstance = false;
 Check(!space.IsEnoughSpaceToAddBox_ProductBoxBox(60), "missing manager fallback");
 StorageStreet.HasInstance = true;
 Check(space.IsEnoughSpaceToAddBox_ProductBoxBox(60), "manager returned");
+Adjust(registered => registered);
 Check(plugin.Unload(), "unload");
+Check(occupancy.GetValue(null) == null, "unload clears street observer");
 Check(!plugin.ApplySynchronizedLimits(0, 0) && cart.CartMaxed(false) &&
       !space.IsEnoughSpaceToAddBox_ProductBoxBox(60), "vanilla behavior restored");
 plugin.Load();
@@ -267,7 +308,11 @@ sealed class Listener : ILogListener
 
 // Managed stand-ins with matching interop signatures. Keep methods un-inlined
 // so this exercises real Harmony prefixes and finalizers in the Release build.
-sealed class Box { }
+sealed class Box
+{
+    private static int next;
+    public int UID { get; } = ++next;
+}
 sealed class StorageStreet
 {
     public static StorageStreet Instance { get; } = new();
@@ -283,21 +328,35 @@ sealed class NetworkMarketShoppingCart
     public NetworkMarketShoppingCart(MarketShoppingCart cart) => MarketShoppingCart = cart;
     public MarketShoppingCart MarketShoppingCart { get; }
     public int Requests, Responses;
+    public Action? Received, Sent;
     [MethodImpl(MethodImplOptions.NoInlining)]
-    public void Purchase_Request(bool tablet) => ++Requests;
+    public void Purchase_Request(bool tablet)
+    {
+        ++Requests;
+        Sent?.Invoke();
+    }
     [MethodImpl(MethodImplOptions.NoInlining)]
     public void Purchase_Response(bool tablet)
     {
         ++Responses;
-        MarketShoppingCart.PurchaseNetwork(tablet);
+        Received?.Invoke();
+        if (MarketShoppingCart.GetHasMoneyForPurchase()) MarketShoppingCart.Purchase(tablet);
     }
+    public void Purchase_RPC(bool tablet) => MarketShoppingCart.PurchaseNetwork(tablet);
 }
 sealed class MarketShoppingCart
 {
+    private static int nextId;
+    public int InstanceId = ++nextId;
+    public int GetInstanceID() => InstanceId;
     private int m_MaxItemCount { get; set; } = 50;
     public int StockLimit => m_MaxItemCount;
     public int Products, Other, NetworkCalls;
-    public bool HasMoney = true, Completed;
+    public bool HasMoney = true, Completed, ClearOnPurchase, FromTablet, IgnoreClean;
+    public readonly MoneyManager Money = new();
+    public readonly DeliveryManager Delivery = new();
+    public Action? AfterDebit, AfterClean;
+    public bool GetHasMoneyForPurchase() => HasMoney;
     public int ItemCountInCart => Products + Other;
     public int GetAllProductBoxCountInCart() => Products;
     public int ExcessItemsCount
@@ -319,13 +378,27 @@ sealed class MarketShoppingCart
     [MethodImpl(MethodImplOptions.NoInlining)]
     public void Purchase(bool tablet)
     {
-        if (HasMoney && !CartMaxed(false)) PurchaseNetwork(tablet);
+        if (!HasMoney || CartMaxed(false)) return;
+        FromTablet = tablet;
+        var items = new CartData(Products, Other);
+        Money.MoneyTransition(-ItemCountInCart, MoneyManager.TransitionType.SUPPLY_COSTS, true);
+        AfterDebit?.Invoke();
+        Delivery.Delivery(items);
+        Completed = true;
+        if (ClearOnPurchase) CleanCart();
+        AfterClean?.Invoke();
     }
     [MethodImpl(MethodImplOptions.NoInlining)]
     public void PurchaseNetwork(bool tablet)
     {
         ++NetworkCalls;
         Completed = ItemCountInCart <= m_MaxItemCount;
+        if (ClearOnPurchase) CleanCart();
+    }
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public void CleanCart()
+    {
+        if (!IgnoreClean) Products = Other = 0;
     }
 }
 sealed class NetworkLimiter

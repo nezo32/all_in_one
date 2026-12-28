@@ -1,6 +1,7 @@
 extern alias unity;
 
 using System;
+using AllInOne.Core.Racks;
 using AllInOne.Mod.Network;
 using Photon.Pun;
 using unity::UnityEngine;
@@ -24,7 +25,7 @@ internal readonly record struct RackSection(int View, RackSize Size, Vector3 Cen
     public static bool Read(Rack rack, out RackSection section)
     {
         section = default;
-        if (!rack || !rack.isActiveAndEnabled || rack.IsPlacingMode || !rack.PlacingMode ||
+        if (!rack || rack.m_ID == XlRackSpec.Id || !rack.isActiveAndEnabled || rack.IsPlacingMode || !rack.PlacingMode ||
             rack.PlacingMode.IsPlacingMode || LiveId(rack) <= 0 ||
             rack.m_RackSlots is not { Length: > 0 } slots) return false;
         var placement = rack.PlacingMode;
@@ -58,7 +59,7 @@ internal readonly record struct RackSection(int View, RackSize Size, Vector3 Cen
         for (int i = 0; i < racks.Count; i++)
         {
             var rack = racks[i];
-            if (!rack || !rack.isActiveAndEnabled || rack.IsPlacingMode ||
+            if (!rack || rack.m_ID == XlRackSpec.Id || !rack.isActiveAndEnabled || rack.IsPlacingMode ||
                 LiveId(rack) <= 0 || rack.m_RackSlots is not { Length: > 0 } slots) continue;
             var root = rack.transform;
             var p = root.position;

@@ -399,3 +399,6 @@ using (var ui = new HiringScene(client: true, viewportHeight: 175, headerHeight:
     Check(ui.Scroll.content.anchoredPosition.y > 0 && ui.State.DailyBudget == 0, "Lost visible return to draft origin");
     Console.WriteLine("PASS host redraw keeps manual scroll, client draft and focus in a different window");
 }
+
+TwoPlayerHiringTests.Run();
+ComputerExitTests.Run();

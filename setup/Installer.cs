@@ -104,6 +104,37 @@ namespace AllInOne.Setup
             using (var stream = File.OpenRead(Local(Path.Combine(folder, file)))) return Digest(stream);
         }
 
+        // Keep in sync with update.ps1. Only a single explicit [General] enabled=true
+        // confirms the setting. Other sections and commented examples do not count.
+        private static string CheckDoorstop(string game, string ready)
+        {
+            string text = ReadText(Path.Combine(game, "doorstop_config.ini"));
+            if (string.IsNullOrWhiteSpace(text)) return "loaderEmpty";
+            bool general = false, seen = false;
+            string enabled = null;
+            using (var reader = new StringReader(text))
+            {
+                string raw;
+                while ((raw = reader.ReadLine()) != null)
+                {
+                    string line = raw.Trim();
+                    if (line.StartsWith("[", StringComparison.Ordinal))
+                    {
+                        general = Same.Equals(line, "[General]");
+                        if (general && seen) return "loaderUnknown";
+                        if (general) seen = true;
+                        continue;
+                    }
+                    int split = line.IndexOf('=');
+                    if (!general || split < 0 || !Same.Equals(line.Substring(0, split).Trim(), "enabled")) continue;
+                    if (enabled != null) return "loaderUnknown";
+                    enabled = line.Substring(split + 1).Trim();
+                }
+            }
+            if (Same.Equals(enabled, "true")) return ready;
+            return Same.Equals(enabled, "false") ? "loaderDisabled" : "loaderUnknown";
+        }
+
         internal static string Inspect(string game)
         {
             bool supported;
@@ -145,10 +176,12 @@ namespace AllInOne.Setup
                     return "conflict";
                 string mod = Hash(game, Plugins + @"\AllInOne.Mod.dll");
                 string core = Hash(game, Plugins + @"\AllInOne.Core.dll");
-                if (mod == "026B36BEB4D50FC709B99F3FADD5CC0E5D0C220C4FE953E5829E422600AC7A73" &&
-                    core == "1074415BE82FD417C73C44DD7AAAD8FA299F57A9C9E6729A819C58C7C059AD87") return "installed";
-                // Only complete, known pairs from RC6 through RC1 and the original 0.1.0 with Core 1.0.0.
-                if ((mod == "EA0D86BCDCB80F9256B723F990246C3B09A36542F739E29FE95B0702E665170C" &&
+                if (mod == "0F97AFE07D6C63DC10CABB7D10DC23C4580D21BC9B3F3E1C67669C4D9C001FA7" &&
+                    core == "D6E7C9966A90ACFA5B4DCA5AB1684EEFFA9452427A22B8F1D3890FB6382994A2") return CheckDoorstop(game, "installed");
+                // Only complete, known pairs from RC7 through RC1 and the original 0.1.0 with Core 1.0.0.
+                if ((mod == "026B36BEB4D50FC709B99F3FADD5CC0E5D0C220C4FE953E5829E422600AC7A73" &&
+                     core == "1074415BE82FD417C73C44DD7AAAD8FA299F57A9C9E6729A819C58C7C059AD87") ||
+                    (mod == "EA0D86BCDCB80F9256B723F990246C3B09A36542F739E29FE95B0702E665170C" &&
                      core == "1685F4795D6DAFD2B7DAE40DC4826C0FF9BCD67DD56FD74712322B9F4E84EF71") ||
                     (mod == "2DB19DF80C055FEBB1DC60829B3ECF84EC411C47A8A6DBCACCF29C092E75D734" &&
                      core == "67714EFC74F87E8070DBAF1CA2C618EFCD217FCC5C6D4B0890644D84C5675C22") ||
@@ -161,7 +194,7 @@ namespace AllInOne.Setup
                     (mod == "177BB73D8BFCF7DF22010AF805072C6949E9A8236EF587376D0C6386756DFB10" &&
                      core == "01748BD36B98C4877B8AE3FE916B5158FE34E67E51A9AF89649C6BC7916209F6") ||
                     (mod == "3C205E454D815DA556FCA4977CD9B70996751AA82A16E1012B1AC6BDEB110945" &&
-                     core == "3E92328BC25242511716E6B718F1D0D33B677F816B845E9F598BEB0B6B76067B")) return "update";
+                     core == "3E92328BC25242511716E6B718F1D0D33B677F816B845E9F598BEB0B6B76067B")) return CheckDoorstop(game, "update");
                 return "conflict";
             }
             catch (Exception) { return "conflict"; }

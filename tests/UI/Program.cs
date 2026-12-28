@@ -303,6 +303,19 @@ other.Exit();
 Check(!input.Current(prior) && !input.TryActivate(prior, 6), "Reset invalidates old callbacks immediately");
 Console.WriteLine("PASS frame guard, session identity, reset invalidation");
 
+var menuInput = new PanelInput();
+Check(menuInput.Control(10, true, false, false, false) == PanelControl.GamePause &&
+      menuInput.Control(11, false, true, true, true) == PanelControl.ResumeEscape &&
+      menuInput.Control(11, false, false, true, true) == PanelControl.ResumeEscape &&
+      menuInput.Control(12, false, false, false, true) == PanelControl.ResumeEscape &&
+      menuInput.Control(13, false, false, true, true) == PanelControl.Available,
+      "A lagging time scale or repeated callback leaked resume Escape or lost a fresh press");
+Check(menuInput.Control(14, true, false, false, false) == PanelControl.GamePause &&
+      menuInput.Control(15, false, false, false, false) == PanelControl.Available &&
+      menuInput.Control(16, false, false, true, true) == PanelControl.Available,
+      "Closing pause without Escape swallowed the next key");
+Console.WriteLine("PASS pause menu transitions with delayed time scale, held Escape and mouse resume");
+
 var waiting = new PanelNotices(false, null, null);
 const string failure = "Прогресс мода не записан. Проверьте доступ и сохраните игру ещё раз.";
 Check(waiting.Shop!.Contains("Синхронизация") && (waiting with { Notice = failure }).Shop == failure,

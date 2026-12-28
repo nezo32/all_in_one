@@ -42,6 +42,23 @@ namespace UnityEngine
     {
         public Vector3 position;
         public Vector3 lossyScale = new(1, 1, 1);
+        public bool QuarterTurn;
+        public Vector3 TransformPoint(Vector3 local)
+        {
+            var p = Vector3.Scale(local, lossyScale);
+            return position + (QuarterTurn ? new Vector3(p.z, p.y, -p.x) : p);
+        }
+        public Vector3 InverseTransformPoint(Vector3 world)
+        {
+            var p = world - position;
+            if (QuarterTurn) p = new Vector3(-p.z, p.y, p.x);
+            return new Vector3(p.x / lossyScale.x, p.y / lossyScale.y, p.z / lossyScale.z);
+        }
+    }
+    public readonly record struct Rect(float x, float y, float width, float height)
+    {
+        public static implicit operator Rect((float Width, float Height) size) =>
+            new(-size.Width / 2, -size.Height / 2, size.Width, size.Height);
     }
     public class Collider : Object { }
     public class BoxCollider(Transform root) : Collider

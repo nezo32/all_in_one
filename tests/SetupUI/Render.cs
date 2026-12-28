@@ -18,7 +18,7 @@ namespace AllInOne.Setup
         internal const string Game = @"D:\SteamLibrary\steamapps\common\Supermarket Simulator";
         internal const string LongGame = @"F:\Игры и приложения\Библиотека Steam\Российские игры и симуляторы\steamapps\common\Supermarket Simulator";
         internal static string[] Games = { Game };
-        internal static string State;
+        internal static string State, AfterRun;
         internal static bool Fail;
         internal static bool RecoveryAvailable;
         internal static readonly ManualResetEvent Complete = new ManualResetEvent(false);
@@ -34,12 +34,13 @@ namespace AllInOne.Setup
             Operation = action;
             progress("Проверяем установленные файлы…");
             if (!Complete.WaitOne(5000)) throw new TimeoutException();
+            if (AfterRun != null) State = AfterRun;
             if (Fail && action == "rollback")
                 throw new Exception("Не удалось завершить откат. Проверьте файлы игры и резервную копию.");
             if (Fail)
                 throw new Exception("Не удалось записать файлы.\r\nПроверьте права на запись в папку игры и профиль Windows.\r\nЗакройте другие установщики и повторите попытку.");
-            RecoveryAvailable = false;
-            State = action == "rollback" ? "install" : "installed";
+            RecoveryAvailable = action != "rollback";
+            State = AfterRun ?? (action == "rollback" ? "install" : "installed");
             return action == "rollback" ? "Последнее изменение мода отменено. Сохранения игры остались на месте."
                 : action == "install" ? "Мод установлен и проверен." : "Мод обновлён и проверен.";
         }
@@ -118,6 +119,7 @@ namespace AllInOne.Setup
                 form.MinimumSize = Size.Empty;
                 form.ClientSize = new Size(620 * scale / 100, 360 * scale / 100);
                 Installer.State = "install";
+                Installer.AfterRun = null;
                 Installer.Games = games;
                 Installer.Fail = false;
                 Installer.RecoveryAvailable = false;
@@ -131,14 +133,26 @@ namespace AllInOne.Setup
                 var path = controls.OfType<ComboBox>().Single();
                 var status = controls.OfType<TextBox>().Single();
                 var bar = controls.OfType<ProgressBar>().Single();
-                Require(controls.OfType<Label>().Any(c => c.Text == "All In One 1.0.0-rc.7"), "Candidate version");
+                Require(controls.OfType<Label>().Any(c => c.Text == "All In One 1.0.0-rc.8"), "Candidate version");
 
                 void CheckBackupWarning(bool beforeUpdate)
                 {
                     Require(status.Text.Contains(beforeUpdate ? "До обновления" : "Откат меняет только файлы мода") &&
                         status.Text.Contains("магазина и папки AllInOne из сохранений") &&
-                        status.Text.Contains(beforeUpdate ? "Всем игрокам нужна RC7" : "до RC7") &&
+                        status.Text.Contains(beforeUpdate ? "Всем игрокам нужна RC8" : "до RC8") &&
+                        (!beforeUpdate || status.Text.Contains("Старые версии не прочитают снимок с расширенной зоной выгрузки")) &&
                         status.ScrollBars == ScrollBars.None, "Visible backup warning");
+                }
+
+                void CheckLoader(string state, bool receipt)
+                {
+                    string reason = state == "loaderEmpty" ? "Файл doorstop_config.ini пуст" :
+                        state == "loaderDisabled" ? "Загрузчик BepInEx отключён" : "Не удалось проверить загрузчик BepInEx";
+                    Require(primary.Text == "Проверить" && path.Enabled && rollback.Visible == receipt &&
+                        status.Text.Contains(reason) && status.Text.Contains("doorstop_config.ini") &&
+                        status.Text.Contains(state == "loaderEmpty" ? "be.794" : "enabled=true в разделе [General]") &&
+                        !status.Text.Contains("установлен") && !status.Text.Contains("обновлён") &&
+                        status.ScrollBars == ScrollBars.None, state + " diagnosis and actions");
                 }
 
                 void Save(string name)
@@ -204,6 +218,45 @@ namespace AllInOne.Setup
                 await Ready();
                 Require(Installer.Operation == "rollback" && status.Text.Contains("отменено"), "Rollback");
                 Save("rollback");
+                foreach (var state in new[] { "loaderDisabled", "loaderEmpty", "loaderUnknown" })
+                {
+                    int calls = Installer.Calls;
+                    Installer.State = state;
+                    path.Text = path.Text == Installer.Game ? Installer.LongGame : Installer.Game;
+                    await Ready();
+                    CheckLoader(state, false);
+                    Save(state);
+                    primary.PerformClick();
+                    await Ready();
+                    Require(Installer.Calls == calls, "Recheck without mutation");
+                    Installer.State = "update";
+                    primary.PerformClick();
+                    await Ready();
+                    Require(primary.Text == "Обновить" && Installer.Calls == calls, "Repair and recheck");
+                    CheckBackupWarning(true);
+
+                    // A fresh diagnosis supersedes the obsolete success from the file operation.
+                    Installer.AfterRun = state;
+                    primary.PerformClick();
+                    await Ready();
+                    CheckLoader(state, true);
+                    Save(state + "-after-update");
+                    rollback.PerformClick();
+                    Require(form.CancelButton == rollback && primary.Text == "Откатить" &&
+                        rollback.Text == "Отмена" && !path.Enabled, "Loader rollback confirmation");
+                    CheckBackupWarning(false);
+                    rollback.PerformClick();
+                    await Ready();
+                    CheckLoader(state, true);
+                    Require(Installer.Calls == calls + 1, "Cancelled rollback");
+                    rollback.PerformClick();
+                    primary.PerformClick();
+                    await Ready();
+                    CheckLoader(state, false);
+                    Require(Installer.Calls == calls + 2 && status.Text.Contains("отменено"), "Loader rollback result");
+                    Save(state + "-rollback");
+                    Installer.AfterRun = null;
+                }
                 foreach (var state in new[] { "invalid", "conflict", "running", "update" })
                 {
                     Installer.State = state;
@@ -260,6 +313,9 @@ namespace AllInOne.Setup
                 primary.PerformClick();
                 await Ready();
                 Require(Installer.Operation == "update" && status.Text.Contains("Проверьте права"), "Failure");
+                Require(status.Text.Contains("До обновления") && status.Text.Contains("Всем игрокам нужна RC8") &&
+                    status.Text.Contains("снимок с расширенной зоной") && status.ScrollBars == ScrollBars.None,
+                    "Failed update retains backup warning");
                 Save("error");
                 Installer.Fail = false;
                 primary.PerformClick();

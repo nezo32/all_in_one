@@ -8,6 +8,13 @@ using UnityEngine;
 using UnityEngine.UI;
 using __Project__.Scripts.Computer;
 
+public sealed class EscapeMenuManager
+{
+    public static readonly EscapeMenuManager Instance = new();
+    public static bool HasInstance = true;
+    public bool IsPauseMenuOpened;
+}
+
 namespace __Project__.Scripts.Computer.Management.Hiring_Tab
 {
     public sealed class ListPanel : UnityEngine.Object { public RectTransform m_Content = null!; }
@@ -39,11 +46,16 @@ namespace __Project__.Scripts.Computer
     {
         public static readonly PlayerManager Instance = new();
         public static bool HasInstance => true;
-        public Player LocalPlayer = null!;
+        public PlayerInstance LocalPlayer = null!;
     }
-    public sealed class Player : UnityEngine.Object
+    public sealed class PlayerInstance : UnityEngine.Object
     {
         public ComputerInteraction ComputerInteraction = null!, CurrentInteraction = null!;
+        public void OnDayFinished()
+        {
+            HarmonyLib.Harmony.DayPrefix?.Invoke(this);
+            ComputerInteraction.OnCancel();
+        }
     }
     public sealed class ComputerInteraction : UnityEngine.Object
     {
@@ -58,7 +70,7 @@ namespace __Project__.Scripts.Computer
     public sealed class Computer : Component
     {
         public bool m_IsOpen, OpenPC, IsInPlacingMode;
-        public Player OccupiedPlayer = null!;
+        public PlayerInstance OccupiedPlayer = null!;
         public GameObject m_ComputerScreen = null!;
         public Canvas m_DesktopCanvas = null!;
         public NetworkComputer NetworkComputer = null!;
@@ -91,15 +103,18 @@ namespace HarmonyLib
     {
         public Harmony(string id) { }
         public static Func<ComputerInteraction, bool>? Prefix;
+        public static Action<PlayerInstance>? DayPrefix;
         public MethodInfo Patch(MethodInfo target, HarmonyMethod prefix)
         {
-            if (target != typeof(ComputerInteraction).GetMethod(nameof(ComputerInteraction.OnCancel)))
-                throw new InvalidOperationException("Wrong prefix target");
-            Prefix = prefix.Type.GetMethod(prefix.Name, BindingFlags.Static | BindingFlags.NonPublic)!
-                .CreateDelegate<Func<ComputerInteraction, bool>>();
+            var handler = prefix.Type.GetMethod(prefix.Name, BindingFlags.Static | BindingFlags.NonPublic)!;
+            if (target == typeof(PlayerInstance).GetMethod(nameof(PlayerInstance.OnDayFinished)))
+                DayPrefix = handler.CreateDelegate<Action<PlayerInstance>>();
+            else if (target == typeof(ComputerInteraction).GetMethod(nameof(ComputerInteraction.OnCancel)))
+                Prefix = handler.CreateDelegate<Func<ComputerInteraction, bool>>();
+            else throw new InvalidOperationException("Wrong prefix target");
             return target;
         }
-        public void UnpatchSelf() => Prefix = null;
+        public void UnpatchSelf() { Prefix = null; DayPrefix = null; }
     }
 }
 
@@ -150,10 +165,17 @@ namespace AllInOne.Mod.Network
         public int Packets => sent.Count;
         public void Join() => Enter(actor, 1);
         public void Exit() => Leave();
-        public void FlushTo(PhotonBridge other)
+        public void FlushTo(PhotonBridge other) => other.Process(actor, Drain());
+        public byte[][] Drain()
         {
-            while (sent.TryDequeue(out var packet)) other.Receive(actor, packet);
-            other.Tick();
+            var packets = sent.ToArray();
+            sent.Clear();
+            return packets;
+        }
+        public void Process(int sender, byte[][] packets)
+        {
+            foreach (var packet in packets) Receive(sender, packet);
+            Tick();
         }
         public void Process() => Tick();
         protected override bool IsMember(int id) => id is 1 or 2;

@@ -17,6 +17,7 @@ internal sealed partial class StreetSurvey
     private readonly NavMeshPath path = new();
     private readonly Il2CppReferenceArray<Collider> overlaps = new(1);
     private readonly List<(Bounds Box, Bounds Front, Bounds Back)> occupied = new();
+    private readonly List<BoxData> outsideInventory = new();
     private readonly Dictionary<BoxSize, Bounds> shapes = new();
     private float side, height;
     private int outside, floor, blocked, route, cutOff;
@@ -30,12 +31,10 @@ internal sealed partial class StreetSurvey
     }
 
     public static StreetSurvey? Read(DeliveryManager manager, CartData cart, DeliveryManifest manifest,
-        out string reason)
+        out string reason, bool native = false, IEnumerable<Box>? pending = null)
     {
-        // Only SpawnNetworkBox accepts this plan. In a native store the
-        // original Delivery still runs and the checkout observer stays active.
-        reason = "No network box generator for delivery placement";
-        if (!NetworkObjectGenerator.HasInstance) return null;
+        reason = "No box generator for delivery placement";
+        if (native ? !BoxGenerator.HasInstance : !NetworkObjectGenerator.HasInstance) return null;
         reason = "Delivery marker, street, inventory or catalog unavailable";
         if (!manager.m_DeliveryPosition || !StorageStreet.HasInstance || !IDManager.HasInstance ||
             !InventoryManager.HasInstance) return null;
@@ -66,9 +65,14 @@ internal sealed partial class StreetSurvey
             if (!manifest.Add(line.FirstItemID, line.FirstItemCount, product.ProductAmountOnPurchase,
                     (int)size)) return null;
             if (!survey.Measure(size, out reason)) return null;
-            var extent = survey.shapes[size].size;
+            var shape = survey.shapes[size];
+            var extent = shape.size;
             // Enclose every yaw the game may choose for the incoming batch.
             survey.side = Math.Max(survey.side, MathF.Sqrt(extent.x * extent.x + extent.z * extent.z) + .08f);
+            // Restockers test transform.position, which need not be at the
+            // collider centre. Include the pivot at every possible yaw.
+            var pivot = shape.center;
+            survey.side = Math.Max(survey.side, 2 * MathF.Sqrt(pivot.x * pivot.x + pivot.z * pivot.z) + .08f);
             survey.height = Math.Max(survey.height, extent.y);
         }
 
@@ -87,6 +91,16 @@ internal sealed partial class StreetSurvey
             if (!Valid(bounds.size) || !float.IsFinite(bounds.center.sqrMagnitude)) return null;
             survey.Occupy(bounds);
         }
+        if (pending != null)
+            foreach (var box in pending)
+            {
+                if (!box || box.Data == null) return null;
+                if (!registered.Add(box.Data.UID)) continue;
+                manifest.Existing(box.Data.UID);
+                var bounds = box.Bounds;
+                if (!Valid(bounds.size) || !float.IsFinite(bounds.center.sqrMagnitude)) return null;
+                survey.Occupy(bounds);
+            }
         // Inventory can know the spawn transform before either StorageStreet or
         // physics registers a box. A live street bound wins over stale save data.
         var loose = InventoryManager.Instance.Boxes;
@@ -104,21 +118,32 @@ internal sealed partial class StreetSurvey
             if (pose == null) return null;
             Vector3 position = pose.Position;
             if (!float.IsFinite(position.sqrMagnitude)) return null;
-            if (!survey.street.IsWithinRestockableArea(position)) continue;
-            Quaternion rotation = pose.Rotation;
-            if (!(MathF.Abs(Quaternion.Dot(rotation, rotation) - 1) <= .00001f)) return null;
-            if (!survey.Measure(data.Size, out reason)) return null;
-            var shape = survey.shapes[data.Size];
-            var size = shape.size;
-            static Vector3 Abs(Vector3 v) => new(MathF.Abs(v.x), MathF.Abs(v.y), MathF.Abs(v.z));
-            var rotated = Abs(rotation * new Vector3(size.x, 0, 0)) +
-                Abs(rotation * new Vector3(0, size.y, 0)) + Abs(rotation * new Vector3(0, 0, size.z));
-            var bounds = new Bounds(position + rotation * shape.center, rotated);
-            reason = "Invalid pending inventory box bounds";
-            if (!Valid(bounds.size) || !float.IsFinite(bounds.center.sqrMagnitude)) return null;
-            survey.Occupy(bounds);
+            if (!survey.street.IsWithinRestockableArea(position))
+                survey.outsideInventory.Add(data);
+            else if (!survey.OccupyInventory(data, out reason)) return null;
         }
         return survey;
+    }
+
+    private bool OccupyInventory(BoxData data, out string reason)
+    {
+        reason = "Invalid pending inventory box transform";
+        var pose = data.Transform;
+        if (pose == null) return false;
+        Quaternion rotation = pose.Rotation;
+        if (!(MathF.Abs(Quaternion.Dot(rotation, rotation) - 1) <= .00001f)) return false;
+        if (!Measure(data.Size, out reason)) return false;
+        var shape = shapes[data.Size];
+        var size = shape.size;
+        static Vector3 Abs(Vector3 v) => new(MathF.Abs(v.x), MathF.Abs(v.y), MathF.Abs(v.z));
+        var rotated = Abs(rotation * new Vector3(size.x, 0, 0)) +
+            Abs(rotation * new Vector3(0, size.y, 0)) + Abs(rotation * new Vector3(0, 0, size.z));
+        Vector3 position = pose.Position;
+        var bounds = new Bounds(position + rotation * shape.center, rotated);
+        reason = "Invalid pending inventory box bounds";
+        if (!Valid(bounds.size) || !float.IsFinite(bounds.center.sqrMagnitude)) return false;
+        Occupy(bounds);
+        return true;
     }
 
     private void Occupy(Bounds bounds)
@@ -200,7 +225,7 @@ internal sealed partial class StreetSurvey
     private static bool Valid(Vector3 size) => size.x > 0 && size.y > 0 && size.z > 0 &&
         float.IsFinite(size.sqrMagnitude);
 
-    public Landing[]? Plan(int count, out string reason)
+    public Landing[]? Plan(int count, out string reason, StreetBoundary? boundary = null)
     {
         reason = $"Delivery of {count} boxes exceeds the {DeliverySurvey.MaxCells}-cell survey budget";
         if (count > DeliverySurvey.MaxCells) return null;
@@ -213,13 +238,22 @@ internal sealed partial class StreetSurvey
         int rows = checked(1 + 2 * (int)MathF.Ceiling(MathF.Abs(area.height) /
             (side + DeliverySurvey.AisleMm / 1000f)));
         var prior = PriorGrid(width, area.width, area.height, out var markerGrid);
+        // Reserve part of the same work budget for probing beyond a full
+        // street. A normal fit never calibrates or writes the rectangle.
+        int budget = boundary == null ? DeliverySurvey.MaxCells :
+            Math.Max(count, DeliverySurvey.MaxCells * 3 / 4);
         var result = DeliverySurvey.Plan(count, width, columns, rows, Inspect, out int probes,
-            out int best, Accessible, prior, RetryShifts(width, area.width, area.height, prior, markerGrid));
+            out int best, Accessible, prior, RetryShifts(width, area.width, area.height, prior, markerGrid),
+            budget);
+        string? expansionFailure = null;
+        if (result == null && boundary != null && count <= DeliverySurvey.MaxCells - probes)
+            result = Expand(boundary, count, width, prior, ref probes, ref best, out expansionFailure);
         if (result == null)
         {
             var limit = probes == DeliverySurvey.MaxCells ? " (survey budget reached)" : "";
             reason = $"Delivery layout incomplete: best={best}/{count}, probes={probes}{limit}, " +
-                $"outside={outside}, floor={floor}, blocked={blocked}, route={route}, cutOff={cutOff}";
+                $"outside={outside}, floor={floor}, blocked={blocked}, route={route}, cutOff={cutOff}" +
+                (expansionFailure == null ? "" : $", {expansionFailure}");
         }
         return result;
     }
@@ -318,7 +352,7 @@ internal sealed partial class StreetSurvey
     private Landing? Inspect(int x, int z)
     {
         var spot = origin + new Vector3(x * .001f, 0, z * .001f);
-        if (!street.IsWithinRestockableArea(spot)) { ++outside; return null; }
+        if (!Inside(spot)) { ++outside; return null; }
         float radius = side / 2;
         // Do not use the top of another box, a vehicle, a step or a void as ground.
         if (!Floor(spot, out var ground)) { ++floor; return null; }
@@ -326,7 +360,7 @@ internal sealed partial class StreetSurvey
         for (int dz = -1; dz <= 1; dz += 2)
         {
             var corner = spot + new Vector3(dx * radius, 0, dz * radius);
-            if (!street.IsWithinRestockableArea(corner)) { ++outside; return null; }
+            if (!Inside(corner)) { ++outside; return null; }
             if (!Floor(corner, out var y) || MathF.Abs(y - ground) > .012f) { ++floor; return null; }
         }
         spot.y = ground;

@@ -78,8 +78,14 @@ internal sealed class StaffAvatar : IDisposable
         }
     }
 
+    // A work command can arrive after the last model tick and before the
+    // agent loses its NavMesh. Keep that action with the last safe position.
+    public Placement? Preserve(Placement? last) => Current ??
+        (last is { } valid && navigation != null
+            ? valid with { Idle = navigation.Idle, Carrying = carrying, Gesture = gesture } : null);
+
     public StaffAvatar(EmployeeRole role, Clerk prefab, Vector3 start, bool authoritative, Action<string> log,
-        Placement? previous = null)
+        Placement? previous = null, StaffAvatar? other = null)
     {
         this.role = role;
         this.log = log;
@@ -98,6 +104,8 @@ internal sealed class StaffAvatar : IDisposable
             if (authoritative)
                 navigation = new StaffNavigation(root, prefab, previous?.Home ?? start, role, previous?.Idle ?? true);
             root.SetActive(true);
+            if (navigation is { Ready: false } && previous is { } lost)
+                navigation.Recover(root, prefab, other, lost.Position, lost.Rotation);
             if (!Alive) throw new InvalidOperationException("Staff model or navigation unavailable.");
             try
             {

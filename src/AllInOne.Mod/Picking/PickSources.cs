@@ -55,12 +55,16 @@ internal sealed class PickSources
     public (long Shelf, long Warehouse) Observe(int id)
     {
         long shelf = 0, warehouse = 0;
+        // IL2CPP can return multiple wrappers for one live slot. Different
+        // slots may share the same approach, and stock changes between scans.
+        var seen = new HashSet<IntPtr>();
         var displays = new Shelves();
         DisplayManager.Instance.GetDisplaySlots(id, true, displays);
         for (int i = 0; i < displays.Count; ++i)
         {
             var slot = displays[i];
-            if (!slot || !slot.HasProduct || slot.ProductID != id || slot.ProductCount <= 0) continue;
+            if (!slot || !seen.Add(slot.Pointer) || !slot.HasProduct || slot.ProductID != id || slot.ProductCount <= 0)
+                continue;
             if (!Available(slot))
             {
                 Blocked.Add(id);
@@ -73,13 +77,15 @@ internal sealed class PickSources
 
         var slots = RackManager.Instance.GetAllRackslots(id);
         if (slots == null) return (shelf, 0);
+        seen.Clear();
         for (int i = 0; i < slots.Count; ++i)
         {
             var slot = slots[i];
+            if (!slot || !seen.Add(slot.Pointer)) continue;
             int count = Available(slot, id);
             if (count <= 0)
             {
-                if (slot && slot.HasProduct && slot.Data.ProductID == id) Blocked.Add(id);
+                if (slot.HasProduct && slot.Data.ProductID == id) Blocked.Add(id);
                 continue;
             }
             if (!Reachable(id, slot.Pointer, slot.m_InteractionPosition)) continue;

@@ -19,6 +19,9 @@ $release = Join-Path $package $relative
 $script = Join-Path $package 'scripts/update.ps1'
 $backups = Join-Path $root 'backups'
 $sums = Join-Path $package 'SHA256SUMS.txt'
+$ini = Join-Path $game 'doorstop_config.ini'
+$enabled = "[General]`r`nenabled = true`r`n[UnityMono]`r`ndebug_enabled = false`r`n"
+$disabled = "[General]`nenabled = false`n[Other]`nenabled = true`n"
 $params = @{ GamePath = $game; BackupRoot = $backups }
 $plugins = 'AllInOne.Mod.dll', 'AllInOne.Core.dll'
 $mod = $plugins[0]
@@ -92,6 +95,7 @@ try {
         $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName("$game/$name"))
         [IO.File]::WriteAllText("$game/$name", "Fixture $name")
     }
+    [IO.File]::WriteAllText($ini, $enabled)
     $prior = @{}
     foreach ($dll in $plugins) {
         [IO.File]::Copy("$ReleasePath/$dll", "$release/$dll")
@@ -136,6 +140,14 @@ try {
     [IO.File]::WriteAllText("$game/dotnet/coreclr.dll", '')
     Assert-Rejected { & $script @params } 'SHA-256 mismatch'
     [IO.File]::WriteAllText("$game/dotnet/coreclr.dll", 'Fixture dotnet/coreclr.dll')
+    foreach ($content in '', $disabled, '[General]', "[General]`n; enabled=true", "[Other]`nenabled=true",
+             "[General]`nenabled=", "[General]`nenabled=true`nenabled=false", "[General]`n[General]`nenabled=true") {
+        [IO.File]::WriteAllText($ini, $content)
+        $unchangedIni = Get-GameFiles
+        Assert-Rejected { & $script @params } 'doorstop_config.ini'
+        Assert-True ((Get-GameFiles) -eq $unchangedIni -and !(Test-Path -LiteralPath $backups)) 'invalid loader leaves INI and DLLs untouched before snapshot'
+    }
+    [IO.File]::WriteAllText($ini, $enabled)
     foreach ($dll in $plugins) {
         $bytes = [IO.File]::ReadAllBytes("$target/$dll")
         [IO.File]::AppendAllText("$target/$dll", 'external edit')
@@ -169,7 +181,7 @@ try {
     Assert-True ((Get-GameFiles) -eq $initial) 'automatic rollback on second file failure'
 
     $update = & $script @params -WarningVariable notices
-    Assert-True ("$notices" -match 'AllInOne.*separately.*AIOS v2.*All players need RC7.*protocol 3') 'warn about separate save backup and protocol before playing'
+    Assert-True ("$notices" -match 'AllInOne.*separately.*AIOS v2.*AIOS v3 for an expanded delivery area.*Older versions cannot read v3.*All players need RC8.*protocol 3') 'warn about separate save backup, expanded delivery area and protocol before playing'
     $read = @{ GamePath = $game; ManifestHash = $update.ManifestHash }
     $backup = $update.Backup
     $entries = @(Get-ChildItem -LiteralPath $backup -Force -Recurse -Name)
@@ -182,6 +194,14 @@ try {
     $first = Get-GameFiles
     $verified = & $script @read -Verify $backup
     Assert-True ($verified.Action -eq 'Verify') 'verify installed pair'
+    foreach ($content in '', $disabled, '[General]') {
+        [IO.File]::WriteAllText($ini, $content)
+        $unchangedIni = Get-GameFiles
+        Assert-Rejected { & $script @read -Verify $backup } 'doorstop_config.ini'
+        Assert-True ((Get-GameFiles) -eq $unchangedIni) 'invalid loader cannot pass verification or change files'
+    }
+    [IO.File]::WriteAllText($ini, $enabled)
+    $null = & $script @read -Verify $backup
     Assert-Rejected { & $script @params } 'Unsupported installed plugin pair'
     Assert-True ((Get-GameFiles) -eq $first) 'current candidate cannot be updated onto itself'
     foreach ($content in '', 'external edit') {
@@ -220,8 +240,11 @@ try {
     try { Assert-Rejected { & $script @read -Rollback $backup } 'Move' }
     finally { $lock.Dispose() }
     Assert-Rejected { & $script @read -Verify $backup } 'SHA-256 mismatch'
+    [IO.File]::WriteAllText($ini, $disabled)
     $null = & $script @read -Rollback $backup -WarningVariable notices
-    Assert-True ("$notices" -match 'separate backup.*AllInOne.*pre-RC7') 'warn that rollback needs a separate pre-RC7 save backup'
+    Assert-True ("$notices" -match 'separate backup.*AllInOne.*pre-RC8') 'warn that rollback needs a separate pre-RC8 save backup'
+    Assert-True ([IO.File]::ReadAllText($ini) -ceq $disabled) 'rollback preserves disabled loader'
+    [IO.File]::WriteAllText($ini, $enabled)
     $null = & $script @read -Rollback $backup
     Assert-True ((Get-GameFiles -ExcludePair) -eq $edited) 'settings, save and sidecars edited after update survive rollback'
     foreach ($file in $edits) { [IO.File]::WriteAllText("$game/$file", "Fixture $file") }

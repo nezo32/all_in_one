@@ -39,29 +39,58 @@ internal sealed class StaffNavigation
         return height > 0 && float.IsFinite(height) ? height : 1.8f;
     }
 
-    public static bool TryHome(EmployeeRole role, Clerk prefab, StaffAvatar? other, out Vector3 home)
+    // Furniture may invalidate an old position even though the same agent
+    // can bind elsewhere. Reuse the one uncommitted model, never an actor
+    // already walking a route or a client replica.
+    public void Recover(GameObject root, Clerk prefab, StaffAvatar? other, Vector3 rejected, Quaternion rotation)
+    {
+        bool Bind(Vector3 point)
+        {
+            if (Vector3.Distance(point, rejected) < .05f) return false;
+            root.SetActive(false);
+            root.transform.SetPositionAndRotation(point, rotation);
+            root.SetActive(true);
+            return Ready;
+        }
+        if (!FindHome(role, prefab, other, out var home, Bind, out station)) return;
+        Home = home;
+        // Do not immediately turn toward the station or recompute the same
+        // rejected side when restoring an idle worker.
+        returnAt = Time.time + 1;
+    }
+
+    public static bool TryHome(EmployeeRole role, Clerk prefab, StaffAvatar? other, out Vector3 home) =>
+        FindHome(role, prefab, other, out home, null, out _);
+
+    private static bool FindHome(EmployeeRole role, Clerk prefab, StaffAvatar? other, out Vector3 home,
+        Func<Vector3, bool>? bind, out StaffStation? workstation)
     {
         home = default;
+        workstation = null;
         if (!prefab || !EmployeeManager.HasInstance) return false;
         var agent = Source(prefab);
         if (!agent || agent.areaMask == 0) return false;
         var station = StaffStation.Find(role);
-        if (station is { } site && TryNearby(site.Point, site.Yaw, site, agent.radius, agent.areaMask, other, out home))
+        if (station is { } site &&
+            TryNearby(site.Point, site.Yaw, site, agent.radius, agent.areaMask, other, out home, bind))
+        {
+            workstation = site;
             return true;
+        }
         // A PC can still be in placement mode when the shop is loaded.
         // Use a free spot off the vanilla posts and walk over when ready.
         var posts = EmployeeManager.Instance.m_RestockerSpawnPositions;
         for (int i = 0; posts != null && i < posts.Length; ++i)
         {
             var post = posts[(i + (int)role) % posts.Length];
-            if (post && TryNearby(post.position, (int)role * 180, station, agent.radius, agent.areaMask, other, out home))
+            if (post && TryNearby(post.position, (int)role * 180, station, agent.radius, agent.areaMask, other, out home, bind))
                 return true;
         }
         return false;
     }
 
     private static bool TryNearby(Vector3 centre, float yaw, StaffStation? station,
-        float radius, int areaMask, StaffAvatar? other, out Vector3 home)
+        float radius, int areaMask, StaffAvatar? other, out Vector3 home, Func<Vector3, bool>? bind = null)
     {
         home = default;
         // The Steam IL2CPP build retains the int overloads. The filter overload
@@ -98,7 +127,8 @@ internal sealed class StaffNavigation
             if (!NavMesh.SamplePosition(anchor.position + offset, out var hit, .65f, areaMask) ||
                 !Free(hit.position) || !NavMesh.CalculatePath(anchor.position, hit.position, areaMask, path) ||
                 path.status != NavMeshPathStatus.PathComplete ||
-                (station?.Point == centre && path.corners is not { Length: 2 })) continue;
+                (station?.Point == centre && path.corners is not { Length: 2 }) ||
+                (bind != null && !bind(hit.position))) continue;
             home = hit.position;
             return true;
         }

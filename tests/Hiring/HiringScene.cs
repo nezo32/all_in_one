@@ -19,7 +19,9 @@ internal sealed class HiringScene : IDisposable
     public readonly ScrollRect Scroll;
     public readonly RectTransform Original;
     public readonly RectTransform Header, Strip;
-    public readonly PhotonBridge Local, Host;
+    public readonly PhotonBridge Local;
+    private readonly PhotonBridge? host;
+    public PhotonBridge Host => host ?? throw new InvalidOperationException("Host runs in another context");
     public readonly List<SessionCommand> StaffActions = new();
     public SessionSnapshot State => Host.Current!.Value;
     private readonly ShopPanel panel;
@@ -27,9 +29,11 @@ internal sealed class HiringScene : IDisposable
     private readonly List<string> errors = new();
 
     public HiringScene(bool client = false, ShopState? saved = null, float viewportHeight = 424,
-        float headerHeight = 110, bool noHeaderSpace = false)
+        float headerHeight = 110, bool noHeaderSpace = false, PhotonBridge? connection = null)
     {
         Time.timeScale = 1;
+        EscapeMenuManager.HasInstance = true;
+        EscapeMenuManager.Instance.IsPauseMenuOpened = false;
         EventSystem.current = new();
         var pc = screen.AddComponent<Computer>();
         pc.m_IsOpen = true;
@@ -41,7 +45,7 @@ internal sealed class HiringScene : IDisposable
                 .gameObject.AddComponent<TextMeshProUGUI>();
         Interaction.CurrentComputer = pc;
         PlayerManager.Instance.LocalPlayer = pc.OccupiedPlayer =
-            new Player { ComputerInteraction = Interaction, CurrentInteraction = Interaction };
+            new PlayerInstance { ComputerInteraction = Interaction, CurrentInteraction = Interaction };
 
         var tab = screen.AddComponent<HiringTab>();
         Header = PanelView.Node(screen.transform, "Header mask", 190, 106, 995, headerHeight);
@@ -65,14 +69,17 @@ internal sealed class HiringScene : IDisposable
         Original = Scroll.content = PanelView.Node(Scroll.viewport, "Guards", 0, -600, 975, 1024);
         tab.m_Lists[6] = new ListPanel { m_Content = Original };
 
-        Host = new PhotonBridge(1, () => SessionHost.Restore(saved, command =>
+        if (connection == null)
         {
-            StaffActions.Add(command);
-            return CommandResult.Applied;
-        }));
-        Host.Join();
-        Local = client ? new PhotonBridge(2, () => throw new InvalidOperationException("Client became host")) : Host;
-        if (client) Local.Join();
+            host = new PhotonBridge(1, () => SessionHost.Restore(saved, command =>
+            {
+                StaffActions.Add(command);
+                return CommandResult.Applied;
+            }));
+            host.Join();
+        }
+        Local = connection ?? (client ? new PhotonBridge(2, () => throw new InvalidOperationException("Client became host")) : Host);
+        if (Local != host) Local.Join();
         panel = new ShopPanel(Local, Log, () => null, () => null);
         Frame();
         Check(HarmonyLib.Harmony.Prefix != null, "OnCancel prefix was not installed");
@@ -149,7 +156,7 @@ internal sealed class HiringScene : IDisposable
     public void Dispose()
     {
         panel.Dispose();
-        Check(HarmonyLib.Harmony.Prefix == null && Scroll.content == Original &&
+        Check(HarmonyLib.Harmony.Prefix == null && HarmonyLib.Harmony.DayPrefix == null && Scroll.content == Original &&
             Original.anchoredPosition.y == 600 && Original.gameObject.activeInHierarchy &&
             Scroll.movementType == ScrollRect.MovementType.Elastic && Active<Button>().Count() == 8,
             "Native list, callbacks or scroll were not restored");

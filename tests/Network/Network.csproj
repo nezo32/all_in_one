@@ -8,5 +8,6 @@
   <ItemGroup>
     <ProjectReference Include="../../src/AllInOne.Core/AllInOne.Core.csproj" />
     <Compile Include="../../src/AllInOne.Mod/Network/*.cs" Link="%(Filename)%(Extension)" />
+    <Compile Include="../../src/AllInOne.Mod/Delivery/DeliveryArea.cs" Link="DeliveryArea.cs" />
   </ItemGroup>
 </Project>

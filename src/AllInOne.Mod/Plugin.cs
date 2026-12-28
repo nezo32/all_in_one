@@ -57,6 +57,7 @@ public sealed class Plugin : BasePlugin
         {
             SetPurchaseGuard(static () => false);
             detach = GameLoop.Attach(this, message => Log.LogWarning(message));
+            StreetOccupancy.Adjust = static registered => Delivery.DeliveryController.CorrectStreetCount(registered);
             Log.LogInfo("All In One game loop attached.");
         }
         catch (Exception error)
@@ -94,6 +95,7 @@ public sealed class Plugin : BasePlugin
     public void RestoreLocalLimits()
     {
         synchronized = null;
+        limits?.ResetPurchases();
         limits?.Update(LocalLimits());
     }
 
@@ -101,6 +103,7 @@ public sealed class Plugin : BasePlugin
     {
         var release = detach;
         detach = null;
+        StreetOccupancy.Adjust = null;
         bool success = true;
         try { release?.Invoke(); }
         catch (Exception error)
