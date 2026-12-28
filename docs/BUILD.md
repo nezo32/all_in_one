@@ -63,6 +63,34 @@ pwsh -NoProfile -File tests/SetupUI/Render.ps1
 
 Первый стенд сверяет EXE с суммой и проверяет операции на тестовой сборке с искусственными файлами игры. Для дополнительной проверки перехода с 0.1.0 передайте каталог с прежней парой DLL через `-LegacyDirectory`. Второй стенд проверяет логику установщика, включая отключённый или пустой `doorstop_config.ini`. Для нестандартного кэша передайте ему `-LoaderZip` и `-PowerShellZip` с путями к обоим архивам. Третий проверяет окно на тестовых данных и сохраняет изображения в `tests/SetupUI/bin`. Ожидаемый код завершения каждого скрипта — 0.
 
+## Сборка деинсталлятора
+
+Для сборки нужны Windows x64, PowerShell 7.3+ x64, .NET SDK с Roslyn и .NET Framework 4.8 Developer Pack. [Скрипт сборки](../scripts/build-uninstaller.ps1) работает без сети из исходников. В корне репозитория выполните
+
+```powershell
+pwsh -NoProfile -File scripts/build-uninstaller.ps1
+```
+
+Результат — `artifacts/AllInOne-Uninstall.exe` и `artifacts/AllInOne-Uninstall.exe.sha256`. Для другого каталога используйте `-OutputDirectory`. Если нужно сверить встроенный список файлов загрузчика с локальным архивом be.794, добавьте `-LoaderZip` с путём к архиву.
+
+```powershell
+Get-FileHash -Algorithm SHA256 -LiteralPath .\artifacts\AllInOne-Uninstall.exe
+```
+
+Сравните полученную сумму с файлом `.sha256`. Пользователям достаточно [передать один EXE](INSTALL.md#удаление-all-in-one).
+
+### Проверка деинсталлятора
+
+Для [автопроверки](../tests/Uninstall/Run.ps1) нужны компилятор `csc.exe` из 64-разрядного .NET Framework, локальный ZIP загрузчика be.794 и проверенные `AllInOne-1.0.0-rc.1.zip` и `AllInOne-1.0.0-rc.10.zip` в `artifacts`. Укажите путь к архиву загрузчика или положите его в `artifacts/setup-cache/loader.zip` и опустите `-LoaderZip`.
+
+```powershell
+pwsh -NoProfile -File tests/Uninstall/Run.ps1 -LoaderZip 'D:\Downloads\loader.zip'
+```
+
+RC2–RC9 проверяются, если их ZIP есть в `artifacts`. Для проверки ранней пары Mod 0.1.0 и Core 1.0.0 укажите через `-LegacyDirectory` каталог с этими DLL. Стенд работает на синтетических папках в `artifacts/untests` без запуска игры. Успешный прогон завершается с кодом 0.
+
+Для отдельной проверки окна выполните `pwsh -NoProfile -File tests/Uninstall/UI/Render.ps1`. Стенд использует тестовые данные и сохраняет изображения в `tests/Uninstall/UI/bin`. Для другого каталога задайте `-OutputDirectory`.
+
 ## Автономные проверки
 
 Для сборки нового архива и проверки всего проекта выполните одну команду.
