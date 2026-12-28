@@ -83,21 +83,39 @@ internal static class HiringTests
         foreach (float gap in new[] { 0, 6, 10 })
         {
             var layout = new HiringLayout(width, height, gap, 8);
-            Check(layout.Columns == 5 && layout.ExtraHeight == height + gap &&
-                layout.CellWidth > (width - gap * 7) / 8, "Two rows with wider labels");
+            float[] tabs = [18, 67, 46, 58, 44, 35, 70, 50, 54, 49];
+            var measured = (float[])tabs.Clone();
+            float scale = layout.Fit(tabs);
+            Check(layout.Columns == 10 && scale >= HiringLayout.MinimumScale && scale <= 1,
+                "All ten professions share a readable text scale");
+            float edge = 0;
             for (int i = 0; i < 10; i++)
             {
-                Check(layout.Left(i) >= 0 && layout.Left(i) + layout.CellWidth <= width + .001f &&
-                    layout.Top(i) == (i < 5 ? 0 : height + gap), "Each tab fits in the header");
-                if (i % 5 != 0)
-                    Check(layout.Left(i - 1) + layout.CellWidth + gap <= layout.Left(i) + .001f,
-                        "Adjacent tabs never overlap");
+                Check(tabs[i] >= height && tabs[i] >= measured[i] * scale + 3.99f,
+                    "Square minimum hit area and space on both sides of every caption");
+                edge += tabs[i] + (i == 0 ? 0 : gap);
             }
+            Check(Math.Abs(edge - width) < .01f && tabs[6] >= tabs[0],
+                "The single row fills the native strip without moving its edges");
         }
+        float[] ink = [161, 178, 98, 191, 127, 98, 141, 95, 141, 128];
+        float fit = new HiringLayout(1362, 58, 10.5f, 8).Fit(ink);
+        Check(fit is > .84f and < .86f && ink[3] is > 170 and < 176 && ink[7] is > 90 and < 94,
+            "Reference ink widths get proportional space in the original 1425x951 frame");
+        for (int width = 1362; width >= 1230; --width)
+        {
+            float[] sample = [161, 178, 98, 191, 127, 98, 141, 95, 141, 128];
+            float next = new HiringLayout(width, 58, 10.5f, 8).Fit(sample);
+            Check(next >= HiringLayout.MinimumScale && next <= fit + .00001f,
+                "A narrower mask cannot enlarge text or reject a fitting row at " + width);
+            fit = next;
+        }
+        Check(new HiringLayout(995, 44, 5, 8).Fit([1000, 150, 70, 85, 50, 40, 55, 60, 60, 90]) == 0,
+            "An unreadable strip falls back instead of clipping an oversized caption");
         Check(HiringLayout.Extent(975, 424) == 424 && HiringLayout.Extent(975, 190) > 340,
             "The reference card has no empty scroll tail, short viewports can scroll");
         Check(PanelLayout.Scroll(0, 40, 420, 327, 50, null) == 315, "Very short masks stay valid");
-        Console.WriteLine("PASS two-row strip, synchronized vacancies, one payment, budget and masked card");
+        Console.WriteLine("PASS proportional single row, synchronized vacancies, one payment, budget and masked card");
     }
     private static void Keyboard()
     {

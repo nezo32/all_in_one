@@ -21,6 +21,7 @@ namespace __Project__.Scripts.Computer.Management.Hiring_Tab
     public sealed class ColorState : UnityEngine.Object
     {
         public bool m_IsSelected;
+        public Image m_Background = null!, m_Icon = null!;
         public void Apply(bool instant) { }
     }
     public sealed class HiringTab : Component
@@ -33,10 +34,19 @@ namespace __Project__.Scripts.Computer.Management.Hiring_Tab
         public ListPanel[] m_Lists = new ListPanel[8];
         public GameObject OpenPanel = null!;
         public ColorState[] m_TabColorStates = [];
-        public Image[] m_TabBackgrounds = new Image[8];
+        public Graphic[] m_TabBackgrounds = new Graphic[8];
         public TMP_Text[] m_TabLabels = new TMP_Text[8];
         public Color m_NormalTabColor, m_SelectedTabColor, m_NormalTabTextColor, m_SelectedTabTextColor;
-        public void PaintTabStrip() { }
+        public void PaintTabStrip()
+        {
+            for (int i = 0; i < m_TabButtons.Count; i++)
+            {
+                bool selected = i == m_CurrentIndex;
+                if (i < m_TabColorStates.Length) m_TabColorStates[i].m_IsSelected = selected;
+                m_TabBackgrounds[i].color = selected ? m_SelectedTabColor : m_NormalTabColor;
+                m_TabLabels[i].color = selected ? m_SelectedTabTextColor : m_NormalTabTextColor;
+            }
+        }
     }
 }
 

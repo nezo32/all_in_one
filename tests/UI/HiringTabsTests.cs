@@ -40,6 +40,7 @@ internal static class HiringTabsTests
         var layout = strip.gameObject.AddComponent<LayoutGroup>();
         strip.gameObject.AddComponent<RectMask2D>();
         int nativeClicks = 0;
+        string[] names = ["Кладовщик", "Консультант", "Кассир", "Мороженщик", "Уборщик", "Пекарь", "Охранник", "Курьер"];
         for (int i = 0; i < 8; i++)
         {
             var button = PanelView.Node(strip, "Tab" + i, 125 * i, 0, 120, 44).gameObject;
@@ -48,6 +49,7 @@ internal static class HiringTabsTests
             tab.m_TabButtons.Add(control);
             tab.m_TabBackgrounds[i] = button.AddComponent<Image>();
             tab.m_TabLabels[i] = button.AddComponent<TextMeshProUGUI>();
+            tab.m_TabLabels[i].text = names[i];
         }
         tab.PaintTabStrip();
         tab.m_TabButtons[6].interactable = false;
@@ -61,6 +63,65 @@ internal static class HiringTabsTests
         int changes = 0;
         void Select(EmployeeRole? role) { selected = role; changes++; }
         RectTransform[] Visible() => strip.Children.Where(x => x.gameObject.activeInHierarchy).ToArray();
+
+        // This Simple icon is the first Image returned by a descendant search.
+        // The game's actual background is a different, sliced Image.
+        var template = tab.m_TabButtons[0];
+        var icon = (Image)tab.m_TabBackgrounds[0];
+        icon.sprite = 42;
+        var source = PanelView.Node(icon.rectTransform, "Background", 0, 0, 120, 44).gameObject.AddComponent<Image>();
+        source.sprite = 7;
+        source.overrideSprite = 9;
+        source.material = 21;
+        source.type = Image.Type.Sliced;
+        source.pixelsPerUnitMultiplier = 5.25f;
+        source.fillCenter = false;
+        source.useSpriteMesh = source.preserveAspect = true;
+        source.alphaHitTestMinimumThreshold = .3f;
+        source.raycastTarget = false;
+        template.targetGraphic = icon;
+        template.transition = 3;
+        template.spriteState = 8;
+        tab.m_TabBackgrounds[0] = source;
+        void CheckBackground()
+        {
+            foreach (var cell in Visible().TakeLast(2))
+            {
+                var button = cell.GetComponent<Button>();
+                var bg = cell.GetComponent<Image>();
+                Check(bg.type == Image.Type.Sliced && bg.sprite == 7 && bg.overrideSprite == 9 &&
+                    bg.pixelsPerUnitMultiplier == 5.25f && bg.material == 21 && !bg.fillCenter &&
+                    bg.preserveAspect && bg.useSpriteMesh && bg.raycastTarget && bg.alphaHitTestMinimumThreshold == 0 &&
+                    button.targetGraphic == bg && button.transition == 3 && button.spriteState == 8 &&
+                    !cell.GetComponentInChildren<TMP_Text>().raycastTarget && button.onClick.Count == 1,
+                    "Use the native sliced background, not its Simple icon or its click listeners");
+            }
+        }
+        using (var fromIndex = HiringTabs.Attach(tab, Select)!) CheckBackground();
+        tab.m_TabColorStates = [new ColorState { m_Icon = icon, m_Background = source }];
+        tab.m_TabBackgrounds[0] = icon;
+        using (var fromState = HiringTabs.Attach(tab, Select)!) CheckBackground();
+        tab.m_TabColorStates = [];
+        tab.m_TabBackgrounds[0] = tab.m_TabLabels[0];
+        template.targetGraphic = source;
+        using (var fromButton = HiringTabs.Attach(tab, Select)!) CheckBackground();
+        var savedBackgrounds = tab.m_TabBackgrounds;
+        tab.m_TabBackgrounds = tab.m_TabLabels.Cast<Graphic>().ToArray();
+        template.targetGraphic = icon;
+        tab.m_TabColorStates = [new ColorState { m_Icon = icon }];
+        tab.m_TabButtons[1].targetGraphic = source;
+        using (var fallback = HiringTabs.Attach(tab, Select)!)
+        {
+            Check(fallback.Current && Visible().Length == 10 && Visible().TakeLast(2).All(cell =>
+                cell.GetComponent<Image>() is { sprite: 0, raycastTarget: true, alphaHitTestMinimumThreshold: 0 }),
+                "Missing background, unrelated target and icon still leave both professions usable");
+        }
+        tab.m_TabColorStates = [];
+        tab.m_TabBackgrounds = savedBackgrounds;
+        tab.m_TabBackgrounds[0] = source;
+        tab.m_TabButtons[1].targetGraphic = null!;
+        tab.PaintTabStrip();
+        Console.WriteLine("PASS indexed/state/target sliced backgrounds, decorative icon rejected and safe fallback");
 
         tab.m_Opening = true;
         Check(HiringTabs.Attach(tab, Select) == null && layout.enabled && area.offsetMax == Vector2.zero,
@@ -89,27 +150,29 @@ internal static class HiringTabsTests
             foreach (int maskHeight in new[] { 44, 70, 92, 93, 110, 70, 110 })
             {
                 header.sizeDelta = new(995, maskHeight);
-                int expectedCut = maskHeight >= 93 ? 49 : 0;
                 Check(narrow.RefreshLayout() && narrow.Current && narrow.Role == EmployeeRole.Buyer &&
-                    narrow.Cards == cards && cards.anchoredPosition.y == 150 && area.offsetMax.y == -expectedCut &&
-                    strip.rect.height == 44 + expectedCut && Visible().Length == 10,
+                    narrow.Cards == cards && cards.anchoredPosition.y == 150 && area.offsetMax.y == 0 &&
+                    strip.rect.height == 44 && Visible().Length == 10,
                     "Resize in place, preserve selected role and scroll at height " + maskHeight);
                 float edge = 0;
                 for (int i = 0; i < controls.Length; i++)
                 {
                     var cell = controls[i];
-                    if (i == 5 && expectedCut > 0) edge = 0;
                     Check(cell.anchoredPosition.x >= edge - .01f &&
                         cell.anchoredPosition.x + cell.rect.width <= 995.01f &&
-                        -cell.anchoredPosition.y + cell.rect.height <= maskHeight &&
-                        cell.anchoredPosition.y == (i < 5 ? 0 : -expectedCut),
+                        cell.rect.height == 44 && cell.anchoredPosition.y == 0,
                         "Full hit area within the mask " + maskHeight);
+                    var caption = cell.GetComponentInChildren<TMP_Text>();
+                    Check(caption.fontSize == tab.m_TabLabels[0].fontSize && caption.fontSize >= .8f * 24 &&
+                        caption.preferredWidth <= cell.rect.width - 3.99f, "All captions fit at a common readable size");
                     edge = cell.anchoredPosition.x + cell.rect.width + 5;
                 }
             }
             strip.localScale = new(1, 1.5f, 1);
-            Check(!narrow.Current && narrow.RefreshLayout() && strip.rect.height == 44 && area.offsetMax.y == 0,
-                "A change in scale must reflow before the second row gets clipped");
+            Check(narrow.RefreshLayout() && strip.rect.height == 44 && area.offsetMax.y == 0,
+                "Scaling within the mask leaves the native strip untouched");
+            strip.localScale = new(1, 3, 1);
+            Check(!narrow.Current && !narrow.RefreshLayout(), "Scaling past a mask must reject a partial hit area");
             strip.localScale = new(1, 1, 1);
             var padding = header.GetComponent<RectMask2D>();
             padding.padding = new(10, 25, 10, 0);
@@ -133,8 +196,8 @@ internal static class HiringTabsTests
         {
             var tabs = HiringTabs.Attach(tab, Select)!;
             var cells = Visible();
-            Check(tabs.Current && !layout.enabled && cells.Length == 10 && strip.rect.height == 93 &&
-                cells[5].anchoredPosition == new Vector2(0, -49) && area.offsetMax.y == -49 &&
+            Check(tabs.Current && !layout.enabled && cells.Length == 10 && strip.rect.height == 44 &&
+                cells.All(cell => cell.anchoredPosition.y == 0) && area.offsetMax.y == 0 &&
                 scroll.content == original && original.gameObject.activeSelf && tab.m_TabButtons.Count == 8,
                 "Two more tabs with the original native selected, no duplicate after reopening");
             Check(cells[8].GetComponentInChildren<TMP_Text>().text == "Закупщик" &&
@@ -161,6 +224,13 @@ internal static class HiringTabsTests
                 cells[9].GetComponent<Image>().color == tab.m_SelectedTabColor && scroll.content == first,
                 "Single active profession, same mask and a fresh scroll origin");
             Check(tab.m_TabButtons[6].interactable, "A disabled selected native tab can be revisited");
+            tab.PaintTabStrip();
+            original.gameObject.SetActive(true);
+            tab.m_TabButtons[6].interactable = false;
+            Check(tabs.RefreshLayout() && !original.gameObject.activeSelf && tab.m_TabButtons[6].interactable &&
+                tab.m_TabBackgrounds.All(bg => bg.color != tab.m_SelectedTabColor) &&
+                cells[9].GetComponent<Image>().color == tab.m_SelectedTabColor,
+                "A native refresh cannot overlay its old list, block return or add a second selection");
             tab.m_TabButtons[6].onClick.Click();
             Check(selected == null && original.gameObject.activeSelf && scroll.content == original &&
                 scroll.movementType == ScrollRect.MovementType.Elastic && saved == original.anchoredPosition &&
@@ -172,7 +242,8 @@ internal static class HiringTabsTests
             tabs.Dispose();
             int prior = changes;
             buyer.Click();
-            Check(changes == prior && layout.enabled && strip.rect.height == 44 && scroll.content == original &&
+            Check(changes == prior && buyer.Count == 0 && picker.Count == 0 && layout.enabled &&
+                strip.rect.height == 44 && scroll.content == original &&
                 area.offsetMax == Vector2.zero && Visible().Length == 8 && original.gameObject.activeSelf &&
                 tab.m_TabButtons.All(button => button.onClick.Count == 1) &&
                 tab.m_TabLabels.All(x => x.textWrappingMode == TextWrappingModes.Normal && !x.enableAutoSizing) &&

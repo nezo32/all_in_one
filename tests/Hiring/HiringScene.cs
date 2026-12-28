@@ -29,7 +29,8 @@ internal sealed class HiringScene : IDisposable
     private readonly List<string> errors = new();
 
     public HiringScene(bool client = false, ShopState? saved = null, float viewportHeight = 424,
-        float headerHeight = 110, bool noHeaderSpace = false, PhotonBridge? connection = null)
+        float headerHeight = 110, bool noHeaderSpace = false, PhotonBridge? connection = null,
+        Action<HiringScene, HiringTab>? prepare = null)
     {
         Time.timeScale = 1;
         EscapeMenuManager.HasInstance = true;
@@ -52,13 +53,19 @@ internal sealed class HiringScene : IDisposable
         Header.gameObject.AddComponent<RectMask2D>();
         var strip = Strip = PanelView.Node(Header, "Header", 0, 0, 995, 44);
         strip.gameObject.AddComponent<LayoutGroup>();
-        string[] labels = ["Кассир", "Грузчик", "Уборщик", "Помощник", "Упаковщик", "Курьер", "Охранник", "Водитель"];
+        string[] labels = ["Кладовщик", "Консультант", "Кассир", "Мороженщик", "Уборщик", "Пекарь", "Охранник", "Курьер"];
         for (int i = 0; i < labels.Length; i++)
         {
             var entry = PanelView.Node(strip, "Native", i * 125, 0, 120, 44).gameObject;
-            tab.m_TabButtons.Add(entry.AddComponent<Button>());
-            tab.m_TabBackgrounds[i] = entry.AddComponent<Image>();
-            var label = tab.m_TabLabels[i] = entry.AddComponent<TextMeshProUGUI>();
+            var button = entry.AddComponent<Button>();
+            tab.m_TabButtons.Add(button);
+            entry.AddComponent<Image>().raycastTarget = false; // Unrelated graphic before the real background.
+            var background = PanelView.Node(entry.transform, "Background", 0, 0, 0, 0);
+            background.anchorMin = Vector2.zero;
+            background.anchorMax = new(1, 1);
+            button.targetGraphic = tab.m_TabBackgrounds[i] = background.gameObject.AddComponent<Image>();
+            var label = tab.m_TabLabels[i] = PanelView.Node(entry.transform, "Label", 0, 0, 120, 44)
+                .gameObject.AddComponent<TextMeshProUGUI>();
             label.text = labels[i];
         }
         tab.m_TabButtons[6].interactable = false;
@@ -68,6 +75,7 @@ internal sealed class HiringScene : IDisposable
         Scroll.viewport.gameObject.AddComponent<RectMask2D>();
         Original = Scroll.content = PanelView.Node(Scroll.viewport, "Guards", 0, -600, 975, 1024);
         tab.m_Lists[6] = new ListPanel { m_Content = Original };
+        prepare?.Invoke(this, tab);
 
         if (connection == null)
         {

@@ -176,10 +176,12 @@ namespace AllInOne.Setup
                     return "conflict";
                 string mod = Hash(game, Plugins + @"\AllInOne.Mod.dll");
                 string core = Hash(game, Plugins + @"\AllInOne.Core.dll");
-                if (mod == "0F97AFE07D6C63DC10CABB7D10DC23C4580D21BC9B3F3E1C67669C4D9C001FA7" &&
-                    core == "D6E7C9966A90ACFA5B4DCA5AB1684EEFFA9452427A22B8F1D3890FB6382994A2") return CheckDoorstop(game, "installed");
-                // Only complete, known pairs from RC7 through RC1 and the original 0.1.0 with Core 1.0.0.
-                if ((mod == "026B36BEB4D50FC709B99F3FADD5CC0E5D0C220C4FE953E5829E422600AC7A73" &&
+                if (mod == "63091D342780B51597CD34CFB9B143D7C220CDD74CD361D4FEE61B81B74AB357" &&
+                    core == "7383AFA0277A4CE3ACA0F6D83F96638A9BDE28C2F7A1303CECBADF5E18AB29F8") return CheckDoorstop(game, "installed");
+                // Only complete, known pairs from RC8 through RC1 and the original 0.1.0 with Core 1.0.0.
+                if ((mod == "0F97AFE07D6C63DC10CABB7D10DC23C4580D21BC9B3F3E1C67669C4D9C001FA7" &&
+                     core == "D6E7C9966A90ACFA5B4DCA5AB1684EEFFA9452427A22B8F1D3890FB6382994A2") ||
+                    (mod == "026B36BEB4D50FC709B99F3FADD5CC0E5D0C220C4FE953E5829E422600AC7A73" &&
                      core == "1074415BE82FD417C73C44DD7AAAD8FA299F57A9C9E6729A819C58C7C059AD87") ||
                     (mod == "EA0D86BCDCB80F9256B723F990246C3B09A36542F739E29FE95B0702E665170C" &&
                      core == "1685F4795D6DAFD2B7DAE40DC4826C0FF9BCD67DD56FD74712322B9F4E84EF71") ||

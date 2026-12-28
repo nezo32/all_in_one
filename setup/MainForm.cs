@@ -64,7 +64,7 @@ namespace AllInOne.Setup
                 b.BackColor = Color.White;
             }
 
-            Place(new Label { Text = "All In One 1.0.0-rc.8", Font = Typeface(17, FontStyle.Bold) },
+            Place(new Label { Text = "All In One 1.0.0-rc.9", Font = Typeface(17, FontStyle.Bold) },
                 21, 19, 575, 34, Across);
             Place(new Label { Text = "Supermarket Simulator · Steam", ForeColor = Color.FromArgb(74, 91, 99) },
                 22, 55, 456, 26, Across);
@@ -237,8 +237,8 @@ namespace AllInOne.Setup
                     break;
                 case "update":
                     message = backup + (failed
-                        ? "\r\nСтарые версии не читают снимок с расширенной зоной. Всем игрокам нужна RC8."
-                        : "\r\nСтарые версии не прочитают снимок с расширенной зоной выгрузки.\r\nВсем игрокам нужна RC8.");
+                        ? "\r\nВерсии до RC8 не читают снимок с расширенной зоной. Всем игрокам нужна RC9."
+                        : "\r\nВерсии до RC8 не читают снимок с расширенной зоной выгрузки.\r\nВсем игрокам нужна RC9.");
                     button = "Обновить";
                     break;
                 case "installed":
@@ -309,7 +309,7 @@ namespace AllInOne.Setup
             ShowStatus((recovery ? "Восстановить файлы мода из резервной копии?\r\n"
                 : "Отменить последнее изменение мода в этой папке?\r\n")
                 + "Откат меняет только файлы мода. Для старой версии нужна копия магазина "
-                + "и папки AllInOne из сохранений до RC8.\r\n" + folder.Text.Trim());
+                + "и папки AllInOne из сохранений до RC9.\r\n" + folder.Text.Trim());
             SetPrimary(recovery ? "Восстановить" : "Откатить", true);
             CancelButton = rollback;
             rollback.Focus();

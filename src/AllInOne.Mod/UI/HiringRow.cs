@@ -37,15 +37,51 @@ internal readonly record struct HiringRow(EmployeeRole Role, Quote? Price, bool 
 }
 
 // Measure in the strip's own units. Keep its original top, width and button height.
-internal readonly record struct HiringLayout(float Width, float Height, float Gap, int NativeCount,
-    bool SingleRow = false)
+internal readonly record struct HiringLayout(float Width, float Height, float Gap, int NativeCount)
 {
     public const float CardWidth = 1000, CardHeight = 422;
-    public int Columns => SingleRow ? NativeCount + 2 : (NativeCount + 3) / 2;
+    public int Columns => NativeCount + 2;
     public float CellWidth => (Width - (Columns - 1) * Gap) / Columns;
-    public float ExtraHeight => SingleRow ? 0 : Height + Gap;
-    public float Left(int index) => index % Columns * (CellWidth + Gap);
-    public float Top(int index) => index / Columns * ExtraHeight;
+
+    public const float MinimumScale = .8f;
+
+    // Reserve a square hit area for short names. Reduce the side margins
+    // before giving up the readable minimum for the common font size.
+    public float Fit(Span<float> widths)
+    {
+        float space = Width - (Columns - 1) * Gap;
+        float padding = Math.Max(4, Height * .2f);
+        if (Required(widths, MinimumScale, 4) > space) return 0;
+
+        // At the minimum font size, vary the margins continuously instead of
+        // making the font jump up as the strip narrows. On wide strips use
+        // surplus width for proportional spacing, never for larger text.
+        bool fitMargins = Required(widths, MinimumScale, padding) > space;
+        float weight = 0;
+        foreach (float width in widths) weight += width;
+        float low = fitMargins ? 4 : MinimumScale;
+        float high = fitMargins ? padding : space / weight;
+        for (int i = 0; i < 20; ++i)
+        {
+            float value = (low + high) / 2;
+            float needed = fitMargins ? Required(widths, MinimumScale, value) : Required(widths, value, padding);
+            if (needed <= space) low = value;
+            else high = value;
+        }
+        float scale = fitMargins ? MinimumScale : low;
+        if (fitMargins) padding = low;
+        for (int i = 0; i < widths.Length; ++i)
+            widths[i] = Math.Max(Height, widths[i] * scale + padding);
+        return Math.Min(1, scale);
+    }
+
+    private float Required(ReadOnlySpan<float> widths, float scale, float padding)
+    {
+        float total = 0;
+        foreach (float width in widths) total += Math.Max(Height, width * scale + padding);
+        return total;
+    }
+
     public static float CardScale(float viewportWidth) => viewportWidth * .84f / CardWidth;
     public static float Extent(float viewportWidth, float viewportHeight) =>
         Math.Max(viewportHeight, CardScale(viewportWidth) * (CardHeight + 20));

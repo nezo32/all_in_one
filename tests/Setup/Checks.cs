@@ -100,7 +100,7 @@ internal static class Checks
             File.Copy(Path.Combine(source, Path.GetFileName(file)), file, true);
         string before = Hash(Mod) + Hash(core);
         Check(State() == "update", label + " recognized");
-        if (label == "RC7" && !interrupt) TestLoader(core, "update");
+        if (label == "RC8" && !interrupt) TestLoader(core, "update");
         if (interrupt)
         {
             Run("update", "Проверка не пройдена", true);
@@ -110,8 +110,8 @@ internal static class Checks
             File.Copy(Path.Combine(Root, "fixture", Plugins, Path.GetFileName(Mod)), Mod, true);
         }
         else Run("update", null);
-        Check(State() == "installed" && CanRollback(), label + " updated to RC8 with persisted receipt");
-        if (label == "RC7" && !interrupt) TestLoader(core, "installed");
+        Check(State() == "installed" && CanRollback(), label + " updated to RC9 with persisted receipt");
+        if (label == "RC8" && !interrupt) TestLoader(core, "installed");
         Run("rollback", null);
         Check(State() == "update" && !CanRollback() && before == Hash(Mod) + Hash(core), label + " restored byte-for-byte");
     }
@@ -159,7 +159,7 @@ internal static class Checks
             Check(!CanRollback() && !File.Exists(foreign), "wrong metadata refused before mutation");
             File.WriteAllText(metadata, "fixture");
             Run("install", null);
-            Check(State() == "installed" && CanRollback(), "RC8 installed");
+            Check(State() == "installed" && CanRollback(), "RC9 installed");
             Run("install", "Состояние игры изменилось");
             Run("rollback", null);
             Check(State() == "install" && !CanRollback(), "clean after rollback");
@@ -171,6 +171,7 @@ internal static class Checks
             ZipFile.ExtractToDirectory(args[6], Path.Combine(Root, "rc5"));
             ZipFile.ExtractToDirectory(args[7], Path.Combine(Root, "rc6"));
             ZipFile.ExtractToDirectory(args[8], Path.Combine(Root, "rc7"));
+            ZipFile.ExtractToDirectory(args[9], Path.Combine(Root, "rc8"));
             string other = Path.Combine(Game, @"BepInEx\plugins\other.dll");
             File.WriteAllText(other, "foreign plugin");
             string rc1 = Path.Combine(Root, "rc1", Plugins);
@@ -180,6 +181,7 @@ internal static class Checks
             string rc5 = Path.Combine(Root, "rc5", Plugins);
             string rc6 = Path.Combine(Root, "rc6", Plugins);
             string rc7 = Path.Combine(Root, "rc7", Plugins);
+            string rc8 = Path.Combine(Root, "rc8", Plugins);
             TestUpdate(rc1, "RC1", false);
             File.Copy(Path.Combine(rc2, Path.GetFileName(Mod)), Mod, true);
             Check(State() == "conflict", "mixed RC1 and RC2 refused");
@@ -205,8 +207,15 @@ internal static class Checks
             Check(State() == "conflict", "mixed RC6 and RC7 refused");
             Run("update", "Состояние игры изменилось");
             TestUpdate(rc7, "RC7", false);
-            if (args.Length > 9) TestUpdate(args[9], "0.1.0", false);
-            TestUpdate(rc7, "RC7", true);
+            File.Copy(Path.Combine(rc8, Path.GetFileName(Mod)), Mod, true);
+            Check(State() == "conflict", "mixed RC7 and RC8 refused");
+            Run("update", "Состояние игры изменилось");
+            TestUpdate(rc8, "RC8", false);
+            File.Copy(Path.Combine(Root, "fixture", Plugins, Path.GetFileName(Mod)), Mod, true);
+            Check(State() == "conflict", "mixed RC8 and RC9 refused");
+            Run("update", "Состояние игры изменилось");
+            if (args.Length > 10) TestUpdate(args[10], "0.1.0", false);
+            TestUpdate(rc8, "RC8", true);
             Check(File.ReadAllText(Path.Combine(Game, "slot.sav")) == "fixture" &&
                 File.ReadAllText(other) == "foreign plugin", "foreign plugin and save preserved");
             Check(!Directory.EnumerateFiles(Profile, "pwsh.exe", SearchOption.AllDirectories).Any(), "temporary runtime cleaned");

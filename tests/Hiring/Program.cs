@@ -13,6 +13,8 @@ using static HiringScene;
 const string Budget = "Бюджет на день  $0.00";
 const string Minimum = "Неснижаемый остаток  $0.00";
 
+HiringPointerTests.Run();
+
 foreach (bool client in new[] { false, true })
 {
     using var ui = new HiringScene(client);
@@ -305,19 +307,18 @@ using (var ui = new HiringScene(viewportHeight: 175, headerHeight: 70))
     {
         ui.Header.sizeDelta = new(995, height);
         ui.Frame();
-        Check(ui.Strip.rect.height == (height >= 93 ? 93 : 44) && ui.Find("Закупщик") == buyer &&
+        Check(ui.Strip.rect.height == 44 && ui.Scroll.transform.offsetMax == Vector2.zero && ui.Find("Закупщик") == buyer &&
             ui.Find("Сборщик") == picker && ui.Scroll.content == card && card.anchoredPosition.y == oldOffset &&
             ui.Field == field && field.text == "18,99" && ui.Selected == field.gameObject,
             "A live header resize replaced a tab, card, offset, editor, focus or draft");
     }
-    // The viewport stretches with the ScrollRect. Shrink its *native* height to 100
-    // after the extra row has already borrowed 49. Only 51 are currently visible.
+    // A taller header must never take space from the native scroll viewport.
     ui.Scroll.viewport.StretchWithScroll = true;
     ui.Header.sizeDelta = new(995, 110);
     ui.Frame();
-    Check(ui.Scroll.viewport.rect.height == 126, "Expected the second row to borrow 49");
+    Check(ui.Scroll.viewport.rect.height == 175, "Header changed native viewport height");
     ui.Scroll.viewport.sizeDelta = new(975, 100);
-    Check(ui.Scroll.viewport.rect.height == 51, "Viewport not initially compressed");
+    Check(ui.Scroll.viewport.rect.height == 100, "Viewport compressed on resize");
     for (int pass = 0; pass < 10; ++pass)
     {
         ui.Frame();
@@ -328,9 +329,9 @@ using (var ui = new HiringScene(viewportHeight: 175, headerHeight: 70))
     }
     ui.Scroll.viewport.sizeDelta = new(960, 175);
     ui.Frame();
-    Check(ui.Strip.rect.height == 93 && ui.Scroll.viewport.rect.height == 126 &&
+    Check(ui.Strip.rect.height == 44 && ui.Scroll.viewport.rect.height == 175 &&
         ui.Field == field && ui.Selected == field.gameObject && field.text == "18,99",
-        "Returning space recreated the draft or failed to restore two rows");
+        "Returning space recreated the draft or changed the native strip or viewport");
     ui.Escape(nativeFirst: true, forwarded: false);
     ui.Focused(Budget);
     ui.Click("Сборщик");
@@ -339,7 +340,7 @@ using (var ui = new HiringScene(viewportHeight: 175, headerHeight: 70))
     ui.Click("Охранник");
     Check(ui.Scroll.content == ui.Original && ui.Original.anchoredPosition.y == 600,
         "Live reflow lost original scroll");
-    Console.WriteLine("PASS live 70/110/70/110/44 and viewport 126/51/100/126 preserve role, scroll, draft, controls and focus");
+    Console.WriteLine("PASS live 70/110/70/110/44 and viewport 175/100/175 preserve role, scroll, draft, controls and focus");
 }
 
 using (var ui = new HiringScene(headerHeight: 43))

@@ -6,13 +6,13 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath("$PSScriptRoot/../..")
-$rc7 = "$repo/artifacts/AllInOne-1.0.0-rc.7.zip"
 $rc8 = "$repo/artifacts/AllInOne-1.0.0-rc.8.zip"
+$rc9 = "$repo/artifacts/AllInOne-1.0.0-rc.9.zip"
 function Assert-InputHash([string] $Path, [string] $Expected) {
     if ((Get-FileHash -LiteralPath $Path).Hash -ne $Expected) { throw "Unexpected input $Path" }
 }
-Assert-InputHash $rc7 '3F1DAF366D413407CC0273EB2783C1E62C7A9CF0BE9B2DAEAB7D15D5AD34879C'
 Assert-InputHash $rc8 '2D9B0FBA7815F562589B7413741D8993CE0AAAFC1DD363C4C7AF7B6E6ECE120F'
+Assert-InputHash $rc9 'E50687559E03782B5EFCD36EB2FF19E2B0DDED07889971F5B070F656B02EC88B'
 Assert-InputHash $LoaderZip '0DB23E255F957D8C8E1EB5FA4C3A02487B14B9440EB2864ABF30E9EC76CA1F60'
 Assert-InputHash $PowerShellZip '80832551C52809301E6071C8BAC977BEB5A2F1EC953EB4DB9F94DEB953333793'
 
@@ -27,7 +27,7 @@ try {
     [IO.File]::WriteAllText("$root\Installer.cs", $source)
     & $csc /nologo /platform:x64 /codepage:65001 /target:exe "/out:$root\Tests.exe" /r:System.IO.Compression.FileSystem.dll "$root\Installer.cs" "$PSScriptRoot\Tests.cs"
     if ($LASTEXITCODE) { throw "csc failed $LASTEXITCODE" }
-    & "$root\Tests.exe" $rc7 $rc8 (Resolve-Path -LiteralPath $LoaderZip).Path (Resolve-Path -LiteralPath $PowerShellZip).Path
+    & "$root\Tests.exe" $rc8 $rc9 (Resolve-Path -LiteralPath $LoaderZip).Path (Resolve-Path -LiteralPath $PowerShellZip).Path
     if ($LASTEXITCODE) { throw "Tests failed $LASTEXITCODE" }
 }
 finally {

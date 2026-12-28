@@ -22,6 +22,7 @@ namespace UnityEngine
 
     public class Object
     {
+        public T? TryCast<T>() where T : class => this as T;
         public bool Destroyed { get; private set; }
         public static void Destroy(Object target) => target.Destroyed = true;
         public static implicit operator bool(Object? value) => value is { Destroyed: false };
@@ -135,8 +136,8 @@ namespace UnityEngine.UI
     {
         public readonly ButtonEvent onClick = new();
         public bool interactable = true;
-        public int colors;
-        public Image targetGraphic = null!;
+        public int colors, transition, spriteState;
+        public Graphic targetGraphic = null!;
     }
     public sealed class ButtonEvent
     {
@@ -146,7 +147,20 @@ namespace UnityEngine.UI
         public void RemoveListener(UnityAction action) => actions.Remove(action);
         public void Click() { foreach (var action in actions.ToArray()) action.Invoke(); }
     }
-    public sealed class Image : Component { public int color, sprite, type; }
+    public class Graphic : Component
+    {
+        public RectTransform rectTransform => gameObject.transform;
+        public bool raycastTarget = true;
+        public int color, material;
+    }
+    public sealed class Image : Graphic
+    {
+        public enum Type { Simple, Sliced, Tiled, Filled }
+        public Type type;
+        public int sprite, overrideSprite, fillMethod, fillOrigin;
+        public bool fillCenter = true, preserveAspect, useSpriteMesh, fillClockwise = true;
+        public float pixelsPerUnitMultiplier = 1, alphaHitTestMinimumThreshold, fillAmount = 1;
+    }
 }
 
 namespace TMPro
@@ -154,12 +168,12 @@ namespace TMPro
     public enum TextAlignmentOptions { Center }
     public enum TextWrappingModes { Normal, NoWrap }
     public sealed class TMP_FontAsset : UnityEngine.Object { }
-    public class TMP_Text : UnityEngine.Component
+    public class TMP_Text : UnityEngine.UI.Graphic
     {
         public TMP_FontAsset font = new();
-        public int fontStyle, color;
-        public float fontSize = 24, fontSizeMin, fontSizeMax;
-        public bool enableAutoSizing, raycastTarget;
+        public int fontStyle, fontSharedMaterial;
+        public float fontSize = 24, fontSizeMin, fontSizeMax, characterSpacing;
+        public bool enableAutoSizing;
         public TextAlignmentOptions alignment;
         public TextWrappingModes textWrappingMode;
         public string text = "";
@@ -177,6 +191,7 @@ namespace __Project__.Scripts.Computer.Management.Hiring_Tab
     public sealed class ColorState : Object
     {
         public bool m_IsSelected;
+        public Image m_Background = null!, m_Icon = null!;
         public void Apply(bool instant) { }
     }
     public sealed class HiringTab : Component
@@ -188,7 +203,7 @@ namespace __Project__.Scripts.Computer.Management.Hiring_Tab
         public ListPanel[] m_Lists = new ListPanel[8];
         public GameObject OpenPanel = null!;
         public ColorState[] m_TabColorStates = [];
-        public Image[] m_TabBackgrounds = new Image[8];
+        public Graphic[] m_TabBackgrounds = new Graphic[8];
         public TMP_Text[] m_TabLabels = new TMP_Text[8];
         public int m_NormalTabColor = 10, m_SelectedTabColor = 20;
         public int m_NormalTabTextColor = 30, m_SelectedTabTextColor = 40;

@@ -133,14 +133,14 @@ namespace AllInOne.Setup
                 var path = controls.OfType<ComboBox>().Single();
                 var status = controls.OfType<TextBox>().Single();
                 var bar = controls.OfType<ProgressBar>().Single();
-                Require(controls.OfType<Label>().Any(c => c.Text == "All In One 1.0.0-rc.8"), "Candidate version");
+                Require(controls.OfType<Label>().Any(c => c.Text == "All In One 1.0.0-rc.9"), "Candidate version");
 
                 void CheckBackupWarning(bool beforeUpdate)
                 {
                     Require(status.Text.Contains(beforeUpdate ? "До обновления" : "Откат меняет только файлы мода") &&
                         status.Text.Contains("магазина и папки AllInOne из сохранений") &&
-                        status.Text.Contains(beforeUpdate ? "Всем игрокам нужна RC8" : "до RC8") &&
-                        (!beforeUpdate || status.Text.Contains("Старые версии не прочитают снимок с расширенной зоной выгрузки")) &&
+                        status.Text.Contains(beforeUpdate ? "Всем игрокам нужна RC9" : "до RC9") &&
+                        (!beforeUpdate || status.Text.Contains("Версии до RC8 не читают снимок с расширенной зоной выгрузки")) &&
                         status.ScrollBars == ScrollBars.None, "Visible backup warning");
                 }
 
@@ -313,8 +313,8 @@ namespace AllInOne.Setup
                 primary.PerformClick();
                 await Ready();
                 Require(Installer.Operation == "update" && status.Text.Contains("Проверьте права"), "Failure");
-                Require(status.Text.Contains("До обновления") && status.Text.Contains("Всем игрокам нужна RC8") &&
-                    status.Text.Contains("снимок с расширенной зоной") && status.ScrollBars == ScrollBars.None,
+                Require(status.Text.Contains("До обновления") && status.Text.Contains("Всем игрокам нужна RC9") &&
+                    status.Text.Contains("Версии до RC8 не читают снимок с расширенной зоной") && status.ScrollBars == ScrollBars.None,
                     "Failed update retains backup warning");
                 Save("error");
                 Installer.Fail = false;

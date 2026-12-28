@@ -42,6 +42,7 @@ namespace UnityEngine
     public class Object
     {
         private bool destroyed;
+        public T? TryCast<T>() where T : Object => this as T;
         public static implicit operator bool(Object? value) => value != null && !value.destroyed;
         public static void Destroy(Object target) => target.destroyed = true;
     }
@@ -96,7 +97,7 @@ namespace UnityEngine
         }
     }
 
-    // Axis-aligned, fixed anchors. Include every parent's scale and offset for scroll and focus checks.
+    // Axis-aligned nodes with fixed anchors or a top-left pivot filling the parent.
     public sealed class RectTransform : Component
     {
         public enum Axis { Horizontal, Vertical }
@@ -110,6 +111,11 @@ namespace UnityEngine
             get
             {
                 var size = sizeDelta - (offsetMin - offsetMax);
+                if (parent && anchorMax != anchorMin)
+                {
+                    size.x += parent.rect.width * (anchorMax.x - anchorMin.x);
+                    size.y += parent.rect.height * (anchorMax.y - anchorMin.y);
+                }
                 if (StretchWithScroll) size.y += parent.offsetMax.y;
                 return new(-size.x * pivot.x, -size.y * pivot.y, size.x, size.y);
             }
@@ -140,6 +146,7 @@ namespace UnityEngine
     }
 
     public sealed class Sprite : Object { }
+    public sealed class Material : Object { }
     public enum RenderMode { ScreenSpaceOverlay }
     public sealed class Canvas : Component
     {
@@ -185,11 +192,15 @@ namespace UnityEngine.UI
         public void StopMovement() { }
     }
     public struct Navigation { public enum Mode { None } public Mode mode; }
+    public readonly record struct SpriteState(Sprite? highlightedSprite, Sprite? pressedSprite);
     public class Selectable : Component
     {
+        public enum Transition { None, ColorTint, SpriteSwap, Animation }
+        public Transition transition;
+        public SpriteState spriteState;
         public bool interactable = true;
         public Navigation navigation;
-        public Image targetGraphic = null!;
+        public Graphic targetGraphic = null!;
         public bool IsInteractable() => interactable;
     }
     public sealed class Button : Selectable
@@ -200,17 +211,30 @@ namespace UnityEngine.UI
     public sealed class ButtonEvent
     {
         private readonly List<UnityAction> actions = new();
+        public int Count => actions.Count;
         public void AddListener(UnityAction action) => actions.Add(action);
         public void RemoveListener(UnityAction action) => actions.Remove(action);
         public void Click() { foreach (var action in actions.ToArray()) action.Invoke(); }
     }
-    public sealed class Image : Component
+    public class Graphic : Component
     {
         public RectTransform rectTransform => transform;
         public Color color;
+        public Material? material;
+        public bool raycastTarget = true;
+    }
+    public sealed class Image : Graphic
+    {
+        public enum Type { Simple, Sliced, Tiled, Filled }
+        public enum FillMethod { Horizontal, Vertical, Radial90, Radial180, Radial360 }
         public Sprite? sprite;
-        public int type;
-        public bool raycastTarget = true, preserveAspect;
+        private Sprite? replacement;
+        public Sprite? overrideSprite { get => replacement ?? sprite; set => replacement = value; }
+        public Type type;
+        public float pixelsPerUnitMultiplier = 1, alphaHitTestMinimumThreshold, fillAmount = 1;
+        public bool fillCenter = true, preserveAspect, useSpriteMesh, fillClockwise = true;
+        public int fillOrigin;
+        public FillMethod fillMethod;
     }
 }
 
@@ -221,14 +245,13 @@ namespace TMPro
     public enum TextWrappingModes { Normal, NoWrap }
     public enum FontStyles { Normal, Bold }
     public sealed class TMP_FontAsset : UnityEngine.Object { public bool HasCharacter(char c) => true; }
-    public class TMP_Text : Component
+    public class TMP_Text : UnityEngine.UI.Graphic
     {
-        public RectTransform rectTransform => transform;
         [System.Diagnostics.CodeAnalysis.AllowNull] public TMP_FontAsset font = new();
         public FontStyles fontStyle;
-        public Color color;
-        public float fontSize = 24, fontSizeMin, fontSizeMax;
-        public bool enableAutoSizing, raycastTarget, richText;
+        public Material? fontSharedMaterial;
+        public float fontSize = 24, fontSizeMin, fontSizeMax, characterSpacing;
+        public bool enableAutoSizing, richText;
         public TextAlignmentOptions alignment;
         public TextWrappingModes textWrappingMode;
         public string text = "";

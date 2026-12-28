@@ -13,31 +13,41 @@ internal sealed partial class HiringTabs
     private const float Epsilon = .01f;
     private readonly List<TMP_Text> captions = new();
     private readonly List<(RectTransform Rect, Vector2 Size, Vector2 Position)> labelRects = new();
-    private float height, gap, leftInset, rightInset, topInset, extension, cut, placedLeft;
+    private float height, gap, leftInset, rightInset, topInset, placedLeft, fontSize;
     private HiringLayout placed;
     private Rect stripBounds;
 
-    public bool Current => Attached && Measure(out var layout, out float left, out float trim) &&
-        Matches(layout, left, trim);
+    public bool Current => Attached && Measure(out var layout, out float left) && Matches(layout, left);
 
-    public bool RefreshLayout() => Attached && Reflow();
+    public bool RefreshLayout()
+    {
+        if (!Attached || !Reflow()) return false;
+        // A native refresh can repaint or reactivate its last selection. Only
+        // enforce our view while the current index and scroll content match.
+        if (Role.HasValue)
+        {
+            if (roster.gameObject.activeSelf) roster.gameObject.SetActive(false);
+            if (reenabled && !reenabled!.interactable && tab.Available(nativeIndex))
+                reenabled.interactable = true;
+            ClearNativeSelection();
+        }
+        return true;
+    }
 
-    private bool Matches(HiringLayout layout, float left, float trim) => strip.rect == stripBounds &&
-        placed.SingleRow == layout.SingleRow && Math.Abs(placed.Width - layout.Width) < Epsilon &&
-        Math.Abs(left - placedLeft) < Epsilon && Math.Abs(cut - trim) < Epsilon;
+    private bool Matches(HiringLayout layout, float left) => strip.rect == stripBounds &&
+        Math.Abs(placed.Width - layout.Width) < Epsilon && Math.Abs(left - placedLeft) < Epsilon;
 
-    // Work in strip-local units. A mask on the strip itself grows with the strip.
-    // A parent mask can change while the game keeps both the tab and roster alive.
-    private bool Measure(out HiringLayout layout, out float start, out float trim)
+    // Stay in the original hit-tested row even if a taller parent could show more.
+    // A mask on the strip itself clips input too, including any RectMask2D padding.
+    private bool Measure(out HiringLayout layout, out float start)
     {
         layout = default;
-        start = trim = 0;
+        start = 0;
         var bounds = strip.rect;
         float left = bounds.xMin + leftInset, right = bounds.xMax - rightInset;
-        float top = bounds.yMax - topInset, available = height * 2 + gap;
+        float top = bounds.yMax - topInset;
         bool Intersect(RectTransform mask, Vector4 padding = default)
         {
-            if (mask == strip) return true;
             var rect = mask.rect;
             var a = strip.InverseTransformPoint(mask.TransformPoint(
                 new Vector3(rect.xMin + padding.x, rect.yMax - padding.w, 0)));
@@ -45,81 +55,53 @@ internal sealed partial class HiringTabs
                 new Vector3(rect.xMax - padding.z, rect.yMin + padding.y, 0)));
             left = Math.Max(left, a.x);
             right = Math.Min(right, b.x);
-            available = Math.Min(available, top - b.y);
-            return a.y + Epsilon >= top;
+            return a.y + Epsilon >= top && b.y <= top - height + Epsilon;
         }
         foreach (var mask in strip.GetComponentsInParent<RectMask2D>())
             if (mask.isActiveAndEnabled && !Intersect(mask.GetComponent<RectTransform>(), mask.padding)) return false;
         foreach (var mask in strip.GetComponentsInParent<Mask>())
             if (mask.isActiveAndEnabled && !Intersect(mask.GetComponent<RectTransform>())) return false;
-        if (available + Epsilon < height || right <= left) return false;
 
-        var a = strip.TransformPoint(new Vector3(left, top, 0));
-        var b = strip.TransformPoint(new Vector3(left, top - height - gap, 0));
-        float row = area.parent.InverseTransformPoint(a).y - area.parent.InverseTransformPoint(b).y;
-        float viewportRow = viewport.InverseTransformPoint(a).y - viewport.InverseTransformPoint(b).y;
+        // Even with scrolling, the tallest action and both focus margins must fit.
         var window = viewport.rect;
-        // The tallest action and the margins used by PanelLayout.Scroll must remain reachable.
-        float minimum = 58 * HiringLayout.CardScale(window.width) + 24;
-        // The current viewport may already have lost a row to our own layout.
-        // Test the one-row fallback at its restored height, in viewport units.
-        float restored = window.height + (cut > 0 && row > 0 ? cut * viewportRow / row : 0);
-        if (window.width <= 0 || restored + Epsilon < minimum) return false;
-        bool single = available + Epsilon < 2 * height + gap || area.IsChildOf(strip) ||
-            row <= 0 || area.rect.height + cut < 3 * row ||
-            restored + Epsilon < minimum + viewportRow;
+        if (window.width <= 0 || window.height + Epsilon < 58 * HiringLayout.CardScale(window.width) + 24)
+            return false;
         start = left;
-        trim = single ? 0 : row;
-        layout = new HiringLayout(right - left, height, gap, buttons.Count, single);
+        layout = new HiringLayout(right - left, height, gap, buttons.Count);
         return layout.CellWidth >= height;
     }
 
     private bool Reflow()
     {
-        if (!Measure(out var layout, out float left, out float trim)) return false;
-        if (Matches(layout, left, trim)) return true;
+        if (!Measure(out var layout, out float left)) return false;
+        if (Matches(layout, left)) return true;
 
-        // Allocate a single row by actual TMP widths. Long names get more room,
-        // short names keep at least a square hit target. All captions stay on one line.
-        float weight = 0;
-        float[] widths = layout.SingleRow ? new float[captions.Count] : Array.Empty<float>();
-        for (int i = 0; i < widths.Length; i++)
+        // Never base the next measurement on a previous auto-sized result.
+        var widths = new float[captions.Count];
+        for (int i = 0; i < captions.Count; i++)
         {
             var text = captions[i];
-            float preferred = text ? text.preferredWidth : 0;
-            if (preferred <= 0) preferred = layout.CellWidth - 8;
-            widths[i] = Math.Max(0, preferred + 8 - height);
-            weight += widths[i];
+            text.enableAutoSizing = false;
+            text.fontSize = fontSize;
+            float preferred = text.preferredWidth;
+            widths[i] = preferred > 0 && float.IsFinite(preferred) ? preferred : height;
         }
-        float spare = layout.Width - gap * (widths.Length - 1) - height * widths.Length;
-        float x = left;
-        // offsetMin moves only the bottom edge, including for a centered pivot.
-        float extra = Math.Max(0, topInset + height + layout.ExtraHeight - (strip.rect.height - extension));
-        if (Math.Abs(extra - extension) >= Epsilon)
-        {
-            strip.offsetMin = originalBottom - new Vector2(0, extra);
-            extension = extra;
-        }
-        if (Math.Abs(cut - trim) >= Epsilon)
-        {
-            area.offsetMax = originalTop - new Vector2(0, trim);
-            cut = trim;
-        }
+        float fitted = fontSize * layout.Fit(widths);
+        if (fitted <= 0) return false;
         stripBounds = strip.rect;
-        float top = stripBounds.yMax - topInset;
+        float x = left, top = stripBounds.yMax - topInset;
         for (int i = 0; i < captions.Count; i++)
         {
             var rect = i < buttons.Count ? buttons[i].Rect : added[i - buttons.Count].Rect;
-            float width = layout.SingleRow && weight > 0 ? height + widths[i] * spare / weight : layout.CellWidth;
-            if (!layout.SingleRow) x = left + layout.Left(i);
+            float width = widths[i];
             rect.SetSizeWithCurrentAnchors(RectTransform.Axis.Horizontal, width);
             rect.SetSizeWithCurrentAnchors(RectTransform.Axis.Vertical, height);
-            rect.localPosition = new Vector3(x - rect.rect.xMin, top - layout.Top(i) - rect.rect.yMax,
-                rect.localPosition.z);
+            rect.localPosition = new Vector3(x - rect.rect.xMin, top - rect.rect.yMax, rect.localPosition.z);
             x += width + gap;
             var text = captions[i];
-            if (!text) continue;
-            text.fontSizeMin = Math.Min(text.fontSizeMin, text.fontSizeMax * (layout.SingleRow ? .6f : .75f));
+            text.fontSize = text.fontSizeMax = fitted;
+            text.fontSizeMin = fontSize * HiringLayout.MinimumScale;
+            text.enableAutoSizing = true;
             var label = text.GetComponent<RectTransform>();
             if (!label || label == rect || label.parent != rect) continue;
             label.SetSizeWithCurrentAnchors(RectTransform.Axis.Horizontal, width - 4);
